@@ -1,0 +1,149 @@
+# API Design — Grocery Commerce Platform (`/api/v1`)
+
+## 1. API Standards & Conventions
+
+- **Protocol**: REST over HTTPS (JSON payloads, UTF-8).
+- **Base Path**: `/api/v1` (Health probes at `/health/live`, `/health/ready`).
+- **Schema Generation**: FastAPI OpenAPI 3.1 specification exported at `/openapi.json` (disabled in production or restricted if desired, enabled in CI to auto-generate TypeScript & Dart clients).
+- **Monetary Representation**: JSON string formatted to 2 decimal places (`"12.50"`) or strict decimal strings/numbers parsed into `Decimal` on backend and `Decimal`/minor units on clients—recommended: **stringified EUR decimals** (e.g., `"total_amount": "42.95"`) to prevent IEEE-754 float precision loss in JavaScript/Dart JSON parsers.
+- **Pagination**: Offset/limit (`?limit=24&offset=0`, max `limit=100`) returning `{ "items": [...], "total": 142, "limit": 24, "offset": 0 }`.
+- **Idempotency**: Required via `Idempotency-Key: <uuid>` header on `POST /checkout/confirm` and `POST /admin/orders/{id}/refunds`.
+- **Standard Error Envelope**:
+```json
+{
+  "error": {
+    "code": "INSUFFICIENT_STOCK",
+    "message": "Only 2 units of Kerrygold Butter 250g remain in stock.",
+    "details": [{"product_id": "...", "available_qty": "2.000"}],
+    "request_id": "req_01J..."
+  }
+}
+```
+
+---
+
+## 2. Role-Based Access Control (RBAC) Matrix
+
+| Role | Access Scope |
+| :--- | :--- |
+| **Anonymous** | Health checks, Auth endpoints, Public Catalogue/Categories, Public Slots preview, Stripe Webhook (signature-verified). |
+| **`CUSTOMER`** | Own profile & addresses, Cart, Promo validation, Checkout, Own orders (view/cancel), Device token registration. |
+| **`PICKER_STAFF`** | All `CUSTOMER` endpoints (if also shopping) + Admin Orders queue, Pick/Weigh/Substitute items, Collection staging/handover, Delivery manifest view. |
+| **`STORE_MANAGER`** | All `PICKER_STAFF` endpoints + Catalogue/Categories/Pricing CRUD, Inventory adjustments, Slots CRUD, Promotions CRUD, Refunds, Operational Reports. |
+| **`ADMIN`** | Full access including Store Settings, Tax Category management, Staff user role management, and Audit Logs. |
+
+---
+
+## 3. Complete API Endpoint Inventory
+
+### 3.1 System & Health
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health/live` | Public | Liveness probe |
+| `GET` | `/health/ready` | Public | Readiness probe (verifies PostgreSQL connectivity) |
+
+### 3.2 Authentication (`auth`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/auth/register` | Public | Register customer account + create profile |
+| `POST` | `/api/v1/auth/login` | Public | Authenticate & issue JWT access + refresh token |
+| `POST` | `/api/v1/auth/refresh` | Public | Rotate refresh token & issue new access token |
+| `POST` | `/api/v1/auth/logout` | Authenticated | Revoke current refresh token family |
+| `POST` | `/api/v1/auth/password-reset/request` | Public | Enqueue password reset email |
+| `POST` | `/api/v1/auth/password-reset/confirm` | Public | Verify reset token & update password |
+| `GET` | `/api/v1/auth/me` | Authenticated | Get current user identity & role |
+
+### 3.3 Customers (`customers`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/customers/me` | `CUSTOMER` | Fetch profile & substitution preference |
+| `PATCH` | `/api/v1/customers/me` | `CUSTOMER` | Update name, phone, default substitution pref |
+| `DELETE` | `/api/v1/customers/me` | `CUSTOMER` | GDPR account deletion & PII anonymization |
+| `GET` | `/api/v1/customers/me/addresses` | `CUSTOMER` | List saved delivery addresses |
+| `POST` | `/api/v1/customers/me/addresses` | `CUSTOMER` | Add Eircode-validated address |
+| `PATCH` | `/api/v1/customers/me/addresses/{address_id}` | `CUSTOMER` | Edit address or set default |
+| `DELETE` | `/api/v1/customers/me/addresses/{address_id}` | `CUSTOMER` | Remove saved address |
+
+### 3.4 Catalogue & Categories (`catalogue`, `categories`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/categories` | Public | Nested 2-level category tree |
+| `GET` | `/api/v1/products` | Public | Search & filter (`q`, `category_id`, `dietary`, `in_stock_only`, `sort`, `limit`, `offset`) |
+| `GET` | `/api/v1/products/{product_id}` | Public | Product details, allergens, VAT badge, live availability |
+| `POST` | `/api/v1/admin/categories` | `STORE_MANAGER`+ | Create category |
+| `PATCH` | `/api/v1/admin/categories/{category_id}` | `STORE_MANAGER`+ | Update category / sort order |
+| `DELETE` | `/api/v1/admin/categories/{category_id}` | `STORE_MANAGER`+ | Deactivate/delete empty category |
+| `POST` | `/api/v1/admin/products` | `STORE_MANAGER`+ | Create product + initial inventory record |
+| `PATCH` | `/api/v1/admin/products/{product_id}` | `STORE_MANAGER`+ | Update product metadata / active status |
+| `PUT` | `/api/v1/admin/products/{product_id}/price` | `STORE_MANAGER`+ | Update price/VAT category (writes audit record) |
+| `POST` | `/api/v1/admin/products/{product_id}/image-upload-url` | `STORE_MANAGER`+ | Generate S3 presigned upload URL |
+
+### 3.5 Inventory (`inventory`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/inventory` | `PICKER_STAFF`+ | List stock levels, reserved counts, low-stock flags |
+| `POST` | `/api/v1/admin/inventory/{product_id}/adjust` | `STORE_MANAGER`+ | Manual stock adjustment with reason code |
+| `POST` | `/api/v1/admin/inventory/bulk-import` | `STORE_MANAGER`+ | Bulk CSV stock-take import |
+| `GET` | `/api/v1/admin/inventory/{product_id}/movements` | `STORE_MANAGER`+ | View stock movement ledger |
+
+### 3.6 Cart & Promotions (`cart`, `promotions`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/cart` | `CUSTOMER` | Get hydrated cart with live prices, VAT, DRS deposit, stock flags |
+| `POST` | `/api/v1/cart/items` | `CUSTOMER` | Add/increment item in cart |
+| `PATCH` | `/api/v1/cart/items/{product_id}` | `CUSTOMER` | Set item quantity or substitution preference |
+| `DELETE` | `/api/v1/cart/items/{product_id}` | `CUSTOMER` | Remove item from cart |
+| `POST` | `/api/v1/cart/merge` | `CUSTOMER` | Merge guest local cart items upon login |
+| `POST` | `/api/v1/cart/promo` | `CUSTOMER` | Apply & validate promo code on cart |
+| `DELETE` | `/api/v1/cart/promo` | `CUSTOMER` | Remove promo code from cart |
+| `GET` | `/api/v1/admin/promotions` | `STORE_MANAGER`+ | List promotions |
+| `POST` | `/api/v1/admin/promotions` | `STORE_MANAGER`+ | Create promo code |
+| `PATCH` | `/api/v1/admin/promotions/{promo_id}` | `STORE_MANAGER`+ | Enable/disable or update promo end date |
+
+### 3.7 Fulfilment Slots (`slots`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/slots` | Public | Query open slots (`type=DELIVERY\|COLLECTION`, `from`, `to`) |
+| `POST` | `/api/v1/admin/slots/generate` | `STORE_MANAGER`+ | Generate slots for next N days from templates |
+| `POST` | `/api/v1/admin/slots` | `STORE_MANAGER`+ | Create ad-hoc slot |
+| `PATCH` | `/api/v1/admin/slots/{slot_id}` | `STORE_MANAGER`+ | Update `max_orders` or `is_blocked` |
+
+### 3.8 Checkout & Customer Orders (`checkout`, `orders`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/checkout/preview` | `CUSTOMER` | Validate cart, address Eircode, slot, delivery fee, VAT & totals |
+| `POST` | `/api/v1/checkout/confirm` | `CUSTOMER` | **Idempotent**: reserve stock & slot, create Order + Stripe PaymentIntent |
+| `GET` | `/api/v1/orders` | `CUSTOMER` | Paginated customer order history |
+| `GET` | `/api/v1/orders/{order_id}` | `CUSTOMER` | Full order detail, line-item VAT breakdown, substitutions, status history |
+| `POST` | `/api/v1/orders/{order_id}/cancel` | `CUSTOMER` | Self-service cancel before picking/cutoff (triggers refund) |
+
+### 3.9 Store Operations: Picking, Delivery, Collection & Refunds (`orders`, `delivery`, `collection`, `payments`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/orders` | `PICKER_STAFF`+ | Filter orders by status, slot, fulfilment type |
+| `GET` | `/api/v1/admin/orders/{order_id}` | `PICKER_STAFF`+ | Full operational order detail |
+| `PATCH` | `/api/v1/admin/orders/{order_id}/status` | `PICKER_STAFF`+ | Advance order status (`PICKING`, `PACKED`, etc.) |
+| `POST` | `/api/v1/admin/orders/{order_id}/items/{item_id}/pick` | `PICKER_STAFF`+ | Record picked qty / actual weight (grams) / out-of-stock |
+| `POST` | `/api/v1/admin/orders/{order_id}/items/{item_id}/substitute` | `PICKER_STAFF`+ | Record substitute product & price delta |
+| `GET` | `/api/v1/admin/deliveries/manifest` | `PICKER_STAFF`+ | Delivery route manifest for a slot |
+| `PATCH` | `/api/v1/admin/deliveries/{order_id}/dispatch` | `PICKER_STAFF`+ | Mark order out for delivery |
+| `PATCH` | `/api/v1/admin/deliveries/{order_id}/complete` | `PICKER_STAFF`+ | Mark delivered (or failed attempt) |
+| `GET` | `/api/v1/admin/collections` | `PICKER_STAFF`+ | List Click & Collect orders by slot |
+| `PATCH` | `/api/v1/admin/collections/{order_id}/ready` | `PICKER_STAFF`+ | Set staging zone & notify customer ready for pickup |
+| `POST` | `/api/v1/admin/collections/{order_id}/collect` | `PICKER_STAFF`+ | Verify `pickup_code` & complete handover |
+| `POST` | `/api/v1/admin/orders/{order_id}/refunds` | `STORE_MANAGER`+ | **Idempotent**: issue full or partial Stripe refund |
+
+### 3.10 Payments Webhook, Notifications & Admin Reporting (`payments`, `notifications`, `admin_reporting`)
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/webhooks/stripe` | Stripe Signed | Verify `Stripe-Signature` & process `payment_intent.*`, `charge.refunded` |
+| `POST` | `/api/v1/notifications/devices` | Authenticated | Register/refresh FCM device token |
+| `DELETE` | `/api/v1/notifications/devices/{token}` | Authenticated | Deregister FCM token on logout |
+| `GET` | `/api/v1/admin/tax-categories` | `STORE_MANAGER`+ | List Irish VAT categories |
+| `PATCH` | `/api/v1/admin/tax-categories/{id}` | `ADMIN` | Update VAT category metadata/rate |
+| `GET` | `/api/v1/admin/settings` | `STORE_MANAGER`+ | Get delivery fees, min order, allowed Eircodes |
+| `PATCH` | `/api/v1/admin/settings` | `ADMIN` | Update store commercial settings |
+| `GET` | `/api/v1/admin/reports/daily-sales` | `STORE_MANAGER`+ | Daily order count, gross, discounts, refunds, net |
+| `GET` | `/api/v1/admin/reports/vat-summary` | `STORE_MANAGER`+ | Irish VAT breakdown report (`format=json\|csv`) |
+| `GET` | `/api/v1/admin/audit-logs` | `ADMIN` | Query immutable admin audit logs |
+| `POST` | `/api/v1/admin/users` | `ADMIN` | Create/manage staff accounts (`PICKER_STAFF`, `STORE_MANAGER`) |

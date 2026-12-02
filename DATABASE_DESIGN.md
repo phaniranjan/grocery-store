@@ -1,0 +1,477 @@
+# Database Design — PostgreSQL 16 Schema Proposal
+
+## 1. Database Standards & Conventions
+
+- **Engine**: PostgreSQL 16 with extensions `pgcrypto` (`gen_random_uuid()`) and `pg_trgm` (typo-tolerant product search).
+- **Primary Keys**: `UUID` across public-facing entities to prevent sequential enumeration.
+- **Timestamps**: `TIMESTAMPTZ` in UTC (`DEFAULT now()`).
+- **Monetary & Decimal Precision**:
+  - EUR amounts: `NUMERIC(12, 2)` — never `FLOAT` or `DOUBLE PRECISION`.
+  - Tax rates: `NUMERIC(5, 4)` (e.g., `0.2300` stored configurably in `tax_categories`).
+  - Quantities & Weights: `NUMERIC(10, 3)`.
+- **Foreign Keys**: Explicit `ON DELETE` rules (`RESTRICT` for financial/order history so GDPR anonymization never breaks Revenue Ireland 6-year retention; `CASCADE` only for owned child aggregates like `cart_items`).
+- **MVP Scope Alignment**: `store_settings` enforces a single-store singleton (`id = 1`). Columns such as `products.pricing_unit`, `order_items.actual_weight_grams`, and `products.is_age_restricted` are included for forward-compatibility, while complex variable-weight settlement and alcohol MUP workflows remain excluded from MVP unless confirmed in [OPEN_QUESTIONS.md](./OPEN_QUESTIONS.md).
+- **Migrations**: Managed via **Alembic** (`alembic/versions/`) with deterministic SQLAlchemy constraint naming (`pk_`, `fk_`, `uq_`, `ix_`, `ck_`).
+
+---
+
+## 2. Proposed PostgreSQL Schema (Core Tables)
+
+### 2.1 Auth & Customers
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE TABLE users (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email             VARCHAR(320) NOT NULL,
+    password_hash     TEXT NOT NULL,
+    role              VARCHAR(32) NOT NULL CHECK (role IN ('CUSTOMER', 'PICKER_STAFF', 'STORE_MANAGER', 'ADMIN')),
+    is_active         BOOLEAN NOT NULL DEFAULT TRUE,
+    email_verified_at TIMESTAMPTZ NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_users_email UNIQUE (email)
+);
+
+CREATE TABLE refresh_tokens (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash     CHAR(64) NOT NULL UNIQUE,
+    family_id      UUID NOT NULL,
+    expires_at     TIMESTAMPTZ NOT NULL,
+    revoked_at     TIMESTAMPTZ NULL,
+    replaced_by_id UUID NULL REFERENCES refresh_tokens(id),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_refresh_tokens_user_family ON refresh_tokens(user_id, family_id);
+
+CREATE TABLE password_reset_tokens (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at    TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_password_reset_tokens_user ON password_reset_tokens(user_id);
+
+CREATE TABLE customer_profiles (
+    id                        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id                   UUID NOT NULL UNIQUE REFERENCES users(id) ON DELETE RESTRICT,
+    first_name                VARCHAR(100) NOT NULL,
+    last_name                 VARCHAR(100) NOT NULL,
+    phone                     VARCHAR(32) NOT NULL,
+    default_substitution_pref VARCHAR(32) NOT NULL DEFAULT 'ALLOW_SIMILAR'
+                              CHECK (default_substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')),
+    marketing_opt_in          BOOLEAN NOT NULL DEFAULT FALSE,
+    anonymized_at             TIMESTAMPTZ NULL,
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE customer_addresses (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    customer_id    UUID NOT NULL REFERENCES customer_profiles(id) ON DELETE CASCADE,
+    label          VARCHAR(64) NOT NULL,
+    line_1         VARCHAR(200) NOT NULL,
+    line_2         VARCHAR(200) NULL,
+    city           VARCHAR(100) NOT NULL,
+    county         VARCHAR(64) NOT NULL,
+    eircode        VARCHAR(10) NOT NULL,
+    delivery_notes VARCHAR(500) NULL,
+    is_default     BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_customer_addresses_customer_id ON customer_addresses(customer_id);
+CREATE UNIQUE INDEX uq_customer_addresses_default
+    ON customer_addresses(customer_id) WHERE is_default = TRUE;
+```
+
+### 2.2 Categories, Configurable VAT, Catalogue & Inventory
+
+```sql
+CREATE TABLE categories (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    parent_id  UUID NULL REFERENCES categories(id) ON DELETE RESTRICT,
+    name       VARCHAR(120) NOT NULL,
+    slug       VARCHAR(140) NOT NULL UNIQUE,
+    image_url  TEXT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active  BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_categories_no_self_parent CHECK (parent_id <> id)
+);
+
+CREATE TABLE tax_categories (
+    id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code      VARCHAR(32) NOT NULL UNIQUE, -- Configurable by Admin/Accountant (e.g. ZERO, REDUCED, STANDARD)
+    name      VARCHAR(100) NOT NULL,
+    rate      NUMERIC(5, 4) NOT NULL CHECK (rate >= 0 AND rate <= 1),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE products (
+    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    category_id            UUID NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
+    tax_category_id        UUID NOT NULL REFERENCES tax_categories(id) ON DELETE RESTRICT,
+    sku                    VARCHAR(64) NOT NULL UNIQUE,
+    barcode                VARCHAR(64) NULL,
+    name                   VARCHAR(200) NOT NULL,
+    slug                   VARCHAR(220) NOT NULL UNIQUE,
+    brand                  VARCHAR(120) NULL,
+    description            TEXT NULL,
+    pricing_unit           VARCHAR(16) NOT NULL DEFAULT 'UNIT' CHECK (pricing_unit IN ('UNIT', 'KG')),
+    unit_display_label     VARCHAR(64) NOT NULL,
+    estimated_weight_grams INTEGER NULL CHECK (estimated_weight_grams IS NULL OR estimated_weight_grams > 0),
+    unit_price_incl_vat    NUMERIC(12, 2) NOT NULL CHECK (unit_price_incl_vat >= 0),
+    compare_at_price       NUMERIC(12, 2) NULL CHECK (compare_at_price IS NULL OR compare_at_price >= 0),
+    deposit_amount_eur     NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_amount_eur >= 0),
+    allergens              TEXT[] NOT NULL DEFAULT '{}',
+    dietary_tags           TEXT[] NOT NULL DEFAULT '{}',
+    image_url              TEXT NULL,
+    is_age_restricted      BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active              BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_products_category_active ON products(category_id, is_active);
+CREATE INDEX ix_products_name_trgm ON products USING GIN (name gin_trgm_ops);
+CREATE INDEX ix_products_search_tsv ON products USING GIN (
+    to_tsvector('english', coalesce(name, '') || ' ' || coalesce(brand, '') || ' ' || coalesce(description, ''))
+);
+
+CREATE TABLE inventory_items (
+    product_id          UUID PRIMARY KEY REFERENCES products(id) ON DELETE RESTRICT,
+    on_hand_qty         NUMERIC(10, 3) NOT NULL DEFAULT 0 CHECK (on_hand_qty >= 0),
+    reserved_qty        NUMERIC(10, 3) NOT NULL DEFAULT 0 CHECK (reserved_qty >= 0 AND reserved_qty <= on_hand_qty),
+    low_stock_threshold NUMERIC(10, 3) NOT NULL DEFAULT 5 CHECK (low_stock_threshold >= 0),
+    version             INTEGER NOT NULL DEFAULT 1,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE inventory_movements (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    product_id    UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    delta_qty     NUMERIC(10, 3) NOT NULL,
+    reason        VARCHAR(32) NOT NULL CHECK (reason IN ('RESTOCK', 'STOCK_TAKE', 'ORDER_COMMIT', 'ORDER_CANCEL', 'DAMAGE', 'EXPIRY')),
+    reference_id  UUID NULL,
+    note          VARCHAR(300) NULL,
+    actor_user_id UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_inventory_movements_product_created ON inventory_movements(product_id, created_at DESC);
+```
+
+### 2.3 Cart, Promotions, Slots & Store Settings
+
+```sql
+CREATE TABLE store_settings (
+    id                          SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    store_name                  VARCHAR(150) NOT NULL,
+    min_order_eur               NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (min_order_eur >= 0),
+    delivery_fee_eur            NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (delivery_fee_eur >= 0),
+    free_delivery_threshold_eur NUMERIC(12, 2) NULL CHECK (free_delivery_threshold_eur IS NULL OR free_delivery_threshold_eur >= 0),
+    collection_fee_eur          NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (collection_fee_eur >= 0),
+    delivery_vat_mode           VARCHAR(32) NOT NULL DEFAULT 'STANDARD_23'
+                                CHECK (delivery_vat_mode IN ('STANDARD_23', 'PROPORTIONAL', 'ZERO_OR_EXEMPT')),
+    vat_rounding_mode           VARCHAR(32) NOT NULL DEFAULT 'LINE_LEVEL'
+                                CHECK (vat_rounding_mode IN ('LINE_LEVEL', 'BUCKET_LEVEL')),
+    allowed_eircode_prefixes    TEXT[] NOT NULL DEFAULT '{}',
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE promotions (
+    id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code                  VARCHAR(40) NOT NULL UNIQUE,
+    discount_type         VARCHAR(16) NOT NULL CHECK (discount_type IN ('PERCENTAGE', 'FIXED_AMOUNT')),
+    discount_value        NUMERIC(12, 2) NOT NULL CHECK (discount_value > 0),
+    min_order_eur         NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (min_order_eur >= 0),
+    max_discount_eur      NUMERIC(12, 2) NULL CHECK (max_discount_eur IS NULL OR max_discount_eur > 0),
+    max_total_uses        INTEGER NULL CHECK (max_total_uses IS NULL OR max_total_uses > 0),
+    max_uses_per_customer INTEGER NOT NULL DEFAULT 1 CHECK (max_uses_per_customer > 0),
+    current_uses          INTEGER NOT NULL DEFAULT 0 CHECK (current_uses >= 0),
+    starts_at             TIMESTAMPTZ NOT NULL,
+    ends_at               TIMESTAMPTZ NOT NULL,
+    is_active             BOOLEAN NOT NULL DEFAULT TRUE,
+    CONSTRAINT ck_promotions_dates CHECK (ends_at > starts_at)
+);
+
+CREATE TABLE carts (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    customer_id UUID NOT NULL UNIQUE REFERENCES customer_profiles(id) ON DELETE CASCADE,
+    promo_code  VARCHAR(40) NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE cart_items (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    cart_id           UUID NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
+    product_id        UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    quantity          NUMERIC(10, 3) NOT NULL CHECK (quantity > 0),
+    substitution_pref VARCHAR(32) NOT NULL DEFAULT 'ALLOW_SIMILAR'
+                      CHECK (substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')),
+    CONSTRAINT uq_cart_items_cart_product UNIQUE (cart_id, product_id)
+);
+
+CREATE TABLE fulfilment_slots (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slot_type      VARCHAR(16) NOT NULL CHECK (slot_type IN ('DELIVERY', 'COLLECTION')),
+    slot_date      DATE NOT NULL,
+    starts_at      TIMESTAMPTZ NOT NULL,
+    ends_at        TIMESTAMPTZ NOT NULL,
+    cutoff_at      TIMESTAMPTZ NOT NULL,
+    max_orders     INTEGER NOT NULL CHECK (max_orders > 0),
+    reserved_count INTEGER NOT NULL DEFAULT 0 CHECK (reserved_count >= 0 AND reserved_count <= max_orders),
+    is_blocked     BOOLEAN NOT NULL DEFAULT FALSE,
+    CONSTRAINT ck_slots_window CHECK (ends_at > starts_at AND cutoff_at <= starts_at),
+    CONSTRAINT uq_slots_type_starts UNIQUE (slot_type, starts_at)
+);
+CREATE INDEX ix_slots_date_type ON fulfilment_slots(slot_date, slot_type) WHERE is_blocked = FALSE;
+```
+
+### 2.4 Orders, Fulfilment, Payments, Idempotency, Outbox & Audit
+
+```sql
+CREATE TABLE orders (
+    id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_number          VARCHAR(32) NOT NULL UNIQUE,
+    customer_id           UUID NOT NULL REFERENCES customer_profiles(id) ON DELETE RESTRICT,
+    slot_id               UUID NOT NULL REFERENCES fulfilment_slots(id) ON DELETE RESTRICT,
+    promotion_id          UUID NULL REFERENCES promotions(id) ON DELETE RESTRICT,
+    fulfilment_type       VARCHAR(16) NOT NULL CHECK (fulfilment_type IN ('DELIVERY', 'COLLECTION')),
+    status                VARCHAR(32) NOT NULL CHECK (status IN (
+                              'PENDING_PAYMENT', 'CONFIRMED', 'PICKING', 'PACKED',
+                              'OUT_FOR_DELIVERY', 'DELIVERED',
+                              'READY_FOR_COLLECTION', 'COLLECTED',
+                              'CANCELLED', 'PARTIALLY_REFUNDED'
+                          )),
+    subtotal_incl_vat     NUMERIC(12, 2) NOT NULL CHECK (subtotal_incl_vat >= 0),
+    discount_amount       NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (discount_amount >= 0),
+    delivery_fee_incl_vat NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (delivery_fee_incl_vat >= 0),
+    delivery_fee_vat      NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (delivery_fee_vat >= 0),
+    deposit_total         NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_total >= 0),
+    vat_total             NUMERIC(12, 2) NOT NULL CHECK (vat_total >= 0),
+    total_amount          NUMERIC(12, 2) NOT NULL CHECK (total_amount >= 0),
+    customer_notes        VARCHAR(500) NULL,
+    version               INTEGER NOT NULL DEFAULT 1,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_orders_customer_created ON orders(customer_id, created_at DESC);
+CREATE INDEX ix_orders_status_slot ON orders(status, slot_id);
+
+CREATE TABLE order_items (
+    id                         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id                   UUID NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    product_id                 UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    product_name_snapshot      VARCHAR(200) NOT NULL,
+    sku_snapshot               VARCHAR(64) NOT NULL,
+    tax_category_code_snapshot VARCHAR(32) NOT NULL,
+    pricing_unit               VARCHAR(16) NOT NULL CHECK (pricing_unit IN ('UNIT', 'KG')),
+    ordered_qty                NUMERIC(10, 3) NOT NULL CHECK (ordered_qty > 0),
+    picked_qty                 NUMERIC(10, 3) NULL CHECK (picked_qty IS NULL OR picked_qty >= 0),
+    actual_weight_grams        INTEGER NULL CHECK (actual_weight_grams IS NULL OR actual_weight_grams >= 0),
+    unit_price_incl_vat        NUMERIC(12, 2) NOT NULL CHECK (unit_price_incl_vat >= 0),
+    discount_allocated         NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (discount_allocated >= 0),
+    vat_rate                   NUMERIC(5, 4) NOT NULL CHECK (vat_rate >= 0),
+    vat_amount                 NUMERIC(12, 2) NOT NULL CHECK (vat_amount >= 0),
+    deposit_amount             NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_amount >= 0),
+    line_total                 NUMERIC(12, 2) NOT NULL CHECK (line_total >= 0),
+    substitution_pref          VARCHAR(32) NOT NULL CHECK (substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')),
+    pick_status                VARCHAR(32) NOT NULL DEFAULT 'PENDING'
+                               CHECK (pick_status IN ('PENDING', 'PICKED', 'SUBSTITUTED', 'OUT_OF_STOCK'))
+);
+CREATE INDEX ix_order_items_order_id ON order_items(order_id);
+
+CREATE TABLE stock_reservations (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id   UUID NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    qty        NUMERIC(10, 3) NOT NULL CHECK (qty > 0),
+    status     VARCHAR(16) NOT NULL CHECK (status IN ('ACTIVE', 'COMMITTED', 'RELEASED', 'EXPIRED')),
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_stock_reservations_active_exp ON stock_reservations(expires_at) WHERE status = 'ACTIVE';
+
+CREATE TABLE substitution_records (
+    id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_item_id            UUID NOT NULL UNIQUE REFERENCES order_items(id) ON DELETE RESTRICT,
+    original_product_id      UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    substitute_product_id    UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    substitute_name_snapshot VARCHAR(200) NOT NULL,
+    original_unit_price      NUMERIC(12, 2) NOT NULL,
+    substitute_unit_price    NUMERIC(12, 2) NOT NULL,
+    refund_delta_eur         NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (refund_delta_eur >= 0),
+    picker_user_id           UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE order_status_history (
+    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id           UUID NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    from_status        VARCHAR(32) NULL,
+    to_status          VARCHAR(32) NOT NULL,
+    changed_by_user_id UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    reason             VARCHAR(300) NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_order_status_history_order ON order_status_history(order_id, created_at);
+
+CREATE TABLE delivery_fulfilments (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id       UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE RESTRICT,
+    recipient_name VARCHAR(200) NOT NULL,
+    phone          VARCHAR(32) NOT NULL,
+    line_1         VARCHAR(200) NOT NULL,
+    line_2         VARCHAR(200) NULL,
+    city           VARCHAR(100) NOT NULL,
+    county         VARCHAR(64) NOT NULL,
+    eircode        VARCHAR(10) NOT NULL,
+    delivery_notes VARCHAR(500) NULL,
+    driver_name    VARCHAR(120) NULL,
+    status         VARCHAR(32) NOT NULL DEFAULT 'PENDING'
+                   CHECK (status IN ('PENDING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'FAILED')),
+    pii_masked_at  TIMESTAMPTZ NULL,
+    dispatched_at  TIMESTAMPTZ NULL,
+    delivered_at   TIMESTAMPTZ NULL
+);
+
+CREATE TABLE collection_fulfilments (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id            UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE RESTRICT,
+    pickup_code         VARCHAR(12) NOT NULL,
+    staging_zone        VARCHAR(64) NULL,
+    status              VARCHAR(32) NOT NULL DEFAULT 'STAGING'
+                        CHECK (status IN ('STAGING', 'READY', 'COLLECTED')),
+    ready_at            TIMESTAMPTZ NULL,
+    collected_at        TIMESTAMPTZ NULL,
+    verified_by_user_id UUID NULL REFERENCES users(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE payments (
+    id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id                 UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE RESTRICT,
+    stripe_payment_intent_id VARCHAR(128) NOT NULL UNIQUE,
+    status                   VARCHAR(32) NOT NULL CHECK (status IN (
+                                 'REQUIRES_PAYMENT', 'AUTHORIZED', 'SUCCEEDED',
+                                 'FAILED', 'CANCELLED', 'PARTIALLY_REFUNDED', 'REFUNDED'
+                             )),
+    amount_authorized        NUMERIC(12, 2) NOT NULL CHECK (amount_authorized >= 0),
+    amount_captured          NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (amount_captured >= 0),
+    amount_refunded          NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (amount_refunded >= 0 AND amount_refunded <= amount_captured),
+    currency                 CHAR(3) NOT NULL DEFAULT 'EUR' CHECK (currency = 'EUR'),
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE refunds (
+    id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    payment_id           UUID NOT NULL REFERENCES payments(id) ON DELETE RESTRICT,
+    order_id             UUID NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    stripe_refund_id     VARCHAR(128) NULL UNIQUE,
+    amount               NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+    reason               VARCHAR(200) NOT NULL,
+    status               VARCHAR(32) NOT NULL CHECK (status IN ('PENDING', 'SUCCEEDED', 'FAILED')),
+    initiated_by_user_id UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE webhook_events (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    stripe_event_id VARCHAR(128) NOT NULL UNIQUE,
+    event_type      VARCHAR(100) NOT NULL,
+    payload_hash    CHAR(64) NOT NULL,
+    processed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE idempotency_keys (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    key             VARCHAR(128) NOT NULL,
+    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint        VARCHAR(120) NOT NULL,
+    request_hash    CHAR(64) NOT NULL,
+    status          VARCHAR(16) NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMPLETED')),
+    response_status INTEGER NULL,
+    response_body   JSONB NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    CONSTRAINT uq_idempotency_user_endpoint_key UNIQUE (user_id, endpoint, key)
+);
+
+CREATE TABLE promotion_redemptions (
+    id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    promotion_id         UUID NOT NULL REFERENCES promotions(id) ON DELETE RESTRICT,
+    customer_id          UUID NOT NULL REFERENCES customer_profiles(id) ON DELETE RESTRICT,
+    order_id             UUID NOT NULL UNIQUE REFERENCES orders(id) ON DELETE RESTRICT,
+    discount_applied_eur NUMERIC(12, 2) NOT NULL CHECK (discount_applied_eur >= 0),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_promo_redemptions_promo_cust ON promotion_redemptions(promotion_id, customer_id);
+
+CREATE TABLE device_tokens (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform     VARCHAR(16) NOT NULL CHECK (platform IN ('ANDROID', 'IOS')),
+    fcm_token    TEXT NOT NULL UNIQUE,
+    is_active    BOOLEAN NOT NULL DEFAULT TRUE,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE outbox_jobs (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    job_type         VARCHAR(64) NOT NULL,
+    dedupe_key       VARCHAR(160) NULL UNIQUE,
+    payload          JSONB NOT NULL,
+    status           VARCHAR(16) NOT NULL DEFAULT 'PENDING'
+                     CHECK (status IN ('PENDING', 'PROCESSING', 'SENT', 'DEAD_LETTER')),
+    attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts     INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+    next_retry_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    locked_by        VARCHAR(100) NULL,
+    locked_at        TIMESTAMPTZ NULL,
+    lease_expires_at TIMESTAMPTZ NULL,
+    dead_lettered_at TIMESTAMPTZ NULL,
+    last_error       TEXT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_outbox_jobs_poll ON outbox_jobs(next_retry_at) WHERE status = 'PENDING';
+CREATE INDEX ix_outbox_jobs_stuck ON outbox_jobs(lease_expires_at) WHERE status = 'PROCESSING';
+
+CREATE TABLE reconciliation_runs (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    period_start        TIMESTAMPTZ NOT NULL,
+    period_end          TIMESTAMPTZ NOT NULL,
+    stripe_net_eur      NUMERIC(12, 2) NOT NULL,
+    ledger_net_eur      NUMERIC(12, 2) NOT NULL,
+    discrepancy_count   INTEGER NOT NULL DEFAULT 0,
+    discrepancies_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status              VARCHAR(16) NOT NULL CHECK (status IN ('MATCHED', 'MISMATCH_FOUND')),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE audit_logs (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor_user_id UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    actor_role    VARCHAR(32) NULL,
+    action        VARCHAR(80) NOT NULL,
+    entity_type   VARCHAR(64) NOT NULL,
+    entity_id     UUID NOT NULL,
+    before_state  JSONB NULL,
+    after_state   JSONB NULL,
+    ip_address    INET NULL,
+    request_id    VARCHAR(64) NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_audit_logs_entity ON audit_logs(entity_type, entity_id, created_at DESC);
+```
+
+---
+
+## 3. Data Integrity, Retention & Operational Notes
+
+1. **Append-Only Audit Trail**: In production, the application PostgreSQL role is granted `SELECT, INSERT` only on `audit_logs` (no `UPDATE` or `DELETE` privileges), enforced alongside a `BEFORE UPDATE OR DELETE` PostgreSQL trigger rejecting mutations.
+2. **Deadlock-Free Locking Order**: Multi-row locks always follow `fulfilment_slots` → `inventory_items (ORDER BY product_id ASC)` → `orders`.
+3. **6-Year Financial Retention vs. GDPR**: `orders`, `order_items`, `payments`, and `refunds` use `ON DELETE RESTRICT` referencing `customer_profiles`, allowing PII fields to be scrubbed in `users`/`customer_profiles`/`customer_addresses` without destroying tax/VAT accounting history.
