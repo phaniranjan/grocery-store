@@ -379,6 +379,7 @@ def upgrade() -> None:
         unique=False,
     )
     op.execute("CREATE INDEX ix_products_name_trgm ON products USING GIN (name gin_trgm_ops)")
+    op.execute("CREATE INDEX ix_products_brand_trgm ON products USING GIN (brand gin_trgm_ops)")
     op.execute(
         "CREATE INDEX ix_products_search_tsv ON products USING GIN ("
         "to_tsvector('english', coalesce(name, '') || ' ' || "
@@ -1518,6 +1519,10 @@ def upgrade() -> None:
         unique=False,
     )
 
+    # Operational note: In production, the application database role must be granted
+    # SELECT and INSERT privileges only on audit_logs (no UPDATE or DELETE), enforced
+    # by deployment/IaC alongside this trigger. Role provisioning is intentionally
+    # omitted from schema migrations.
     op.execute(
         """
         CREATE FUNCTION prevent_audit_logs_mutation()
@@ -1567,6 +1572,9 @@ def downgrade() -> None:
     op.drop_table("store_settings")
     op.drop_table("inventory_movements")
     op.drop_table("inventory_items")
+    op.execute("DROP INDEX IF EXISTS ix_products_search_tsv")
+    op.execute("DROP INDEX IF EXISTS ix_products_brand_trgm")
+    op.execute("DROP INDEX IF EXISTS ix_products_name_trgm")
     op.drop_table("products")
     op.drop_table("tax_categories")
     op.drop_table("categories")

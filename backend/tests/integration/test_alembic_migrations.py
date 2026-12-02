@@ -110,6 +110,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert {
                 "uq_customer_addresses_default",
                 "ix_products_name_trgm",
+                "ix_products_brand_trgm",
                 "ix_products_search_tsv",
                 "ix_slots_date_type",
                 "ix_stock_reservations_active_exp",
@@ -179,7 +180,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                 )
 
         # Verify store_settings explicit tax confirmation guard
-        with pytest.raises(IntegrityError):
+        with pytest.raises(IntegrityError, match="ck_store_settings_tax_confirmed"):
             async with engine.begin() as conn:
                 await conn.execute(
                     text(
@@ -188,7 +189,135 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     )
                 )
 
-        # Verify clean downgrade removes all schema objects and trigger
+        # Verify store_settings singleton constraint (id must equal 1)
+        with pytest.raises(IntegrityError, match="ck_store_settings_singleton"):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("INSERT INTO store_settings (id, store_name) VALUES (2, 'Second Store')")
+                )
+
+        # Verify fulfilment slot capacity guard (reserved_count <= max_orders)
+        with pytest.raises(IntegrityError, match="ck_fulfilment_slots_reserved_count"):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO fulfilment_slots ("
+                        "id, slot_type, slot_date, starts_at, ends_at, cutoff_at, "
+                        "max_orders, reserved_count"
+                        ") VALUES ("
+                        ":id, 'DELIVERY', DATE '2026-12-04', "
+                        "TIMESTAMPTZ '2026-12-04T09:00:00Z', "
+                        "TIMESTAMPTZ '2026-12-04T10:00:00Z', "
+                        "TIMESTAMPTZ '2026-12-04T07:00:00Z', 5, 6)"
+                    ),
+                    {"id": uuid4()},
+                )
+
+        # Seed minimal valid parent records to verify order-scoped CHECK constraints
+        user_id = uuid4()
+        customer_id = uuid4()
+        category_id = uuid4()
+        tax_category_id = uuid4()
+        product_id = uuid4()
+        slot_id = uuid4()
+        order_id = uuid4()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, role) "
+                    "VALUES (:id, 'neg-test@example.com', 'hash', 'CUSTOMER')"
+                ),
+                {"id": user_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO customer_profiles (id, user_id, first_name, last_name, phone) "
+                    "VALUES (:id, :user_id, 'Test', 'Customer', '+353870000000')"
+                ),
+                {"id": customer_id, "user_id": user_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug) "
+                    "VALUES (:id, 'Dairy', 'dairy-neg-test')"
+                ),
+                {"id": category_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO tax_categories (id, code, name, rate) "
+                    "VALUES (:id, 'ZERO_NEG', 'Zero Rate', 0.0000)"
+                ),
+                {"id": tax_category_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO products ("
+                    "id, category_id, tax_category_id, sku, name, slug, "
+                    "unit_display_label, unit_price_incl_vat"
+                    ") VALUES ("
+                    ":id, :category_id, :tax_category_id, 'SKU-NEG-1', "
+                    "'Whole Milk', 'whole-milk-neg-1', '1L', 1.49)"
+                ),
+                {
+                    "id": product_id,
+                    "category_id": category_id,
+                    "tax_category_id": tax_category_id,
+                },
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO fulfilment_slots ("
+                    "id, slot_type, slot_date, starts_at, ends_at, cutoff_at, max_orders"
+                    ") VALUES ("
+                    ":id, 'DELIVERY', DATE '2026-12-04', "
+                    "TIMESTAMPTZ '2026-12-04T11:00:00Z', "
+                    "TIMESTAMPTZ '2026-12-04T12:00:00Z', "
+                    "TIMESTAMPTZ '2026-12-04T09:00:00Z', 10)"
+                ),
+                {"id": slot_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO orders ("
+                    "id, order_number, customer_id, slot_id, fulfilment_type, status, "
+                    "subtotal_incl_vat, vat_total, total_amount"
+                    ") VALUES ("
+                    ":id, 'ORD-NEG-0001', :customer_id, :slot_id, 'DELIVERY', "
+                    "'PENDING_PAYMENT', 10.00, 0.00, 10.00)"
+                ),
+                {"id": order_id, "customer_id": customer_id, "slot_id": slot_id},
+            )
+
+        # Verify stock reservation positive quantity guard (qty > 0)
+        with pytest.raises(IntegrityError, match="ck_stock_reservations_qty"):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO stock_reservations ("
+                        "id, order_id, product_id, qty, status, expires_at"
+                        ") VALUES ("
+                        ":id, :order_id, :product_id, 0, 'ACTIVE', "
+                        "TIMESTAMPTZ '2026-12-04T11:30:00Z')"
+                    ),
+                    {"id": uuid4(), "order_id": order_id, "product_id": product_id},
+                )
+
+        # Verify payments EUR-only currency constraint (currency = 'EUR')
+        with pytest.raises(IntegrityError, match="ck_payments_currency"):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO payments ("
+                        "id, order_id, stripe_payment_intent_id, status, "
+                        "amount_authorized, currency"
+                        ") VALUES ("
+                        ":id, :order_id, 'pi_neg_test_001', 'REQUIRES_PAYMENT', 10.00, 'USD')"
+                    ),
+                    {"id": uuid4(), "order_id": order_id},
+                )
+
+        # Verify clean downgrade removes all schema objects, indexes, trigger, and function
         _run_alembic("downgrade", "base")
 
         async with engine.connect() as conn:
@@ -200,6 +329,60 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                 ).all()
             )
             assert EXPECTED_TABLES.isdisjoint(tables_after_down)
+
+            indexes_after_down = set(
+                (
+                    await conn.scalars(
+                        text(
+                            "SELECT indexname FROM pg_indexes "
+                            "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+                        )
+                    )
+                ).all()
+            )
+            assert indexes_after_down == set()
+
+            constraints_after_down = set(
+                (
+                    await conn.scalars(
+                        text(
+                            "SELECT c.conname FROM pg_constraint c "
+                            "JOIN pg_namespace ns ON ns.oid = c.connamespace "
+                            "JOIN pg_class tbl ON tbl.oid = c.conrelid "
+                            "WHERE ns.nspname = 'public' AND tbl.relname <> 'alembic_version'"
+                        )
+                    )
+                ).all()
+            )
+            assert constraints_after_down == set()
+
+            triggers_after_down = set(
+                (
+                    await conn.scalars(
+                        text(
+                            "SELECT t.tgname FROM pg_trigger t "
+                            "JOIN pg_class tbl ON tbl.oid = t.tgrelid "
+                            "JOIN pg_namespace ns ON ns.oid = tbl.relnamespace "
+                            "WHERE ns.nspname = 'public' AND NOT t.tgisinternal"
+                        )
+                    )
+                ).all()
+            )
+            assert triggers_after_down == set()
+
+            functions_after_down = set(
+                (
+                    await conn.scalars(
+                        text(
+                            "SELECT p.proname FROM pg_proc p "
+                            "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                            "WHERE ns.nspname = 'public' "
+                            "AND p.proname = 'prevent_audit_logs_mutation'"
+                        )
+                    )
+                ).all()
+            )
+            assert functions_after_down == set()
 
         # Verify re-upgrade succeeds cleanly
         _run_alembic("upgrade", "head")
