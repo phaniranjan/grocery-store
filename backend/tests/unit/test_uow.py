@@ -5,16 +5,19 @@ from app.core.uow import SqlAlchemyUnitOfWork
 
 
 class _FakeAsyncSession:
-    def __init__(self) -> None:
+    def __init__(self, *, fail_on_commit: bool = False) -> None:
         self.commits = 0
         self.rollbacks = 0
         self.closed = False
+        self.fail_on_commit = fail_on_commit
         self.added: list[Any] = []
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
 
     async def commit(self) -> None:
+        if self.fail_on_commit:
+            raise RuntimeError("commit failed")
         self.commits += 1
 
     async def rollback(self) -> None:
@@ -84,6 +87,64 @@ async def test_uow_rolls_back_if_exited_without_explicit_commit() -> None:
     assert fake_session.commits == 0
     assert fake_session.rollbacks == 1
     assert fake_session.closed is True
+
+
+@pytest.mark.unit
+async def test_uow_supports_explicit_rollback_before_completion() -> None:
+    fake_session = _FakeAsyncSession()
+    uow = SqlAlchemyUnitOfWork(session_factory=lambda: fake_session)  # type: ignore[arg-type]
+
+    async with uow:
+        _FakeRepoA(uow.session).save("discarded")
+        await uow.rollback()
+        _FakeRepoB(uow.session).save("kept")
+        await uow.commit()
+
+    assert fake_session.rollbacks == 1
+    assert fake_session.commits == 1
+    assert fake_session.closed is True
+
+
+@pytest.mark.unit
+async def test_uow_cannot_commit_twice_or_reuse_after_completion() -> None:
+    fake_session = _FakeAsyncSession()
+    uow = SqlAlchemyUnitOfWork(session_factory=lambda: fake_session)  # type: ignore[arg-type]
+
+    async with uow:
+        _FakeRepoA(uow.session).save("order-1")
+        await uow.commit()
+
+        with pytest.raises(RuntimeError, match="already"):
+            await uow.commit()
+
+        with pytest.raises(RuntimeError, match="already"):
+            await uow.rollback()
+
+        with pytest.raises(RuntimeError, match="already"):
+            _ = uow.session
+
+    with pytest.raises(RuntimeError, match="reused"):
+        async with uow:
+            pass
+
+
+@pytest.mark.unit
+async def test_uow_commit_failure_rolls_back_closes_and_prevents_reuse() -> None:
+    fake_session = _FakeAsyncSession(fail_on_commit=True)
+    uow = SqlAlchemyUnitOfWork(session_factory=lambda: fake_session)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        async with uow:
+            _FakeRepoA(uow.session).save("order-1")
+            await uow.commit()
+
+    assert fake_session.commits == 0
+    assert fake_session.rollbacks == 1
+    assert fake_session.closed is True
+
+    with pytest.raises(RuntimeError, match="reused"):
+        async with uow:
+            pass
 
 
 @pytest.mark.unit

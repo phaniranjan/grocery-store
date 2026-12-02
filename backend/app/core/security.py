@@ -1,4 +1,5 @@
 import hashlib
+import math
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,7 @@ class AccessTokenPayload:
     sub: str
     role: UserRole
     jti: str
+    iat: datetime
     exp: datetime
 
 
@@ -88,19 +90,37 @@ def create_access_token(
     return jwt.encode(claims, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
+def _parse_numeric_timestamp(raw_value: object, *, claim_name: str) -> datetime:
+    if (
+        isinstance(raw_value, bool)
+        or not isinstance(raw_value, int | float)
+        or not math.isfinite(raw_value)
+    ):
+        raise AuthenticationError(f"Malformed '{claim_name}' claim in access token.")
+    try:
+        return datetime.fromtimestamp(raw_value, tz=UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise AuthenticationError(f"Malformed '{claim_name}' claim in access token.") from exc
+
+
 def decode_access_token(
     token: str,
     *,
     settings: Settings,
     now: datetime | None = None,
 ) -> AccessTokenPayload:
-    """Decode and validate a JWT access token, checking expiry against optional test time."""
+    """Decode and validate a JWT access token, enforcing signature and all required claims."""
     try:
         decoded = jwt.decode(
             token,
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
-            options={"verify_exp": False},
+            options={
+                "verify_signature": True,
+                "verify_exp": False,
+                "verify_iat": False,
+                "require": ["sub", "jti", "iat", "exp", "type", "role"],
+            },
         )
     except jwt.PyJWTError as exc:
         raise AuthenticationError("Invalid access token.") from exc
@@ -108,27 +128,38 @@ def decode_access_token(
     if decoded.get("type") != "access":
         raise AuthenticationError("Invalid access token type.")
 
-    exp_raw = decoded.get("exp")
     sub_raw = decoded.get("sub")
-    role_raw = decoded.get("role")
+    if not isinstance(sub_raw, str) or not sub_raw.strip():
+        raise AuthenticationError("Access token subject must be a non-empty string.")
+
     jti_raw = decoded.get("jti")
+    if not isinstance(jti_raw, str) or not jti_raw.strip():
+        raise AuthenticationError("Access token JTI must be a non-empty string.")
 
-    if not isinstance(exp_raw, int | float) or not isinstance(sub_raw, str):
-        raise AuthenticationError("Invalid access token claims.")
+    iat_dt = _parse_numeric_timestamp(decoded.get("iat"), claim_name="iat")
+    exp_dt = _parse_numeric_timestamp(decoded.get("exp"), claim_name="exp")
 
-    exp_dt = datetime.fromtimestamp(exp_raw, tz=UTC)
+    if exp_dt <= iat_dt:
+        raise AuthenticationError("Access token expiration must be after issued-at time.")
+
     check_now = now or datetime.now(UTC)
+    if iat_dt > check_now:
+        raise AuthenticationError("Access token cannot be issued in the future.")
     if check_now >= exp_dt:
         raise AuthenticationError("Access token has expired.")
 
+    role_raw = decoded.get("role")
+    if not isinstance(role_raw, str):
+        raise AuthenticationError("Invalid access token role.")
     try:
-        role = UserRole(str(role_raw))
+        role = UserRole(role_raw)
     except ValueError as exc:
         raise AuthenticationError("Invalid access token role.") from exc
 
     return AccessTokenPayload(
         sub=sub_raw,
         role=role,
-        jti=str(jti_raw or ""),
+        jti=jti_raw,
+        iat=iat_dt,
         exp=exp_dt,
     )

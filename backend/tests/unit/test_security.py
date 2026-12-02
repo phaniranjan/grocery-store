@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import jwt
 import pytest
 from app.config import Settings
 from app.core.exceptions import AuthenticationError
@@ -11,6 +13,10 @@ from app.core.security import (
     generate_opaque_token,
     hash_token_sha256,
 )
+
+
+def _encode_raw(claims: dict[str, Any], settings: Settings) -> str:
+    return jwt.encode(claims, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
 @pytest.mark.unit
@@ -58,6 +64,8 @@ def test_jwt_access_token_round_trip_and_tamper_rejection() -> None:
     assert payload.sub == "user-123"
     assert payload.role == UserRole.CUSTOMER
     assert payload.jti
+    assert payload.iat == now
+    assert payload.exp == now + timedelta(minutes=15)
 
     with pytest.raises(AuthenticationError, match="expired"):
         decode_access_token(token, settings=settings, now=now + timedelta(minutes=16))
@@ -68,3 +76,97 @@ def test_jwt_access_token_round_trip_and_tamper_rejection() -> None:
     )
     with pytest.raises(AuthenticationError, match="Invalid"):
         decode_access_token(token, settings=wrong_settings, now=now + timedelta(minutes=1))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("missing_claim", ["sub", "jti", "iat", "exp", "type", "role"])
+def test_jwt_rejects_missing_required_claims(missing_claim: str) -> None:
+    settings = Settings(
+        app_env="test",
+        jwt_secret_key="test-secret-key-with-at-least-32-bytes",
+    )
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
+    claims: dict[str, Any] = {
+        "sub": "user-123",
+        "role": UserRole.CUSTOMER.value,
+        "type": "access",
+        "jti": "jti-123",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=15)).timestamp()),
+    }
+    del claims[missing_claim]
+
+    token = _encode_raw(claims, settings)
+    with pytest.raises(AuthenticationError):
+        decode_access_token(token, settings=settings, now=now + timedelta(minutes=1))
+
+
+@pytest.mark.unit
+def test_jwt_rejects_empty_subject_or_jti_and_bad_types() -> None:
+    settings = Settings(
+        app_env="test",
+        jwt_secret_key="test-secret-key-with-at-least-32-bytes",
+    )
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
+    base: dict[str, Any] = {
+        "sub": "user-123",
+        "role": UserRole.CUSTOMER.value,
+        "type": "access",
+        "jti": "jti-123",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=15)).timestamp()),
+    }
+
+    for field, bad_val in [
+        ("sub", ""),
+        ("sub", "   "),
+        ("jti", ""),
+        ("jti", "   "),
+        ("exp", "not-a-timestamp"),
+        ("exp", True),
+        ("iat", "not-a-timestamp"),
+        ("iat", False),
+        ("type", "refresh"),
+        ("role", "SUPERUSER"),
+    ]:
+        mutated = {**base, field: bad_val}
+        token = _encode_raw(mutated, settings)
+        with pytest.raises(AuthenticationError):
+            decode_access_token(token, settings=settings, now=now + timedelta(minutes=1))
+
+
+@pytest.mark.unit
+def test_jwt_rejects_future_issued_and_exp_not_after_iat() -> None:
+    settings = Settings(
+        app_env="test",
+        jwt_secret_key="test-secret-key-with-at-least-32-bytes",
+    )
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
+
+    future_token = _encode_raw(
+        {
+            "sub": "user-123",
+            "role": UserRole.CUSTOMER.value,
+            "type": "access",
+            "jti": "jti-future",
+            "iat": int((now + timedelta(minutes=5)).timestamp()),
+            "exp": int((now + timedelta(minutes=20)).timestamp()),
+        },
+        settings,
+    )
+    with pytest.raises(AuthenticationError, match="future"):
+        decode_access_token(future_token, settings=settings, now=now)
+
+    non_increasing_token = _encode_raw(
+        {
+            "sub": "user-123",
+            "role": UserRole.CUSTOMER.value,
+            "type": "access",
+            "jti": "jti-equal",
+            "iat": int(now.timestamp()),
+            "exp": int(now.timestamp()),
+        },
+        settings,
+    )
+    with pytest.raises(AuthenticationError, match="after issued-at"):
+        decode_access_token(non_increasing_token, settings=settings, now=now)

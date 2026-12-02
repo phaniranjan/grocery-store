@@ -1,3 +1,4 @@
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -9,6 +10,15 @@ from app.api.health import router as health_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging, request_id_ctx
+
+_SAFE_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def resolve_request_id(header_value: str | None) -> str:
+    """Validate incoming X-Request-ID (<=128 safe ASCII chars) or generate a fresh UUID."""
+    if header_value is not None and _SAFE_REQUEST_ID_PATTERN.fullmatch(header_value):
+        return header_value
+    return str(uuid4())
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -37,7 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        req_id = request.headers.get("X-Request-ID") or str(uuid4())
+        req_id = resolve_request_id(request.headers.get("X-Request-ID"))
         request.state.request_id = req_id
         ctx_token = request_id_ctx.set(req_id)
         try:

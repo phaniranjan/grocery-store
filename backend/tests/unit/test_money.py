@@ -12,6 +12,13 @@ from app.core.money import (
     to_stripe_cents,
 )
 
+NON_FINITE_DECIMALS = [
+    Decimal("NaN"),
+    Decimal("sNaN"),
+    Decimal("Infinity"),
+    Decimal("-Infinity"),
+]
+
 
 @pytest.mark.unit
 def test_to_decimal_rejects_float_inputs() -> None:
@@ -20,6 +27,48 @@ def test_to_decimal_rejects_float_inputs() -> None:
 
     assert to_decimal("12.99") == Decimal("12.99")
     assert to_decimal(5) == Decimal("5")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_value", [*NON_FINITE_DECIMALS, "NaN", "Infinity", "-Infinity", "inf"])
+def test_to_decimal_rejects_non_finite_values(bad_value: Decimal | str) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        to_decimal(bad_value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_decimal", NON_FINITE_DECIMALS)
+def test_all_financial_functions_reject_non_finite_decimals(bad_decimal: Decimal) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        quantize_eur(bad_decimal)
+
+    with pytest.raises(ValueError, match="finite"):
+        to_stripe_cents(bad_decimal)
+
+    with pytest.raises(ValueError, match="finite"):
+        extract_vat_from_gross(bad_decimal, Decimal("0.2300"))
+
+    with pytest.raises(ValueError, match="finite"):
+        extract_vat_from_gross(Decimal("10.00"), bad_decimal)
+
+    if not bad_decimal.is_snan():
+        with pytest.raises(ValueError, match="finite"):
+            extract_vat_bucket_level({bad_decimal: [Decimal("10.00")]})
+
+    with pytest.raises(ValueError, match="finite"):
+        extract_vat_bucket_level({Decimal("0.2300"): [bad_decimal]})
+
+    with pytest.raises(ValueError, match="finite"):
+        calculate_line_drs_deposit(bad_decimal, Decimal("1"))
+
+    with pytest.raises(ValueError, match="finite"):
+        calculate_line_drs_deposit(Decimal("0.15"), bad_decimal)
+
+    with pytest.raises(ValueError, match="finite"):
+        allocate_proportional_discount([bad_decimal], Decimal("0.00"))
+
+    with pytest.raises(ValueError, match="finite"):
+        allocate_proportional_discount([Decimal("10.00")], bad_decimal)
 
 
 @pytest.mark.unit
