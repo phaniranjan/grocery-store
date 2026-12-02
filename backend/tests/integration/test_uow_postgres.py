@@ -46,10 +46,9 @@ async def uow_test_table() -> AsyncIterator[tuple[str, SqlAlchemyUnitOfWork]]:
                 f"""
                 CREATE TABLE {table_name} (
                     id SERIAL PRIMARY KEY,
-                    item_key VARCHAR(64) NOT NULL UNIQUE,
+                    item_key VARCHAR(64) NOT NULL,
                     item_val INTEGER NOT NULL,
-                    CONSTRAINT ck_positive_deferred
-                        CHECK (item_val > 0) DEFERRABLE INITIALLY DEFERRED
+                    CONSTRAINT uq_{table_name}_key UNIQUE (item_key) DEFERRABLE INITIALLY DEFERRED
                 )
                 """
             )
@@ -126,8 +125,8 @@ async def test_uow_commit_failure_rolls_back_and_closes_session_in_postgres(
     with pytest.raises(IntegrityError):
         async with uow:
             captured_session = uow.session
-            await _TestRepoA(uow.session).insert_item(table_name, "valid-row", 10)
-            await _TestRepoB(uow.session).insert_item(table_name, "invalid-deferred", -5)
+            await _TestRepoA(uow.session).insert_item(table_name, "dup-key", 10)
+            await _TestRepoB(uow.session).insert_item(table_name, "dup-key", 20)
             await uow.commit()
 
     assert captured_session is not None
