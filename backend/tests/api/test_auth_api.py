@@ -8,9 +8,10 @@ from app.core.exceptions import ConflictError
 from app.core.security import PasswordHasher, UserRole
 from app.main import create_app
 from app.modules.auth.dependencies import get_auth_service
-from app.modules.auth.models import RefreshTokenModel, UserModel
+from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 from app.modules.auth.service import AuthService
 from app.modules.customers.models import CustomerProfileModel
+from app.modules.notifications.models import OutboxJobModel
 from httpx import ASGITransport, AsyncClient
 
 
@@ -38,9 +39,15 @@ class _ApiFakeUoW:
 
 
 class _MemoryAuthRepo:
-    def __init__(self, users: dict[str, UserModel], tokens: list[RefreshTokenModel]) -> None:
+    def __init__(
+        self,
+        users: dict[str, UserModel],
+        tokens: list[RefreshTokenModel],
+        reset_tokens: list[PasswordResetTokenModel],
+    ) -> None:
         self._users = users
         self._tokens = tokens
+        self._reset_tokens = reset_tokens
 
     async def get_user_by_email(self, email: str) -> UserModel | None:
         return self._users.get(email)
@@ -93,6 +100,34 @@ class _MemoryAuthRepo:
             if token.user_id == user_id and token.revoked_at is None:
                 token.revoked_at = revoked_at
 
+    async def add_password_reset_token(
+        self,
+        token: PasswordResetTokenModel,
+    ) -> PasswordResetTokenModel:
+        self._reset_tokens.append(token)
+        return token
+
+    async def get_password_reset_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> PasswordResetTokenModel | None:
+        _ = for_update
+        for token in self._reset_tokens:
+            if token.token_hash == token_hash:
+                return token
+        return None
+
+
+class _MemoryOutboxRepo:
+    def __init__(self, jobs: list[OutboxJobModel]) -> None:
+        self._jobs = jobs
+
+    async def add_job(self, job: OutboxJobModel) -> OutboxJobModel:
+        self._jobs.append(job)
+        return job
+
 
 class _MemoryCustomerRepo:
     def __init__(self, profiles: dict[UUID, CustomerProfileModel]) -> None:
@@ -106,16 +141,25 @@ class _MemoryCustomerRepo:
         return self._profiles.get(user_id)
 
 
-def _create_test_client() -> tuple[
+def _create_test_client(
+    *,
+    rate_limit_requests: int = 5,
+) -> tuple[
     AsyncClient,
     dict[str, UserModel],
     list[RefreshTokenModel],
     list[datetime],
+    list[OutboxJobModel],
 ]:
-    settings = Settings(app_env="test")
+    settings = Settings(
+        app_env="test",
+        password_reset_rate_limit_requests=rate_limit_requests,
+    )
     app = create_app(settings)
     users: dict[str, UserModel] = {}
     tokens: list[RefreshTokenModel] = []
+    reset_tokens: list[PasswordResetTokenModel] = []
+    outbox_jobs: list[OutboxJobModel] = []
     profiles: dict[UUID, CustomerProfileModel] = {}
     clock_box = [datetime.now(UTC)]
 
@@ -123,18 +167,19 @@ def _create_test_client() -> tuple[
         uow_factory=lambda: _ApiFakeUoW(),  # type: ignore[arg-type,return-value]
         settings=settings,
         password_hasher=PasswordHasher(),
-        auth_repo_factory=lambda _s: _MemoryAuthRepo(users, tokens),
+        auth_repo_factory=lambda _s: _MemoryAuthRepo(users, tokens, reset_tokens),
         customer_repo_factory=lambda _s: _MemoryCustomerRepo(profiles),
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(outbox_jobs),
         clock=lambda: clock_box[0],
     )
     app.dependency_overrides[get_auth_service] = lambda: service
     client = AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver")
-    return client, users, tokens, clock_box
+    return client, users, tokens, clock_box, outbox_jobs
 
 
 @pytest.mark.api
 async def test_auth_register_and_login_http_contract() -> None:
-    client, users, _tokens, _clock = _create_test_client()
+    client, users, _tokens, _clock, _jobs = _create_test_client()
     async with client:
         register_resp = await client.post(
             "/api/v1/auth/register",
@@ -205,7 +250,7 @@ async def test_auth_register_and_login_http_contract() -> None:
 
 @pytest.mark.api
 async def test_auth_register_rejects_short_password_and_invalid_email() -> None:
-    client, _users, _tokens, _clock = _create_test_client()
+    client, _users, _tokens, _clock, _jobs = _create_test_client()
     async with client:
         resp = await client.post(
             "/api/v1/auth/register",
@@ -222,7 +267,7 @@ async def test_auth_register_rejects_short_password_and_invalid_email() -> None:
 
 @pytest.mark.api
 async def test_auth_refresh_rotation_replay_revocation_and_logout_http_contract() -> None:
-    client, _users, tokens, clock_box = _create_test_client()
+    client, _users, tokens, clock_box, _jobs = _create_test_client()
     async with client:
         reg_resp = await client.post(
             "/api/v1/auth/register",
@@ -319,3 +364,93 @@ async def test_auth_refresh_rotation_replay_revocation_and_logout_http_contract(
         expired_resp = await client.post("/api/v1/auth/refresh", json={"refresh_token": t4})
         assert expired_resp.status_code == 401
         assert expired_resp.json()["error"]["code"] == "REFRESH_TOKEN_EXPIRED"
+
+
+@pytest.mark.api
+async def test_auth_password_reset_and_me_http_contract() -> None:
+    client, _users, _tokens, _clock, outbox_jobs = _create_test_client(rate_limit_requests=3)
+    async with client:
+        reg_resp = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "reset-api@example.ie",
+                "password": "OldPassword123!",
+                "first_name": "Siobhan",
+                "last_name": "Burke",
+                "phone": "+353871234567",
+            },
+        )
+        assert reg_resp.status_code == 201
+        access_token = reg_resp.json()["access_token"]
+        refresh_token = reg_resp.json()["refresh_token"]
+
+        me_resp = await client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        assert me_resp.status_code == 200
+        assert me_resp.json()["email"] == "reset-api@example.ie"
+
+        # Identical 202 response for unknown vs existing emails (no email enumeration)
+        unknown_req = await client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "nobody@example.ie"},
+        )
+        known_req = await client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "RESET-API@example.ie"},
+        )
+        assert unknown_req.status_code == 202
+        assert known_req.status_code == 202
+        assert unknown_req.json() == known_req.json()
+        assert len(outbox_jobs) == 1
+
+        raw_reset_token = str(outbox_jobs[0].payload["reset_token"])
+
+        # Rate limiting kicks in after max_requests from same IP
+        third_req = await client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "another@example.ie"},
+        )
+        assert third_req.status_code == 202
+        fourth_req = await client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "fourth@example.ie"},
+        )
+        assert fourth_req.status_code == 429
+        assert fourth_req.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+
+        # Confirm reset updates password and revokes active refresh token
+        confirm_resp = await client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={"token": raw_reset_token, "new_password": "NewSecurePassword123!"},
+        )
+        assert confirm_resp.status_code == 200
+
+        # Replaying single-use reset token fails
+        replay_confirm = await client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={"token": raw_reset_token, "new_password": "AnotherPassword123!"},
+        )
+        assert replay_confirm.status_code == 401
+        assert replay_confirm.json()["error"]["code"] == "INVALID_RESET_TOKEN"
+
+        # Prior refresh token was revoked on password reset
+        stale_refresh = await client.post(
+            "/api/v1/auth/refresh",
+            json={"refresh_token": refresh_token},
+        )
+        assert stale_refresh.status_code == 401
+        assert stale_refresh.json()["error"]["code"] == "REFRESH_TOKEN_REVOKED"
+
+        # Old password rejected, new password succeeds
+        old_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "reset-api@example.ie", "password": "OldPassword123!"},
+        )
+        assert old_login.status_code == 401
+        new_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "reset-api@example.ie", "password": "NewSecurePassword123!"},
+        )
+        assert new_login.status_code == 200

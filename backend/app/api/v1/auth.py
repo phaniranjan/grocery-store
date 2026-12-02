@@ -1,13 +1,21 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, status
+from fastapi import APIRouter, Body, Depends, Request, status
 
-from app.modules.auth.dependencies import get_auth_service, get_current_user
+from app.modules.auth.dependencies import (
+    get_auth_service,
+    get_current_user,
+    get_password_reset_rate_limiter,
+)
+from app.modules.auth.rate_limiter import SlidingWindowRateLimiter
 from app.modules.auth.schemas import (
     AuthenticatedUserResponse,
     AuthTokenResponse,
     LoginRequest,
     LogoutRequest,
+    PasswordResetConfirmRequest,
+    PasswordResetRequest,
+    PasswordResetResponse,
     RefreshRequest,
     RegisterRequest,
 )
@@ -69,3 +77,46 @@ async def logout(
         user_id=current_user.id,
         refresh_token=payload.refresh_token if payload is not None else None,
     )
+
+
+@router.post(
+    "/password-reset/request",
+    response_model=PasswordResetResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Request a password reset email without exposing account existence",
+)
+async def request_password_reset(
+    request: Request,
+    payload: PasswordResetRequest,
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+    rate_limiter: Annotated[SlidingWindowRateLimiter, Depends(get_password_reset_rate_limiter)],
+) -> PasswordResetResponse:
+    client_host = request.client.host if request.client is not None else "unknown"
+    rate_limiter.check(f"ip:{client_host}")
+    rate_limiter.check(f"email:{payload.email}")
+    return await auth_service.request_password_reset(payload)
+
+
+@router.post(
+    "/password-reset/confirm",
+    response_model=PasswordResetResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Confirm single-use password reset token and revoke all active sessions",
+)
+async def confirm_password_reset(
+    payload: PasswordResetConfirmRequest,
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+) -> PasswordResetResponse:
+    return await auth_service.confirm_password_reset(payload)
+
+
+@router.get(
+    "/me",
+    response_model=AuthenticatedUserResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get current authenticated user identity and role",
+)
+async def get_me(
+    current_user: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
+) -> AuthenticatedUserResponse:
+    return current_user

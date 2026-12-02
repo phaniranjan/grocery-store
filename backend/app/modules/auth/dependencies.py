@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Annotated
 from uuid import UUID
 
@@ -5,9 +6,10 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import Settings, get_settings
-from app.core.exceptions import AuthenticationError
-from app.core.security import PasswordHasher, decode_access_token
+from app.core.exceptions import AuthenticationError, PermissionDeniedError
+from app.core.security import PasswordHasher, UserRole, decode_access_token
 from app.core.uow import SqlAlchemyUnitOfWork
+from app.modules.auth.rate_limiter import SlidingWindowRateLimiter
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.auth.service import AuthService
 
@@ -30,6 +32,21 @@ def get_auth_service(request: Request) -> AuthService:
         settings=settings,
         password_hasher=_PASSWORD_HASHER,
     )
+
+
+def get_password_reset_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+    """Resolve the per-application password-reset rate limiter."""
+    limiter: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "password_reset_rate_limiter", None
+    )
+    if limiter is None:
+        settings = get_auth_settings(request)
+        limiter = SlidingWindowRateLimiter(
+            max_requests=settings.password_reset_rate_limit_requests,
+            window_seconds=settings.password_reset_rate_limit_window_seconds,
+        )
+        request.app.state.password_reset_rate_limiter = limiter
+    return limiter
 
 
 async def get_current_user(
@@ -56,3 +73,31 @@ async def get_current_user(
         raise AuthenticationError("Invalid access token subject.") from exc
 
     return await auth_service.get_authenticated_user(user_id)
+
+
+def require_roles(
+    *allowed_roles: UserRole,
+) -> Callable[[AuthenticatedUserResponse], AuthenticatedUserResponse]:
+    """Enforce role-based access control on authenticated endpoints."""
+    allowed = frozenset(allowed_roles)
+
+    def _role_guard(
+        current_user: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
+    ) -> AuthenticatedUserResponse:
+        if current_user.role not in allowed:
+            raise PermissionDeniedError(
+                "You do not have permission to perform this action.",
+                code="INSUFFICIENT_PERMISSIONS",
+            )
+        return current_user
+
+    return _role_guard
+
+
+require_picker_staff = require_roles(
+    UserRole.PICKER_STAFF,
+    UserRole.STORE_MANAGER,
+    UserRole.ADMIN,
+)
+require_store_manager = require_roles(UserRole.STORE_MANAGER, UserRole.ADMIN)
+require_admin = require_roles(UserRole.ADMIN)

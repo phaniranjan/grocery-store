@@ -15,12 +15,15 @@ from app.core.security import (
     hash_token_sha256,
 )
 from app.core.uow import UnitOfWork
-from app.modules.auth.models import RefreshTokenModel, UserModel
+from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 from app.modules.auth.repository import AuthRepository, SqlAlchemyAuthRepository
 from app.modules.auth.schemas import (
     AuthenticatedUserResponse,
     AuthTokenResponse,
     LoginRequest,
+    PasswordResetConfirmRequest,
+    PasswordResetRequest,
+    PasswordResetResponse,
     RefreshRequest,
     RegisterRequest,
 )
@@ -29,6 +32,8 @@ from app.modules.customers.repository import (
     CustomerProfileRepository,
     SqlAlchemyCustomerProfileRepository,
 )
+from app.modules.notifications.models import OutboxJobModel
+from app.modules.notifications.repository import OutboxRepository, SqlAlchemyOutboxRepository
 
 
 def _utc_now() -> datetime:
@@ -59,6 +64,7 @@ class AuthService:
         customer_repo_factory: Callable[
             [Any], CustomerProfileRepository
         ] = SqlAlchemyCustomerProfileRepository,
+        outbox_repo_factory: Callable[[Any], OutboxRepository] = SqlAlchemyOutboxRepository,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._uow_factory = uow_factory
@@ -66,6 +72,7 @@ class AuthService:
         self._password_hasher = password_hasher or PasswordHasher()
         self._auth_repo_factory = auth_repo_factory
         self._customer_repo_factory = customer_repo_factory
+        self._outbox_repo_factory = outbox_repo_factory
         self._clock = clock
         self._dummy_hash = self._password_hasher.hash_password("timing-constant-dummy-secret")
 
@@ -276,3 +283,88 @@ class AuthService:
                     code="INACTIVE_ACCOUNT",
                 )
             return _to_user_response(user)
+
+    async def request_password_reset(
+        self,
+        payload: PasswordResetRequest,
+    ) -> PasswordResetResponse:
+        """Issue a 30-min hashed reset token + outbox email job without enumerating accounts."""
+        now = self._clock()
+        generic_response = PasswordResetResponse(
+            message=(
+                "If an account exists for that email, password reset instructions have been sent."
+            )
+        )
+
+        async with self._uow_factory() as uow:
+            auth_repo = self._auth_repo_factory(uow.session)
+            user = await auth_repo.get_user_by_email(payload.email)
+            if user is None or not user.is_active:
+                return generic_response
+
+            raw_token = generate_opaque_token()
+            expires_at = now + timedelta(minutes=self._settings.password_reset_token_expire_minutes)
+            reset_record = PasswordResetTokenModel(
+                id=uuid4(),
+                user_id=user.id,
+                token_hash=hash_token_sha256(raw_token),
+                expires_at=expires_at,
+                created_at=now,
+            )
+            await auth_repo.add_password_reset_token(reset_record)
+
+            outbox_repo = self._outbox_repo_factory(uow.session)
+            await outbox_repo.add_job(
+                OutboxJobModel(
+                    id=uuid4(),
+                    job_type="EMAIL_PASSWORD_RESET",
+                    dedupe_key=f"pw_reset:{reset_record.id}",
+                    payload={
+                        "user_id": str(user.id),
+                        "email": user.email,
+                        "reset_token": raw_token,
+                        "expires_at": expires_at.isoformat(),
+                    },
+                    created_at=now,
+                )
+            )
+            await uow.commit()
+            return generic_response
+
+    async def confirm_password_reset(
+        self,
+        payload: PasswordResetConfirmRequest,
+    ) -> PasswordResetResponse:
+        """Validate single-use reset token, update password, and revoke all refresh tokens."""
+        now = self._clock()
+        token_hash = hash_token_sha256(payload.token)
+
+        async with self._uow_factory() as uow:
+            auth_repo = self._auth_repo_factory(uow.session)
+            reset_token = await auth_repo.get_password_reset_token_by_hash(
+                token_hash,
+                for_update=True,
+            )
+            if (
+                reset_token is None
+                or reset_token.used_at is not None
+                or reset_token.expires_at <= now
+            ):
+                raise AuthenticationError(
+                    "Invalid or expired password reset token.",
+                    code="INVALID_RESET_TOKEN",
+                )
+
+            user = await auth_repo.get_user_by_id(reset_token.user_id)
+            if user is None or not user.is_active:
+                raise AuthenticationError(
+                    "Invalid or expired password reset token.",
+                    code="INVALID_RESET_TOKEN",
+                )
+
+            reset_token.used_at = now
+            user.password_hash = self._password_hasher.hash_password(payload.new_password)
+            user.updated_at = now
+            await auth_repo.revoke_all_user_refresh_tokens(user.id, revoked_at=now)
+            await uow.commit()
+            return PasswordResetResponse(message="Password has been reset successfully.")

@@ -8,6 +8,7 @@ from app.core.exceptions import (
     ExternalServiceUnavailableError,
     NotFoundError,
     PermissionDeniedError,
+    RateLimitExceededError,
     ValidationDomainError,
 )
 from app.core.logging import request_id_ctx
@@ -18,6 +19,7 @@ _STATUS_MAP: tuple[tuple[type[DomainException], int], ...] = (
     (NotFoundError, status.HTTP_404_NOT_FOUND),
     (ConflictError, status.HTTP_409_CONFLICT),
     (ValidationDomainError, status.HTTP_422_UNPROCESSABLE_CONTENT),
+    (RateLimitExceededError, status.HTTP_429_TOO_MANY_REQUESTS),
     (ExternalServiceUnavailableError, status.HTTP_503_SERVICE_UNAVAILABLE),
 )
 
