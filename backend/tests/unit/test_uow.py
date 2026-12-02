@@ -97,12 +97,23 @@ async def test_uow_supports_explicit_rollback_before_completion() -> None:
     async with uow:
         _FakeRepoA(uow.session).save("discarded")
         await uow.rollback()
-        _FakeRepoB(uow.session).save("kept")
-        await uow.commit()
+
+        with pytest.raises(RuntimeError, match="already been rolled back"):
+            _ = uow.session
+
+        with pytest.raises(RuntimeError, match="already been rolled back"):
+            await uow.commit()
+
+        with pytest.raises(RuntimeError, match="already been rolled back"):
+            await uow.rollback()
 
     assert fake_session.rollbacks == 1
-    assert fake_session.commits == 1
+    assert fake_session.commits == 0
     assert fake_session.closed is True
+
+    with pytest.raises(RuntimeError, match="reused"):
+        async with uow:
+            pass
 
 
 @pytest.mark.unit

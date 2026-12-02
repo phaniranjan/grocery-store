@@ -157,3 +157,40 @@ async def test_uow_and_session_cannot_be_reused_after_completion_in_postgres(
     with pytest.raises(RuntimeError, match="reused"):
         async with uow:
             pass
+
+
+@pytest.mark.integration
+async def test_uow_explicit_rollback_is_terminal_in_postgres(
+    uow_test_table: tuple[str, SqlAlchemyUnitOfWork],
+) -> None:
+    table_name, uow = uow_test_table
+    captured_session: AsyncSession | None = None
+
+    async with uow:
+        captured_session = uow.session
+        await _TestRepoA(uow.session).insert_item(table_name, "rolled-back", 42)
+        await uow.rollback()
+
+        with pytest.raises(RuntimeError, match="rolled back"):
+            _ = uow.session
+
+        with pytest.raises(RuntimeError, match="rolled back"):
+            await uow.commit()
+
+        with pytest.raises(RuntimeError, match="rolled back"):
+            await uow.rollback()
+
+    assert captured_session is not None
+    assert captured_session.in_transaction() is False
+    assert await _fetch_keys(table_name) == []
+
+    with pytest.raises(RuntimeError, match="reused"):
+        async with uow:
+            pass
+
+    fresh_uow = SqlAlchemyUnitOfWork(uow._session_factory)
+    async with fresh_uow:
+        await _TestRepoB(fresh_uow.session).insert_item(table_name, "fresh-tx", 99)
+        await fresh_uow.commit()
+
+    assert await _fetch_keys(table_name) == ["fresh-tx"]

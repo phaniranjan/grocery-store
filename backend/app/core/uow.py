@@ -31,16 +31,22 @@ class SqlAlchemyUnitOfWork:
         self._session_factory = session_factory
         self._session: AsyncSession | None = None
         self._committed = False
+        self._rolled_back = False
         self._exhausted = False
 
-    @property
-    def session(self) -> AsyncSession:
-        """Return the active AsyncSession; raises if outside context or already committed."""
+    def _ensure_active_uncompleted(self) -> AsyncSession:
         if self._session is None:
             raise RuntimeError("No active UnitOfWork context. Use 'async with uow:'.")
         if self._committed:
             raise RuntimeError("UnitOfWork transaction has already been committed.")
+        if self._rolled_back:
+            raise RuntimeError("UnitOfWork transaction has already been rolled back.")
         return self._session
+
+    @property
+    def session(self) -> AsyncSession:
+        """Return the active AsyncSession; raises if outside context or already completed."""
+        return self._ensure_active_uncompleted()
 
     async def __aenter__(self) -> Self:
         if self._exhausted:
@@ -49,6 +55,7 @@ class SqlAlchemyUnitOfWork:
             raise RuntimeError("UnitOfWork context is already active.")
         self._session = self._session_factory()
         self._committed = False
+        self._rolled_back = False
         return self
 
     async def __aexit__(
@@ -61,7 +68,7 @@ class SqlAlchemyUnitOfWork:
         if session is None:
             return
         try:
-            if exc_type is not None or not self._committed:
+            if not self._committed and not self._rolled_back:
                 await session.rollback()
         finally:
             try:
@@ -72,17 +79,12 @@ class SqlAlchemyUnitOfWork:
 
     async def commit(self) -> None:
         """Commit all repository changes once within this transaction boundary."""
-        if self._session is None:
-            raise RuntimeError("No active UnitOfWork context. Use 'async with uow:'.")
-        if self._committed:
-            raise RuntimeError("UnitOfWork has already been committed.")
-        await self._session.commit()
+        session = self._ensure_active_uncompleted()
+        await session.commit()
         self._committed = True
 
     async def rollback(self) -> None:
-        """Roll back pending changes before transaction completion."""
-        if self._session is None:
-            raise RuntimeError("No active UnitOfWork context. Use 'async with uow:'.")
-        if self._committed:
-            raise RuntimeError("UnitOfWork has already been committed.")
-        await self._session.rollback()
+        """Explicitly roll back pending changes and terminate this UnitOfWork."""
+        session = self._ensure_active_uncompleted()
+        await session.rollback()
+        self._rolled_back = True
