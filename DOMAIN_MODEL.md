@@ -126,36 +126,36 @@ stateDiagram-v2
 ---
 
 ### Module 5: Product Pricing and VAT (`pricing_vat`)
-- **Responsibilities**: Store Irish VAT categories, manage product retail prices (VAT-inclusive EUR), compute line-item net, VAT, gross, and optional DRS deposit totals using exact `Decimal` math.
+- **Responsibilities**: Store configurable Irish VAT categories, manage product retail prices (VAT-inclusive EUR) and per-unit DRS deposits, compute line-item net, VAT, gross, and extended DRS deposit totals using exact `Decimal` math.
 - **Entities**:
-  - `TaxCategory` (`id`, `code` [`ZERO`, `SECOND_REDUCED`, `REDUCED`, `STANDARD`], `name`, `rate` [`0.0000`, `0.0900`, `0.1350`, `0.2300`], `is_active`)
-  - `ProductPrice` (`id`, `product_id`, `unit_price_incl_vat`, `compare_at_price`, `valid_from`, `valid_to`)
-  - `PriceChangeAudit` (`id`, `product_id`, `old_price`, `new_price`, `changed_by_user_id`, `changed_at`)
-- **Relationships**: `TaxCategory` 1:N `Product`; `Product` 1:N `ProductPrice`.
+  - `TaxCategory` (`id`, `code`, `name`, `rate`, `is_active`) — rates are DB-configured (`NUMERIC(5, 4)`), never hardcoded.
+  - `Product` pricing attributes (`unit_price_incl_vat`, `compare_at_price`, `deposit_amount_eur` [per-unit DRS deposit], `tax_category_id`).
+- **Relationships**: `TaxCategory` 1:N `Product`; price/VAT mutations append an `AuditLog` entry (`before_state`, `after_state`).
 - **APIs**: `PUT /admin/products/{id}/price`, `GET /admin/tax-categories`, `PATCH /admin/tax-categories/{id}`.
 - **Business Rules**:
   - All prices are stored in `Decimal(12, 2)` EUR, inclusive of VAT (`>= 0`).
-  - Backwards VAT extraction formula: `net = (gross / (1 + rate)).quantize(Decimal("0.01"), ROUND_HALF_UP)`, `vat = gross - net`.
-  - When an order is placed, unit price, VAT rate, and extracted VAT amounts are **snapshotted** onto `order_items` so later price or tax changes never alter historical receipts.
+  - `products.deposit_amount_eur` is a **per-unit** deposit; `order_items.deposit_amount` is the **extended line total** (`deposit_amount_eur * ordered_qty`), carrying `0%` VAT and excluded from promotional discounts.
+  - Backwards VAT extraction formula: `net = (gross / (1 + rate)).quantize(Decimal("0.01"), ROUND_HALF_UP)`, `vat = gross - net` (supporting configurable `LINE_LEVEL` vs `BUCKET_LEVEL` rounding in `store_settings.vat_rounding_mode`).
+  - When an order is placed, unit price, allocated discount, tax category code, VAT rate, extracted VAT, and extended deposit amounts are **snapshotted** onto `order_items` so later price or tax changes never alter historical receipts.
 - **Dependencies**: `catalogue`, `auth` (audit user ID).
-- **Testing Requirements**: Exhaustive unit tests for Irish VAT rates (0%, 9%, 13.5%, 23%), rounding edge cases (half-cent rounding), mixed-VAT baskets, and DRS deposit non-taxable/non-discountable math.
+- **Testing Requirements**: Unit tests for configurable VAT rates, rounding edge cases (`ROUND_HALF_UP`), mixed-VAT baskets, and DRS per-unit vs extended-line deposit math.
 
 ---
 
 ### Module 6: Inventory Management (`inventory`)
-- **Responsibilities**: Maintain real-time stock quantities (`on_hand_qty`, `reserved_qty`), prevent overselling via row-level locks and reservations, log all stock movements, and surface low-stock alerts.
+- **Responsibilities**: Maintain real-time stock quantities (`on_hand_qty`, `reserved_qty`), prevent overselling via global lock ordering and reservations, log all stock movements, and surface low-stock alerts.
 - **Entities**:
   - `InventoryItem` (`product_id`, `on_hand_qty`, `reserved_qty`, `low_stock_threshold`, `version`, `updated_at`)
-  - `StockReservation` (`id`, `order_id`, `product_id`, `qty`, `expires_at`, `status` [`ACTIVE`, `COMMITTED`, `RELEASED`, `EXPIRED`])
-  - `InventoryMovement` (`id`, `product_id`, `delta_qty`, `reason` [`STOCK_TAKE`, `RESTOCK`, `ORDER_COMMIT`, `ORDER_CANCEL`, `DAMAGE`, `EXPIRY`], `reference_id`, `actor_user_id`, `created_at`)
+  - `StockReservation` (`id`, `order_id`, `product_id`, `qty`, `expires_at`, `status` [`ACTIVE`, `COMMITTED`, `RELEASED`, `EXPIRED`], `UNIQUE(order_id, product_id)`)
+  - `InventoryMovement` (`id`, `product_id`, `delta_qty`, `reason` [`RESTOCK`, `STOCK_TAKE`, `ORDER_COMMIT`, `ORDER_CANCEL`, `DAMAGE`, `EXPIRY`], `reference_id`, `note`, `actor_user_id`, `created_at`)
 - **Relationships**: `InventoryItem` 1:1 `Product`; `StockReservation` N:1 `Order`, N:1 `Product`.
-- **APIs**: `GET /admin/inventory`, `POST /admin/inventory/{product_id}/adjust`, `POST /admin/inventory/bulk-import`.
+- **APIs**: `GET /admin/inventory`, `POST /admin/inventory/{product_id}/adjust`, `POST /admin/inventory/bulk-import`, `GET /admin/inventory/{product_id}/movements`.
 - **Business Rules**:
   - `available_qty = on_hand_qty - reserved_qty` must always remain `>= 0` (enforced by DB `CHECK (on_hand_qty >= 0 AND reserved_qty >= 0 AND reserved_qty <= on_hand_qty)`).
-  - Multi-product reservations lock `inventory_items` in ascending `product_id` order (`SELECT ... FOR UPDATE`).
-  - Expired `ACTIVE` reservations (past 15-minute TTL) are released automatically by the background worker.
+  - Global deadlock-free lock ordering: **`Order` → `FulfilmentSlot` → `InventoryItem` (`ORDER BY product_id ASC`) → `StockReservation` (`ORDER BY product_id ASC`)**.
+  - Expired `ACTIVE` reservations (past 15-minute TTL) are released by the `RECOVER_STALE_PAYMENTS` recovery flow only after verifying Stripe PaymentIntent is not `succeeded`/`processing` and canceling it.
 - **Dependencies**: `catalogue`.
-- **Testing Requirements**: Concurrent PostgreSQL integration tests (`asyncio.gather` simulating 10 simultaneous checkouts for the last 2 units of a product — verifying zero overselling and zero deadlocks).
+- **Testing Requirements**: PostgreSQL integration tests for concurrent checkout of last available stock, reversed multi-product basket lock acquisition, checkout vs expiry race, payment webhook vs expiry race, and concurrent cancellation and inventory release.
 
 ---
 
@@ -175,60 +175,61 @@ stateDiagram-v2
 ---
 
 ### Module 8: Checkout (`checkout`)
-- **Responsibilities**: Orchestrate pre-checkout validation (address/Eircode, slot eligibility, minimum order, promo rules, stock), create atomic stock + slot reservations, calculate authoritative totals, and initialize Stripe PaymentIntents with idempotency.
+- **Responsibilities**: Orchestrate pre-checkout validation (tax confirmation guard, address/Eircode, slot eligibility, minimum order, promo rules, stock), create pending order + atomic slot/stock reservations, calculate authoritative totals, and initialize Stripe PaymentIntents with idempotency and failure recovery.
 - **Entities**:
-  - `IdempotencyKey` (`id`, `key`, `user_id`, `endpoint`, `request_hash`, `response_status`, `response_body`, `created_at`, `expires_at`)
-  - `StoreSettings` (`id`, `min_order_eur`, `delivery_fee_eur`, `free_delivery_threshold_eur`, `collection_fee_eur`, `allowed_eircode_prefixes`, `delivery_vat_mode`)
+  - `IdempotencyKey` (`id`, `key`, `user_id`, `endpoint`, `request_hash`, `status` [`IN_PROGRESS`, `COMPLETED`], `response_status`, `response_body`, `created_at`, `expires_at`)
+  - `StoreSettings` (`id`, `store_name`, `min_order_eur`, `delivery_fee_eur`, `free_delivery_threshold_eur`, `collection_fee_eur`, `delivery_vat_mode`, `vat_rounding_mode`, `tax_config_confirmed`, `tax_confirmed_at`, `allowed_eircode_prefixes`)
 - **Relationships**: Coordinates across `Cart`, `FulfilmentSlot`, `InventoryItem`, `Order`, `Payment`, and `Promotion`.
 - **APIs**: `POST /checkout/preview`, `POST /checkout/confirm`.
 - **Business Rules**:
-  - `POST /checkout/confirm` requires `Idempotency-Key` header; replaying the same key with the same payload returns the stored response; reusing the key with a different payload returns `422`.
+  - Checkout is blocked (`422 TAX_CONFIGURATION_UNCONFIRMED`) unless `store_settings.tax_config_confirmed == TRUE` and `delivery_vat_mode` / `vat_rounding_mode` are explicitly configured.
+  - `POST /checkout/confirm` requires `Idempotency-Key` header (`IN_PROGRESS` returns `409`, `COMPLETED` with same hash returns cached response, differing hash returns `422`).
   - Minimum order amount applies to merchandise subtotal (excluding delivery fee & DRS deposits).
-  - Entire DB side (order creation, stock reservation, slot increment) runs in one `UnitOfWork` transaction before invoking Stripe. If Stripe API call fails, the reservation is rolled back/released cleanly.
+  - **Tx1**: Inserts `Order` (`PENDING_PAYMENT`) first, then locks `FulfilmentSlot` → `InventoryItems (ORDER BY product_id ASC)` → inserts `StockReservations` (`ACTIVE`). If validation fails, `Tx1` rolls back cleanly. After `Tx1` commits, Stripe `PaymentIntent.create` uses deterministic `idempotency_key=f"pi_create_{order_id}"`: definitive Stripe rejections execute a lock-ordered compensating transaction (`Tx_Compensate`), whereas timeouts/5xx/uncertain status **never** release reservations (`503 PAYMENT_STATUS_UNCERTAIN`), preserving holds for retry or `RECOVER_STALE_PAYMENTS`.
 - **Dependencies**: `cart`, `customers`, `slots`, `inventory`, `pricing_vat`, `promotions`, `orders`, `payments`.
-- **Testing Requirements**: Integration tests for idempotency replay/conflict, minimum order rejection, slot full rejection, and Stripe failure rollback.
+- **Testing Requirements**: Integration tests for `tax_config_confirmed` guard, idempotency replay/`IN_PROGRESS`/conflict, slot full rejection, definitive Stripe rejection compensating transaction, and uncertain Stripe status hold preservation.
 
 ---
 
 ### Module 9: Orders (`orders`)
-- **Responsibilities**: Manage the authoritative order aggregate, line-item snapshots, auditable status transitions, customer cancellation before cutoff, picking & substitution recording, and variable-weight reconciliation.
+- **Responsibilities**: Manage the authoritative order aggregate, line-item snapshots, auditable status transitions, customer cancellation before cutoff, picking & substitution recording, and reconciliation.
 - **Entities**:
-  - `Order` (`id`, `order_number`, `customer_id`, `fulfilment_type` [`DELIVERY`, `COLLECTION`], `slot_id`, `status`, `subtotal_incl_vat`, `discount_amount`, `delivery_fee_incl_vat`, `deposit_total`, `vat_total`, `total_amount`, `promo_code`, `notes`, `version`, `created_at`)
-  - `OrderItem` (`id`, `order_id`, `product_id`, `product_name_snapshot`, `sku_snapshot`, `pricing_unit`, `ordered_qty`, `picked_qty`, `ordered_weight_grams`, `actual_weight_grams`, `unit_price_incl_vat`, `vat_rate`, `vat_amount`, `deposit_amount`, `line_total`, `pick_status` [`PENDING`, `PICKED`, `SUBSTITUTED`, `OUT_OF_STOCK`])
-  - `SubstitutionRecord` (`id`, `order_item_id`, `original_product_id`, `substitute_product_id`, `substitute_name_snapshot`, `original_unit_price`, `substitute_unit_price`, `price_difference_refunded`, `picker_user_id`, `created_at`)
+  - `Order` (`id`, `order_number`, `customer_id`, `slot_id`, `promotion_id`, `fulfilment_type` [`DELIVERY`, `COLLECTION`], `status`, `subtotal_incl_vat`, `discount_amount`, `delivery_fee_incl_vat`, `delivery_fee_vat`, `deposit_total`, `vat_total`, `total_amount`, `customer_notes`, `version`, `created_at`)
+  - `OrderItem` (`id`, `order_id`, `product_id`, `product_name_snapshot`, `sku_snapshot`, `tax_category_code_snapshot`, `pricing_unit`, `ordered_qty`, `picked_qty`, `actual_weight_grams`, `unit_price_incl_vat`, `discount_allocated`, `vat_rate`, `vat_amount`, `deposit_amount` [extended line deposit], `line_total`, `substitution_pref`, `pick_status` [`PENDING`, `PICKED`, `SUBSTITUTED`, `OUT_OF_STOCK`])
+  - `SubstitutionRecord` (`id`, `order_item_id`, `original_product_id`, `substitute_product_id`, `substitute_name_snapshot`, `original_unit_price`, `substitute_unit_price`, `refund_delta_eur`, `picker_user_id`, `created_at`)
   - `OrderStatusHistory` (`id`, `order_id`, `from_status`, `to_status`, `changed_by_user_id`, `reason`, `created_at`)
 - **Relationships**: `Order` 1:N `OrderItem`, 1:N `OrderStatusHistory`, 1:1 `DeliveryFulfilment` or `CollectionFulfilment`.
 - **APIs**: `GET /orders`, `GET /orders/{id}`, `POST /orders/{id}/cancel`, `GET /admin/orders`, `PATCH /admin/orders/{id}/status`, `POST /admin/orders/{id}/items/{item_id}/pick`, `POST /admin/orders/{id}/items/{item_id}/substitute`.
 - **Business Rules**:
   - Strict finite state machine: invalid transitions raise `InvalidOrderStateTransitionError`.
-  - Self-service cancellation permitted only when `status == CONFIRMED` and `now() < slot.cutoff_at`.
-  - Picking reconciliation: if item is `OUT_OF_STOCK` (and `REFUND` preference) or weighed lower than estimated or substituted with a cheaper item, automatically trigger partial refund calculation upon `PACKED` completion.
+  - Self-service cancellation permitted only when `status == CONFIRMED` and `now() < slot.cutoff_at`, acquiring locks in global lock order (`Order` → `FulfilmentSlot` → `InventoryItems ASC` → `StockReservations ASC`).
+  - Picking reconciliation: if item is `OUT_OF_STOCK` (and `REFUND` preference) or substituted with a cheaper item, automatically trigger partial refund calculation upon `PACKED` completion (complex loose variable-weight settlement is excluded from MVP unless `OQ-05` is approved).
 - **Dependencies**: `inventory`, `payments`, `slots`, `notifications`.
-- **Testing Requirements**: State machine transition matrix tests, partial refund math tests on out-of-stock/underweight items, cancellation cutoff tests.
+- **Testing Requirements**: State machine transition matrix tests, partial refund math tests on out-of-stock/substitution items, concurrent cancellation & inventory release tests.
 
 ---
 
 ### Module 10: Payments and Refunds (`payments`)
-- **Responsibilities**: Abstract Stripe PaymentIntent creation, manual/auto capture settlement, full and partial refunds, idempotent webhook signature verification, and webhook event deduplication.
+- **Responsibilities**: Abstract Stripe PaymentIntent creation/retrieval/cancellation, full and partial refunds, idempotent webhook signature verification, post-commit webhook event tracking, stale payment recovery, and daily reconciliation.
 - **Entities**:
   - `Payment` (`id`, `order_id`, `stripe_payment_intent_id`, `status` [`REQUIRES_PAYMENT`, `AUTHORIZED`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `PARTIALLY_REFUNDED`, `REFUNDED`], `amount_authorized`, `amount_captured`, `amount_refunded`, `currency`, `created_at`)
   - `Refund` (`id`, `payment_id`, `order_id`, `stripe_refund_id`, `amount`, `reason`, `status` [`PENDING`, `SUCCEEDED`, `FAILED`], `initiated_by_user_id`, `created_at`)
-  - `WebhookEvent` (`id`, `stripe_event_id`, `event_type`, `processed_at`, `payload_hash`)
-- **Relationships**: `Payment` N:1 `Order`; `Payment` 1:N `Refund`.
+  - `WebhookEvent` (`id`, `stripe_event_id`, `event_type`, `payload_hash`, `status` [`RECEIVED`, `PROCESSED`, `FAILED`], `received_at`, `processed_at`)
+- **Relationships**: `Payment` 1:1 `Order`; `Payment` 1:N `Refund`.
 - **APIs**: `POST /webhooks/stripe`, `POST /admin/orders/{id}/refunds`, `GET /admin/payments`.
 - **Business Rules**:
   - Raw request body + `Stripe-Signature` must pass `stripe.Webhook.construct_event` before any DB update.
-  - `webhook_events.stripe_event_id` unique constraint ensures at-most-once state processing even when Stripe retries webhooks.
-  - `SUM(refund.amount) <= payment.amount_captured` enforced in service logic and DB check.
-- **Dependencies**: `orders`, `inventory` (on payment confirmation/failure), `notifications`.
-- **Testing Requirements**: Mocked Stripe gateway + real signature verification tests (valid, expired, tampered signature), duplicate webhook idempotency tests, partial refund boundary tests.
+  - `webhook_events` records `status = 'RECEIVED'` with `processed_at = NULL`; `status = 'PROCESSED'` and `processed_at = now()` are committed **only** after associated order/payment/inventory changes succeed.
+  - Refund creation locks the `payments` row `FOR UPDATE`, verifies `SUM(refunds.amount WHERE status IN ('PENDING', 'SUCCEEDED')) + new_amount <= payment.amount_captured`, and updates `payments.amount_refunded` under the lock.
+- **Dependencies**: `orders`, `inventory` (on payment confirmation/recovery), `notifications`.
+- **Testing Requirements**: Mocked Stripe gateway + real signature verification tests, post-commit `processed_at` rollback/retry tests, duplicate webhook idempotency tests, concurrent refund race tests under `payments` row lock, and stale `PENDING_PAYMENT` recovery tests.
 
 ---
 
 ### Module 11: Home Delivery (`delivery`)
-- **Responsibilities**: Store delivery destination snapshots, validate Eircode serviceability, manage dispatch manifests, and track home delivery lifecycle (`PENDING_DISPATCH` → `OUT_FOR_DELIVERY` → `DELIVERED` / `FAILED_ATTEMPT`).
+- **Responsibilities**: Store delivery destination snapshots, validate Eircode serviceability, manage dispatch manifests, and track home delivery lifecycle (`PENDING` → `OUT_FOR_DELIVERY` → `DELIVERED` / `FAILED`).
 - **Entities**:
-  - `DeliveryFulfilment` (`id`, `order_id`, `recipient_name`, `phone`, `address_line_1`, `address_line_2`, `city`, `county`, `eircode`, `delivery_notes`, `driver_name`, `status`, `dispatched_at`, `delivered_at`)
+  - `DeliveryFulfilment` (`id`, `order_id`, `recipient_name`, `phone`, `line_1`, `line_2`, `city`, `county`, `eircode`, `delivery_notes`, `driver_name`, `status` [`PENDING`, `OUT_FOR_DELIVERY`, `DELIVERED`, `FAILED`], `pii_masked_at`, `dispatched_at`, `delivered_at`)
 - **Relationships**: `DeliveryFulfilment` 1:1 `Order`.
 - **APIs**: `GET /admin/deliveries/manifest?slot_id=...`, `PATCH /admin/deliveries/{order_id}/dispatch`, `PATCH /admin/deliveries/{order_id}/complete`.
 - **Business Rules**:
@@ -269,18 +270,18 @@ stateDiagram-v2
 ---
 
 ### Module 14: Notifications (`notifications`)
-- **Responsibilities**: Reliable asynchronous dispatch of push notifications (FCM) and transactional emails (SES) via a PostgreSQL-backed outbox queue, plus FCM device token management.
+- **Responsibilities**: Reliable asynchronous dispatch of push notifications (FCM), transactional emails (SES), and scheduled recovery/reconciliation tasks via a PostgreSQL-backed outbox queue, plus FCM device token management.
 - **Entities**:
   - `DeviceToken` (`id`, `user_id`, `platform` [`ANDROID`, `IOS`], `fcm_token`, `is_active`, `last_seen_at`)
-  - `OutboxJob` (`id`, `job_type` [`SEND_EMAIL`, `SEND_PUSH`, `RELEASE_EXPIRED_HOLD`], `payload`, `status` [`PENDING`, `PROCESSING`, `SENT`, `FAILED`], `attempts`, `next_retry_at`, `last_error`, `created_at`)
+  - `OutboxJob` (`id`, `job_type` [`SEND_EMAIL`, `SEND_PUSH`, `RECOVER_STALE_PAYMENTS`, `RECONCILE_STRIPE`], `dedupe_key`, `payload`, `status` [`PENDING`, `PROCESSING`, `SENT`, `DEAD_LETTER`], `attempts`, `max_attempts`, `next_retry_at`, `locked_by`, `locked_at`, `lease_expires_at`, `dead_lettered_at`, `last_error`, `created_at`)
 - **Relationships**: `DeviceToken` N:1 `User`.
 - **APIs**: `POST /notifications/devices`, `DELETE /notifications/devices/{token}`.
 - **Business Rules**:
   - Outbox jobs are inserted **inside the same database transaction** as order confirmation/status change so notifications are never lost or sent for rolled-back transactions.
   - Invalid/unregistered FCM tokens returned by Firebase are automatically deactivated.
-  - Exponential backoff retry up to 5 attempts before marking `FAILED`.
+  - Workers claim batches with `FOR UPDATE SKIP LOCKED`, 30s execution timeout, 120s lease, exponential backoff up to `max_attempts = 5` before transitioning to `DEAD_LETTER`, plus a 60s lease reaper for stuck `PROCESSING` jobs.
 - **Dependencies**: `auth`.
-- **Testing Requirements**: Unit tests with mocked FCM/SES adapters; worker retry & `SKIP LOCKED` concurrency tests.
+- **Testing Requirements**: Unit tests with mocked FCM/SES adapters; worker retry, `SKIP LOCKED` concurrency, `DEAD_LETTER`, and lease-reaper recovery tests.
 
 ---
 
@@ -294,21 +295,22 @@ stateDiagram-v2
 - **Business Rules**:
   - Promo codes are case-insensitive (normalized uppercase).
   - Discounts apply to eligible merchandise subtotal **only** — never to DRS deposits or delivery fees.
-  - In mixed-VAT baskets, discount is apportioned proportionally across line items by gross value so Irish VAT reporting stays accurate.
+  - In mixed-VAT baskets, discount is apportioned proportionally across merchandise `order_items` using the largest-remainder method so `SUM(discount_allocated) == discount_amount` to the exact cent.
 - **Dependencies**: `customers`, `orders`.
-- **Testing Requirements**: Unit tests for percentage cap, minimum spend, expiry, per-customer redemption limit, and proportional VAT apportionment.
+- **Testing Requirements**: Unit tests for percentage cap, minimum spend, expiry, per-customer redemption limit, and largest-remainder proportional VAT apportionment.
 
 ---
 
 ### Module 16: Administration and Reporting (`admin_reporting`)
-- **Responsibilities**: Expose operational dashboards, picking/dispatch queues, VAT & revenue summaries (CSV export for Irish accounting), low-stock reports, and immutable admin audit logs.
+- **Responsibilities**: Expose operational dashboards, picking/dispatch queues, VAT & revenue summaries (CSV export for Irish accounting), daily Stripe reconciliation (`reconciliation_runs`), dead-letter inspection, low-stock reports, and immutable admin audit logs.
 - **Entities**:
-  - `AuditLog` (`id`, `actor_user_id`, `action`, `entity_type`, `entity_id`, `metadata_json`, `ip_address`, `created_at`)
+  - `AuditLog` (`id`, `actor_user_id`, `actor_role`, `action`, `entity_type`, `entity_id`, `before_state`, `after_state`, `ip_address`, `request_id`, `created_at`)
+  - `ReconciliationRun` (`id`, `period_start`, `period_end`, `stripe_net_eur`, `ledger_net_eur`, `discrepancy_count`, `discrepancies_json`, `status` [`MATCHED`, `MISMATCH_FOUND`], `created_at`)
 - **Relationships**: `AuditLog` N:1 `User`.
-- **APIs**: `GET /admin/reports/daily-sales`, `GET /admin/reports/vat-summary?from=...&to=...&format=csv`, `GET /admin/reports/low-stock`, `GET /admin/audit-logs`, `GET/PATCH /admin/settings`.
+- **APIs**: `GET /admin/reports/daily-sales`, `GET /admin/reports/vat-summary?from=...&to=...&format=csv`, `GET /admin/reports/reconciliation`, `GET /admin/reports/low-stock`, `GET /admin/audit-logs`, `GET/PATCH /admin/settings`.
 - **Business Rules**:
   - Reports read strictly from confirmed/completed orders and refund records.
-  - VAT report groups net sales and VAT collected by Irish VAT rate (`0%`, `9%`, `13.5%`, `23%`) minus refunded VAT.
-  - All admin write actions (price updates, stock adjustments, refunds, slot overrides, promo creation) write an `AuditLog` row in the same transaction.
+  - VAT report groups net sales and VAT collected by configurable `tax_categories` minus refunded VAT.
+  - All admin write actions (price/VAT updates, stock adjustments, refunds, slot overrides, promo creation, store settings, GDPR anonymization) write an append-only `AuditLog` row in the same transaction.
 - **Dependencies**: `orders`, `payments`, `inventory`, `pricing_vat`, `auth`.
-- **Testing Requirements**: Integration tests verifying VAT summary CSV totals reconcile exactly to sum of `order_items` minus `refunds`.
+- **Testing Requirements**: Integration tests verifying VAT summary CSV totals reconcile exactly to sum of `order_items` minus `refunds`, `reconciliation_runs` mismatch detection, and append-only `audit_logs` enforcement.

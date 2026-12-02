@@ -111,11 +111,11 @@
 ### 3.8 Checkout & Customer Orders (`checkout`, `orders`)
 | Method | Path | Auth | Purpose |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/checkout/preview` | `CUSTOMER` | Validate cart, address Eircode, slot, delivery fee, VAT & totals |
-| `POST` | `/api/v1/checkout/confirm` | `CUSTOMER` | **Idempotent**: reserve stock & slot, create Order + Stripe PaymentIntent |
+| `POST` | `/api/v1/checkout/preview` | `CUSTOMER` | Validate `tax_config_confirmed`, cart, address Eircode, slot, delivery fee, VAT & totals |
+| `POST` | `/api/v1/checkout/confirm` | `CUSTOMER` | **Idempotent**: reserve stock & slot (`Order -> Slot -> Inventory ASC -> Reservations`), create Order + PaymentIntent (`503 PAYMENT_STATUS_UNCERTAIN` preserves holds on timeout) |
 | `GET` | `/api/v1/orders` | `CUSTOMER` | Paginated customer order history |
 | `GET` | `/api/v1/orders/{order_id}` | `CUSTOMER` | Full order detail, line-item VAT breakdown, substitutions, status history |
-| `POST` | `/api/v1/orders/{order_id}/cancel` | `CUSTOMER` | Self-service cancel before picking/cutoff (triggers refund) |
+| `POST` | `/api/v1/orders/{order_id}/cancel` | `CUSTOMER` | Self-service cancel before picking/cutoff (releases holds under global lock order & triggers refund) |
 
 ### 3.9 Store Operations: Picking, Delivery, Collection & Refunds (`orders`, `delivery`, `collection`, `payments`)
 | Method | Path | Auth | Purpose |
@@ -145,5 +145,7 @@
 | `PATCH` | `/api/v1/admin/settings` | `ADMIN` | Update store commercial settings |
 | `GET` | `/api/v1/admin/reports/daily-sales` | `STORE_MANAGER`+ | Daily order count, gross, discounts, refunds, net |
 | `GET` | `/api/v1/admin/reports/vat-summary` | `STORE_MANAGER`+ | Irish VAT breakdown report (`format=json\|csv`) |
+| `GET` | `/api/v1/admin/reports/reconciliation` | `STORE_MANAGER`+ | List Stripe vs. ledger `reconciliation_runs` & mismatches |
+| `GET` | `/api/v1/admin/reports/low-stock` | `STORE_MANAGER`+ | Products at or below `low_stock_threshold` |
 | `GET` | `/api/v1/admin/audit-logs` | `ADMIN` | Query immutable admin audit logs |
 | `POST` | `/api/v1/admin/users` | `ADMIN` | Create/manage staff accounts (`PICKER_STAFF`, `STORE_MANAGER`) |

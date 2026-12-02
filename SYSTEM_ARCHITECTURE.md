@@ -149,9 +149,26 @@ flowchart LR
 
 ---
 
-## 4. Inventory Concurrency, Idempotency & Payment Failure Recovery
+## 4. Inventory Concurrency, Global Lock Order & Payment Recovery
 
-### 4.1 Atomic Checkout & Concurrency Control
+### 4.1 Global Database Lock Ordering
+
+To eliminate deadlocks across all concurrent transactional workflows, every service that locks multiple concurrency-sensitive tables **must** acquire `SELECT ... FOR UPDATE` row locks in this exact global order:
+
+1. **`orders`** (target order row)
+2. **`fulfilment_slots`** (slot row)
+3. **`inventory_items`** (ordered strictly by `product_id ASC`)
+4. **`stock_reservations`** (ordered strictly by `product_id ASC`)
+
+All workflows adhere to this invariant:
+- **Checkout (`Tx1`)**: Inserts the `PENDING_PAYMENT` row into `orders` first (establishing and owning the order row within `Tx1` before acquiring remaining locks), then locks `fulfilment_slots` `FOR UPDATE`, then locks `inventory_items` `FOR UPDATE ORDER BY product_id ASC`, then inserts `stock_reservations` (`ACTIVE`). If slot capacity, cutoff, or stock validation fails, `Tx1` rolls back cleanly with zero side effects.
+- **Payment Confirmation (Webhook / Recovery)**: Locks `orders` `FOR UPDATE` → `fulfilment_slots` (read/verify) → `inventory_items` `FOR UPDATE ORDER BY product_id ASC` → `stock_reservations` `FOR UPDATE ORDER BY product_id ASC`.
+- **Reservation Expiry / Stale Payment Recovery**: Locks `orders` `FOR UPDATE SKIP LOCKED` → `fulfilment_slots` `FOR UPDATE` → `inventory_items` `FOR UPDATE ORDER BY product_id ASC` → `stock_reservations` `FOR UPDATE ORDER BY product_id ASC`.
+- **Order Cancellation (Customer / Admin)**: Locks `orders` `FOR UPDATE` → `fulfilment_slots` `FOR UPDATE` → `inventory_items` `FOR UPDATE ORDER BY product_id ASC` → `stock_reservations` `FOR UPDATE ORDER BY product_id ASC`.
+- **Picking & Post-Pick Partial Refund**: Locks `orders` `FOR UPDATE` → (if returning unpicked/substituted stock) `inventory_items` `FOR UPDATE ORDER BY product_id ASC` → `payments` `FOR UPDATE` before inserting `refunds`.
+
+### 4.2 Atomic Checkout & Payment Failure Recovery Flow
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -166,8 +183,8 @@ sequenceDiagram
     App->>API: POST /api/v1/checkout/confirm
     API->>Svc: confirm_checkout(user_id, payload, idempotency_key)
 
-    Note over Svc,DB: Phase A — Idempotency Gate & Atomic Hold (Tx1)
-    Svc->>DB: BEGIN TRANSACTION
+    Note over Svc,DB: Phase A — Idempotency Gate, Pending Order & Holds (Tx1)
+    Svc->>DB: BEGIN Tx1
     Svc->>DB: INSERT idempotency_keys (status='IN_PROGRESS') ON CONFLICT DO NOTHING
     alt Key already COMPLETED with same hash
         DB-->>Svc: Return cached status + response_body (no side effects)
@@ -176,46 +193,79 @@ sequenceDiagram
     else Key reused with different payload hash
         Svc-->>App: 422 IDEMPOTENCY_KEY_CONFLICT
     end
+    Svc->>DB: Verify store_settings.tax_config_confirmed = TRUE
+    Svc->>DB: Insert Order (status='PENDING_PAYMENT')
     Svc->>DB: Lock fulfilment_slot FOR UPDATE (verify capacity & cutoff)
     Svc->>DB: Lock inventory_items FOR UPDATE ORDER BY product_id ASC
-    Svc->>DB: Verify available_qty >= requested_qty; create Order (PENDING_PAYMENT)
-    Svc->>DB: Create StockReservation (ACTIVE, expires_at = now + 15m)
+    Svc->>DB: Verify available_qty >= requested_qty (else ROLLBACK Tx1)
+    Svc->>DB: Insert StockReservations (ACTIVE, expires_at = now + 15m)
     Svc->>DB: Increment slot.reserved_count & inventory.reserved_qty
     Svc->>DB: COMMIT Tx1
 
     Note over Svc,Stripe: Phase B — External PaymentIntent (Deterministic Stripe Key)
     Svc->>Stripe: PaymentIntent.create(amount_cents, eur, idempotency_key="pi_create_"+order_id, metadata={order_id})
-    alt Stripe API Failure
-        Svc->>DB: Tx_Rollback: Release StockReservation, decrement slot/inventory, Order=CANCELLED, clear IN_PROGRESS key
-        Svc-->>App: 502 PAYMENT_PROVIDER_UNAVAILABLE
+    alt Definitive Stripe Rejection (e.g. 4xx InvalidRequest / CardError)
+        Svc->>DB: BEGIN Tx_Compensate (Locks: Order -> Slot -> Inventory ASC -> Reservations)
+        Svc->>DB: Set Order=CANCELLED, Reservations=RELEASED, decrement slot & inventory, log history
+        Svc->>DB: Update idempotency_keys (COMPLETED, 402/422 error response) & COMMIT
+        Svc-->>App: 402 / 422 PAYMENT_REJECTED
+    else Network Timeout / 5xx / Unknown Stripe Status
+        Note over Svc,DB: NEVER release stock or slot holds while Stripe status is uncertain!
+        Svc->>DB: Keep Order=PENDING_PAYMENT & Reservations=ACTIVE
+        Svc-->>App: 503 PAYMENT_STATUS_UNCERTAIN (safe to retry with same Idempotency-Key)
     end
 
     Note over Svc,DB: Phase C — Persist Payment & Complete Idempotency (Tx2)
-    Svc->>DB: BEGIN Tx2: Upsert Payment(REQUIRES_PAYMENT), update idempotency_keys(COMPLETED, 201, body)
+    Svc->>DB: BEGIN Tx2: Lock Order FOR UPDATE; upsert Payment(REQUIRES_PAYMENT), update idempotency_keys(COMPLETED, 201, body)
     Svc->>DB: COMMIT Tx2
     Svc-->>App: 201 Created {order_id, client_secret}
 ```
 
-### 4.2 Handling the Six Critical Concurrency & Failure Scenarios
+> [!IMPORTANT]
+> **Why `Tx1` Cannot Be Rolled Back After Commit**: Once `Tx1` commits the `PENDING_PAYMENT` order and holds, a subsequent failure in Phase B **cannot** roll back `Tx1`. Definitive Stripe rejections execute an explicit **compensating transaction (`Tx_Compensate`)** following the global lock order. Uncertain failures (timeouts, 5xx, connection drops) **never** release reservations—they leave `Order = PENDING_PAYMENT` intact for deterministic idempotency retry or scheduled reconciliation recovery.
+
+### 4.3 Handling the Six Critical Concurrency & Failure Scenarios
 
 | Scenario | Deterministic System Behavior |
 | :--- | :--- |
-| **1. Concurrent checkout for last available stock** | All checkout transactions acquire row locks on `inventory_items` strictly ordered by `product_id ASC` using `SELECT ... FOR UPDATE`. The first transaction reserves the unit (`reserved_qty` incremented) and commits; subsequent transactions see `on_hand_qty - reserved_qty < requested` and fail cleanly with `409 INSUFFICIENT_STOCK`. DB `CHECK (reserved_qty <= on_hand_qty)` acts as a hard safety net. |
-| **2. Concurrent booking for last delivery slot** | Checkout locks the target `fulfilment_slots` row with `SELECT ... FOR UPDATE` before order creation. Only one transaction can increment `reserved_count` up to `max_orders`; concurrent contenders fail with `409 SLOT_FULL`, backed by DB `CHECK (reserved_count <= max_orders)`. |
-| **3. Reservation expiry during payment processing** | Background reaper claims expired `PENDING_PAYMENT` reservations (`expires_at < now()`), locks the `orders` row `FOR UPDATE SKIP LOCKED`, cancels the Stripe `PaymentIntent` (`stripe.PaymentIntent.cancel`), marks reservations `EXPIRED`, decrements `inventory.reserved_qty` and `slot.reserved_count`, and sets `order.status = 'CANCELLED'`. **If Stripe reports the PaymentIntent already succeeded** (or a `payment_intent.succeeded` webhook arrives after the order was already marked `CANCELLED` due to expiry), the webhook handler **never** resurrects an unreserved order (preventing overselling); instead, it immediately triggers a full automatic Stripe refund (`reason='EXPIRED_RESERVATION_LATE_PAYMENT'`), records an audit/alert event, and notifies the customer. |
-| **4. Duplicate payment webhook delivery** | `POST /api/v1/webhooks/stripe` verifies `Stripe-Signature` against raw request bytes, then inside the transaction attempts `INSERT INTO webhook_events (stripe_event_id, ... ) ON CONFLICT (stripe_event_id) DO NOTHING`. If 0 rows inserted, the event was already processed and the endpoint returns `200 OK` immediately without touching order state, stock, or outbox jobs. |
-| **5. Application failure after successful payment** | **Client disconnect after paying**: Customer completes 3DS2 on Stripe and loses connectivity before the UI updates; Stripe's asynchronous `payment_intent.succeeded` webhook is authoritative and confirms the order independently of the client.<br>**API crash between Stripe `PaymentIntent.create` and Tx2 DB save**: Because `Order` (`PENDING_PAYMENT`) was committed in Tx1 and Stripe was called with deterministic `idempotency_key=f"pi_create_{order_id}"` + `metadata={"order_id": str(order_id)}`: (a) client retry receives the exact same `PaymentIntent` from Stripe, or (b) if customer already paid, the incoming `payment_intent.succeeded` webhook resolves `order_id` from `metadata`, upserts the `payments` row, commits reservations, and confirms the order. |
-| **6. Checkout retries using same `Idempotency-Key`** | Tx1 inserts `(user_id, endpoint, key, request_hash, status='IN_PROGRESS')` with `UNIQUE` constraint. Retries hitting `COMPLETED` with matching `request_hash` immediately return the stored `response_status` and `response_body` without creating a second order or PaymentIntent. Retries while `IN_PROGRESS` return `409 IDEMPOTENCY_IN_PROGRESS`; differing `request_hash` returns `422 IDEMPOTENCY_KEY_CONFLICT`. |
+| **1. Concurrent checkout for last available stock** | `Tx1` creates the `PENDING_PAYMENT` order, locks `fulfilment_slots`, then locks `inventory_items` strictly `ORDER BY product_id ASC` using `SELECT ... FOR UPDATE`. The first transaction reserves the unit (`reserved_qty` incremented) and commits; contenders see `on_hand_qty - reserved_qty < requested`, roll back `Tx1`, and return `409 INSUFFICIENT_STOCK`. DB `CHECK (reserved_qty <= on_hand_qty)` enforces the invariant. |
+| **2. Concurrent booking for last delivery slot** | `Tx1` locks the target `fulfilment_slots` row `FOR UPDATE` after inserting the pending order. Only one transaction increments `reserved_count` up to `max_orders`; concurrent contenders roll back `Tx1` and fail with `409 SLOT_FULL`, backed by `CHECK (reserved_count <= max_orders)`. |
+| **3. Reservation expiry during payment processing** | When a reservation passes `expires_at` (`now() > expires_at`), the scheduled recovery worker locks `orders` `FOR UPDATE SKIP LOCKED`, checks Stripe PaymentIntent status via `PaymentIntent.retrieve` (or deterministic `pi_create_{order_id}`): if not succeeded, attempts `stripe.PaymentIntent.cancel`. **Only after Stripe confirms cancellation (or no PaymentIntent exists)** does it lock `Slot → Inventory ASC → Reservations` to mark `EXPIRED`, decrement counts, and set `Order = CANCELLED`. If Stripe reports `succeeded` (or a late `payment_intent.succeeded` webhook arrives after the order was already marked `CANCELLED`), the handler **never** resurrects an unreserved order; it executes an idempotent full Stripe refund (`EXPIRY_RACE_AUTO_REFUND`), logs an audit/alert record, and notifies the customer. |
+| **4. Duplicate payment webhook delivery** | `POST /api/v1/webhooks/stripe` verifies `Stripe-Signature` on raw bytes, inserts `(stripe_event_id, event_type, payload_hash, status='RECEIVED')` via `ON CONFLICT (stripe_event_id) DO NOTHING`, and locks the `webhook_events` row `FOR UPDATE`. If `status == 'PROCESSED'` (already committed), it returns `200 OK` as a no-op. `status = 'PROCESSED'` and `processed_at = now()` are written **only at the end of the transaction** right before committing the order/payment update. |
+| **5. Application failure after successful payment** | **Client disconnect after 3DS2**: Stripe's `payment_intent.succeeded` webhook confirms the order asynchronously.<br>**API crash after `PaymentIntent.create` before `Tx2` commits**: Because `Order` (`PENDING_PAYMENT`) committed in `Tx1` and Stripe used deterministic `idempotency_key=f"pi_create_{order_id}"` + `metadata={"order_id": str(order_id)}`: (a) retrying checkout with the same `Idempotency-Key` (or the scheduled recovery job) retrieves/creates with `pi_create_{order_id}` to obtain the exact same PaymentIntent and completes `Tx2`, and (b) an incoming `payment_intent.succeeded` webhook resolves `order_id` from `metadata`, upserts `payments`, transitions `stock_reservations` to `COMMITTED`, and confirms the order. |
+| **6. Checkout retries using same `Idempotency-Key`** | `Tx1` inserts `(user_id, endpoint, key, request_hash, status='IN_PROGRESS')` with `UNIQUE` constraint. Retries hitting `COMPLETED` with matching `request_hash` return the cached `response_status` and `response_body`. Retries while `IN_PROGRESS` (or while recovering an uncertain Phase B state) return `409 IDEMPOTENCY_IN_PROGRESS` (or recover `pi_create_{order_id}` if stale); differing `request_hash` returns `422 IDEMPOTENCY_KEY_CONFLICT`. |
+
+### 4.4 Scheduled Stale `PENDING_PAYMENT` Recovery Process
+
+A periodic background job (`RECOVER_STALE_PAYMENTS`, running every 60 seconds in `app/worker.py`) handles orders stuck in `PENDING_PAYMENT` due to Phase B crashes, network timeouts, or abandoned checkouts:
+1. Queries `orders` where `status = 'PENDING_PAYMENT'` and `created_at < now() - interval '2 minutes'` (or `stock_reservations.expires_at < now()`), locking each candidate row via `SELECT ... FROM orders WHERE ... FOR UPDATE SKIP LOCKED`.
+2. **Idempotent Stripe Check**: If a `payments` row exists, calls `PaymentIntent.retrieve(stripe_payment_intent_id)`; if missing, calls `PaymentIntent.create(..., idempotency_key=f"pi_create_{order_id}")` with the exact original amount/metadata to check/recover any PaymentIntent created before a crash.
+3. **Branch on Authoritative Stripe Status**:
+   - **`succeeded`**: If the order still holds `ACTIVE` reservations, transitions `Order -> CONFIRMED`, `Payment -> SUCCEEDED`, `StockReservation -> COMMITTED`, and updates `idempotency_keys` to `COMPLETED` (identical idempotent path as webhook—cannot double-confirm).
+   - **`processing` / `requires_capture` / Stripe API timeout or 5xx**: **Leaves reservations intact** until Stripe reaches a terminal state (never releases stock/slot prematurely while payment status is uncertain).
+   - **`requires_payment_method` / `requires_confirmation` / `requires_action` / `canceled`**: If `expires_at > now()`, leaves active for the shopper; once `expires_at <= now()`, cancels the PaymentIntent on Stripe (if not already canceled) and, only upon confirmed cancellation, follows global lock order (`Order → Slot → Inventory ASC → Reservations`) to mark `Order = CANCELLED`, `StockReservation = EXPIRED`, decrement counts, and log `OrderStatusHistory`. If `PaymentIntent.cancel` fails because the customer paid in the exact same millisecond (`succeeded`), transitions to the `succeeded` branch (confirm if reservations still active, or `EXPIRY_RACE_AUTO_REFUND` if already expired).
 
 ---
 
 ## 5. Outbox Reliability & Stuck-Job Monitoring
 
-All side-effect jobs (`SEND_EMAIL`, `SEND_PUSH`, `RELEASE_EXPIRED_HOLD`, `RECONCILE_STRIPE`) are persisted in `outbox_jobs` inside the originating business transaction.
+All side-effect jobs (`SEND_EMAIL`, `SEND_PUSH`, `RECOVER_STALE_PAYMENTS`, `RECONCILE_STRIPE`) are persisted in `outbox_jobs` inside the originating business transaction (with `RECOVER_STALE_PAYMENTS` and `RECONCILE_STRIPE` also scheduled periodically by `app/worker.py`).
+
+Workers claim batches of pending jobs using this exact PostgreSQL query before transitioning claimed rows to `PROCESSING` with `locked_by` and `lease_expires_at`:
+
+```sql
+SELECT *
+FROM outbox_jobs
+WHERE status = 'PENDING'
+  AND next_retry_at <= now()
+ORDER BY next_retry_at
+LIMIT 20
+FOR UPDATE SKIP LOCKED;
+```
 
 | Reliability Control | Specification |
 | :--- | :--- |
-| **Duplicate Processing Prevention** | Workers claim batches using `SELECT ... FROM outbox_jobs WHERE status = 'PENDING' AND next_retry_at <= now() ORDER BY next_retry_at FOR UPDATE SKIP LOCKED LIMIT 20`, atomically transitioning rows to `PROCESSING` with `locked_by` and `lease_expires_at`. Domain event jobs also carry a unique `dedupe_key` (e.g., `order_confirmed:<order_id>:email`) preventing duplicate enqueueing. |
+| **Duplicate Processing Prevention** | `FOR UPDATE SKIP LOCKED` prevents concurrent workers from claiming the same row while transitioning `PENDING -> PROCESSING`. Domain event jobs also carry a unique `dedupe_key` (e.g., `order_confirmed:<order_id>:email`) preventing duplicate enqueueing. |
 | **Job Execution Timeout & Lease** | Each external call (SES/FCM/Stripe) enforces a strict **30-second HTTP/SDK timeout**. Worker claims set `lease_expires_at = now() + interval '120 seconds'`. |
 | **Exponential Backoff & Max Retries** | On transient error, `attempts` increments and `next_retry_at = now() + min(3600s, 15s * 2^(attempts - 1)) + jitter(0..5s)` (15s → 30s → 60s → 120s → 240s). Default **`max_attempts = 5`**. |
 | **Dead-Letter Status** | When `attempts >= max_attempts` (or on permanent non-retryable errors such as malformed payload), status transitions to **`DEAD_LETTER`** with `dead_lettered_at = now()` and full `last_error` preserved for admin inspection/replay. |
@@ -228,20 +278,25 @@ All side-effect jobs (`SEND_EMAIL`, `SEND_PUSH`, `RELEASE_EXPIRED_HOLD`, `RECONC
 1. **Decimal Precision & Currency Rounding**:
    - All EUR amounts use Python `Decimal` mapped to PostgreSQL `NUMERIC(12, 2)`; VAT rates use `NUMERIC(5, 4)`; quantities/weights use `NUMERIC(10, 3)`.
    - Rounding uses `ROUND_HALF_UP` to 2 decimal places (`Decimal("0.01")`) at explicit calculation boundaries. Conversion to integer cents happens strictly at the Stripe API boundary (`int((amount * Decimal("100")).quantize(Decimal("1")))`).
-2. **Configurable VAT Calculations (No Hardcoded Tax Logic)**:
+2. **Configurable VAT Calculations & Explicit Production Guard (No Hardcoded Tax Logic)**:
    - VAT rates are read from the database `tax_categories` table—**never** hardcoded in Python services.
-   - Retail prices are VAT-inclusive (`unit_price_incl_vat`). Backwards VAT extraction calculates `net = (gross / (1 + rate)).quantize(Decimal("0.01"), ROUND_HALF_UP)` and `vat = gross - net` (supporting configurable line-level vs rate-bucket rounding pending Irish tax advisor confirmation in `OQ-03`).
-3. **Discount Allocation Across Mixed-VAT Baskets**:
+   - Retail prices are VAT-inclusive (`unit_price_incl_vat`). Backwards VAT extraction calculates `net = (gross / (1 + rate)).quantize(Decimal("0.01"), ROUND_HALF_UP)` and `vat = gross - net` (supporting configurable `vat_rounding_mode`: `LINE_LEVEL` vs `BUCKET_LEVEL`, confirmed in `OQ-03`).
+   - **Tax Confirmation Guard**: `store_settings.delivery_vat_mode` defaults to `NULL` and `store_settings.tax_config_confirmed` defaults to `FALSE`. Checkout **blocks** (`422 TAX_CONFIGURATION_UNCONFIRMED`) until an administrator explicitly records accountant-approved `tax_categories`, `vat_rounding_mode`, and `delivery_vat_mode`—preventing unapproved defaults from silently becoming production tax behavior.
+3. **Irish DRS Deposit Semantics**:
+   - `products.deposit_amount_eur` represents the **per-unit** DRS deposit (`0.00` if exempt).
+   - `order_items.deposit_amount` stores the **extended line deposit** (`deposit_amount_eur * ordered_qty`), which is 0%-VAT and excluded from promotional discounts.
+4. **Discount Allocation Across Mixed-VAT Baskets**:
    - Discounts apply strictly to merchandise gross total (excluding DRS deposits and delivery fees).
    - Order-level promo discounts are allocated proportionally across merchandise `order_items` by line gross share using the **largest-remainder (penny allocation) method** so `SUM(order_items.discount_allocated) == order.discount_amount` to the exact cent, ensuring VAT reduction per tax category reconciles cleanly.
-4. **Delivery Fee Tax Treatment**:
-   - Controlled via configurable `store_settings.delivery_vat_mode` (`STANDARD_23`, `PROPORTIONAL`, `ZERO_OR_EXEMPT`) pending confirmation in `OQ-04`.
-5. **Historical Price & VAT Snapshots**:
+5. **Delivery Fee Tax Treatment**:
+   - Controlled via configurable `store_settings.delivery_vat_mode` (`STANDARD_23`, `PROPORTIONAL`, `ZERO_OR_EXEMPT`), which remains `NULL` until confirmed in `OQ-04`.
+6. **Historical Price & VAT Snapshots**:
    - `order_items` persists immutable `unit_price_incl_vat`, `discount_allocated`, `tax_category_code_snapshot`, `vat_rate`, `vat_amount`, `deposit_amount`, and `line_total` at checkout time. Subsequent product price or VAT rate changes never mutate past orders or VAT reports.
-6. **Refund Calculations**:
-   - Refunds are calculated from snapshotted `order_items` net of `discount_allocated` (plus proportional delivery fee refund only on full pre-fulfilment order cancellation). DB enforces `amount_refunded <= amount_captured`.
-7. **Payment Reconciliation**:
-   - A scheduled daily reconciliation job (`RECONCILE_STRIPE`) compares Stripe settled `PaymentIntent` / `Refund` / `BalanceTransaction` records for the prior 24h against PostgreSQL `payments` and `refunds`, flagging any unmatched Stripe charges, manual dashboard refunds, or missing webhooks in `reconciliation_reports` / admin alerts.
+7. **Concurrent Refund Safety & Calculations**:
+   - Refunds are calculated from snapshotted `order_items` net of `discount_allocated` (plus delivery fee refund only on full pre-fulfilment order cancellation).
+   - All refund operations lock the `payments` row with `SELECT ... FOR UPDATE`, verify `SUM(refunds.amount WHERE status IN ('PENDING', 'SUCCEEDED')) + new_refund <= payment.amount_captured`, and atomically update `payments.amount_refunded` alongside DB `CHECK (amount_refunded <= amount_captured)`.
+8. **Payment Reconciliation**:
+   - A scheduled daily reconciliation job (`RECONCILE_STRIPE`) compares Stripe settled `PaymentIntent` / `Refund` / `BalanceTransaction` records for the prior 24h against PostgreSQL `payments` and `refunds`, persisting results and mismatches in **`reconciliation_runs`** and raising admin alerts on discrepancy.
 
 ---
 

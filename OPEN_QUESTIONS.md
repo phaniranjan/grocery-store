@@ -1,57 +1,49 @@
 # Open Questions, Assumptions & Decision Owners
 
 > [!IMPORTANT]
-> No unresolved business, tax, or regulatory rules have been silently assumed as final. Every open question below has an explicit **Decision Owner**, **Target Decision Deadline**, **Current Architectural Assumption**, and **MVP Scope Impact**.
-> **Phase 1 coding must not finalize tax rates, variable-weight settlement, or alcohol logic until the blocking items marked `PHASE-1 BLOCKER` are confirmed.**
+> No unresolved business, tax, or regulatory rules have been silently assumed as final. Every open decision is classified into **Category A (Development Blockers)**, **Category B (MVP Scope Confirmations)**, or **Category C (Production Launch Blockers)** with an explicit **Decision Owner** and **Target Deadline**.
+> Local foundation, database schema, and authentication development (`Week 1`) are **not blocked** by Category C production accounts or Category A tax/catalogue decisions. However, `store_settings.tax_config_confirmed` remains `FALSE` (and `delivery_vat_mode` / `vat_rounding_mode` remain `NULL`) so checkout is explicitly blocked until accountant-approved rules are configured.
 
 ---
 
-## 1. Decision Governance & MVP Scope Baseline
+## Category A — Development Blockers (Required Before Affected Module Implementation)
 
-| Exclusion Area | MVP Default Position | Change Control Rule |
-| :--- | :--- | :--- |
-| **Single Store** | Single physical store (`store_settings` singleton). Multi-store explicitly excluded. | Requires Phase 2 re-architecture. |
-| **Marketplace** | Single merchant only; no third-party vendors or split payouts. | Explicitly excluded from MVP. |
-| **Promotions** | Percentage & fixed-amount promo codes only. No BOGOF, multi-buy, or loyalty points. | Deferred to Phase 2. |
-| **EPOS Integration** | No live EPOS/till hardware integration; CSV stock import/export + Admin Portal. | Deferred to Phase 2. |
-| **Driver App** | No native driver app or live GPS tracking; Admin Portal manifest + status updates. | Deferred to Phase 2. |
-| **Variable-Weight Settlement** | **Excluded from MVP** (sell pre-packed/fixed-price items) unless `OQ-05` is explicitly confirmed with scope trade-off. | `PHASE-1 BLOCKER` |
-| **Alcohol Sales** | **Excluded from MVP** unless `OQ-02` is explicitly confirmed with MUP & age-check scope addition. | `PHASE-1 BLOCKER` |
-
----
-
-## 2. Irish Tax, Regulatory & Legal Questions
-
-| ID | Topic | Question / Decision Required | Decision Owner | Deadline | Current Assumption (If Pending) | Blocker? |
+| ID | Topic | Question / Decision Required | Affected Functionality | Decision Owner | Deadline | Configurable Design (No Hardcoded Rules) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **OQ-01** | **Irish Deposit Return Scheme (DRS / Re-turn)** | Does the store sell containers subject to Ireland's DRS (€0.15 for 150ml–500ml, €0.25 for >500ml–3L)? Confirm exact receipt display and VAT exemption treatment of deposits. | Store Owner + Irish Tax Advisor | Before Week 2 (Catalogue) | Model optional `deposit_amount_eur` (`0.00` default) per product as non-discountable, 0%-VAT line item. | Yes (Catalogue/Math) |
-| **OQ-02** | **Alcohol & Age-Restricted Sales** | Will the store sell alcohol or age-restricted items in MVP? If yes, Irish Minimum Unit Pricing (MUP), restricted sale/delivery hours, and 18+ ID verification rules are mandatory. | Store Owner + Legal Counsel | Before Phase 1 | **Excluded from MVP.** `is_age_restricted` column reserved in schema, but MUP/hour-gating workflows are not built in MVP. | **PHASE-1 BLOCKER** |
-| **OQ-03** | **Irish VAT Categories & Rounding Method** | Confirm exact Revenue Ireland VAT rates per grocery category (e.g., 0%, 9%, 13.5%, 23%) and whether VAT extraction uses **line-item rounding** or **per-VAT-rate-bucket total rounding**. | Irish Tax Advisor / Accountant | Before Week 2 (Pricing/VAT) | Rates are stored strictly in configurable `tax_categories` table (never hardcoded); default backwards extraction uses `ROUND_HALF_UP` per line, verified with accountant. | **PHASE-1 BLOCKER** |
-| **OQ-04** | **VAT Treatment on Delivery Fees** | Confirm how Revenue Ireland VAT applies to delivery fees on mixed-VAT grocery baskets (e.g., standard 23% vs proportional basket apportionment vs zero-rated). | Irish Tax Advisor / Accountant | Before Week 3 (Checkout) | Configurable `delivery_vat_mode` setting (`STANDARD_23`, `PROPORTIONAL`, `ZERO_OR_EXEMPT`); not hardcoded in domain services. | **PHASE-1 BLOCKER** |
-| **OQ-17** | **GDPR PII Retention & Delivery Manifest Masking** | Confirm exact retention window before masking delivery recipient PII (`recipient_name`, `phone`, street address) on fulfilled `delivery_fulfilments`, balanced against Irish Revenue 6-year financial retention and customer support dispute windows. | Store Owner / Data Protection Lead | Before Week 6 (GDPR) | Financial records (`orders`, `order_items`, `payments`, `refunds`) retained 6 years with anonymized customer link; delivery PII masked upon customer deletion once order is terminal + dispute window (e.g., 90 days) passes. | No (Pre-Week 6) |
+| **OQ-01** | **Irish Deposit Return Scheme (DRS / Re-turn)** | Confirm eligible bottle/can SKUs (€0.15 / €0.25 per unit), exact receipt presentation, and VAT-exempt / non-discountable treatment. | Catalogue pricing, Cart, Checkout & VAT math (Week 2+) | Store Owner + Irish Tax Advisor | Before Week 2 | `products.deposit_amount_eur` (per unit) and `order_items.deposit_amount` (extended line total = `deposit_amount_eur * ordered_qty`), `0%` VAT, excluded from promo discounts. |
+| **OQ-03** | **Irish VAT Categories & Rounding Method** | Confirm exact Revenue Ireland VAT rates per product category and whether VAT extraction uses **line-level** or **per-rate-bucket** rounding. | Catalogue VAT assignment, Checkout & VAT Reporting (Week 2+) | Irish Tax Advisor / Accountant | Before Week 2 | Rates live strictly in DB `tax_categories`; `store_settings.vat_rounding_mode` (`LINE_LEVEL` \| `BUCKET_LEVEL`) defaults to `NULL` until confirmed. |
+| **OQ-04** | **VAT Treatment on Delivery Fees** | Confirm how Revenue Ireland VAT applies to home delivery fees on mixed-VAT baskets (`STANDARD_23`, `PROPORTIONAL`, or `ZERO_OR_EXEMPT`). | Checkout & VAT Reporting (Week 3+) | Irish Tax Advisor / Accountant | Before Week 3 | `store_settings.delivery_vat_mode` defaults to `NULL` (`tax_config_confirmed = FALSE`); checkout blocks until explicitly confirmed. |
+| **OQ-06** | **Substitution Workflow & Price Delta** | Confirm pre-selected preference (`ALLOW_SIMILAR` / `REFUND`) without live wait, and whether minor upward price deltas are absorbed by the store or avoided. | Picking & Substitutions (Week 5) | Store Owner | Before Week 5 | `substitution_records.refund_delta_eur` refunds downward price deltas; never overcharges customer without authorization. |
+| **OQ-07** | **Checkout Hold TTL & Expiry Race Policy** | Confirm 15-minute checkout hold TTL and automatic full refund if a Stripe `payment_intent.succeeded` webhook arrives after reservation expiry. | Checkout & Recovery Worker (Week 4) | Technical Lead + Store Owner | Before Week 4 | 15-min `stock_reservations.expires_at`; late-payment race triggers automatic refund (`EXPIRY_RACE_AUTO_REFUND`) to guarantee zero overselling. |
+| **OQ-08** | **Customer Self-Cancellation Cutoff** | Confirm cutoff rule for customer self-cancellation (`CONFIRMED` status and `now() < slot.cutoff_at`). | Orders & Refunds (Week 5) | Store Owner | Before Week 5 | Enforced via `fulfilment_slots.cutoff_at` before transition to `PICKING`. |
+| **OQ-09** | **Delivery Coverage Area (Eircodes)** | Provide exact serviceable Eircode routing keys (e.g., `D01`, `D02`) and/or max delivery radius. | Address validation & Checkout (Week 3) | Store Owner | Before Week 3 | Stored in `store_settings.allowed_eircode_prefixes`. |
+| **OQ-10** | **Delivery Fee, Collection Fee & Min Order** | Confirm minimum order (€), delivery fee (€), free-delivery threshold (€), and collection fee (€). | Cart & Checkout (Week 3) | Store Owner | Before Week 3 | Configurable columns in `store_settings`; placeholders only until confirmed. |
+| **OQ-11** | **Slot Capacity Model** | Confirm order-count (`max_orders`) capacity limit per slot for MVP. | Slots & Checkout (Week 3) | Store Owner | Before Week 3 | `fulfilment_slots.max_orders` enforced via DB constraint. |
+| **OQ-12** | **Separate vs. Shared Picking Slots** | Confirm independent capacities for `DELIVERY` and `COLLECTION` slot pools. | Slots & Picking Queue (Week 3) | Store Owner | Before Week 3 | Separate `slot_type` pools (`DELIVERY` \| `COLLECTION`). |
+| **OQ-14** | **Guest Checkout vs. Account Required** | Confirm authenticated account requirement at checkout (with guest browsing + local cart merge on login). | Cart & Checkout (Week 3) | Store Owner + Product Lead | Before Week 3 | `carts.customer_id` + `POST /cart/merge`. |
+| **OQ-17** | **GDPR PII Masking Retention Window** | Confirm retention period before masking delivery recipient PII (`delivery_fulfilments.pii_masked_at`) after terminal fulfilment/dispute window, alongside 6-year Irish Revenue ledger retention. | GDPR Deletion & Delivery Manifest (Week 6) | Store Owner / Data Protection Lead | Before Week 6 | Financial tables retain `ON DELETE RESTRICT` anonymized `customer_id`; delivery PII masked once terminal + retention window passes. |
 
 ---
 
-## 3. Grocery Operations, Concurrency & Payments
+## Category B — MVP Scope Confirmations (Explicitly Excluded From 8-Week MVP)
 
-| ID | Topic | Question / Decision Required | Decision Owner | Deadline | Current Assumption (If Pending) | Blocker? |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **OQ-05** | **Variable-Weight Products** | Are fresh meat/deli/produce sold as **pre-packed fixed-price packs** in MVP (Option A), or loose weighed items requiring Stripe `capture_method=manual` pre-authorization + post-weighing capture/refund (Option B)? | Store Owner + Technical Lead | Before Phase 1 | **Option A (MVP Scope Protection)**: Complex variable-weight Stripe manual-capture settlement is excluded from MVP; schema reserves `pricing_unit` & `actual_weight_grams` for Phase 2. | **PHASE-1 BLOCKER** |
-| **OQ-06** | **Substitution Workflow** | When an item is out of stock during picking, does the picker follow a pre-selected customer preference (`ALLOW_SIMILAR` / `REFUND`) without waiting, and how are minor upward price differences handled? | Store Owner | Before Week 5 (Picking) | Pre-selected preference (`ALLOW_SIMILAR` / `REFUND`); if substitute is cheaper, refund difference; if more expensive, store absorbs minor delta or marks `OUT_OF_STOCK` (cannot overcharge without re-auth). | No (Pre-Week 5) |
-| **OQ-07** | **Checkout Hold TTL & Expiry Race Policy** | Confirm 15-minute checkout stock/slot hold duration. Confirm whether an expired reservation whose Stripe webhook arrives late should always auto-refund (zero oversell) or attempt re-reservation if stock remains. | Technical Lead + Store Owner | Before Phase 1 | 15-minute TTL; if `payment_intent.succeeded` arrives after reservation expired & order cancelled, system executes **automatic full refund** to guarantee zero overselling/overbooking. | No (Technical Default) |
-| **OQ-08** | **Customer Self-Cancellation Cutoff** | Up to what point can a customer self-cancel for an automatic full refund? | Store Owner | Before Week 5 | Permitted while order status is `CONFIRMED` AND `now() < slot.cutoff_at`. Once `PICKING` starts, store manager handles cancellation. | No (Pre-Week 5) |
+These features are **explicitly excluded from MVP** to protect the €15,000–€25,000 budget and 8-week schedule. Any request to include them requires formal scope/budget/timeline re-baselining:
+
+| ID / Area | Excluded Capability | Decision Owner | Confirmation Required Before | MVP Baseline Position |
+| :--- | :--- | :--- | :--- | :--- |
+| **`OQ-02`** | **Alcohol & Age-Restricted Sales** | Store Owner + Legal Counsel | Week 2 (Catalogue) | **Excluded from MVP.** `products.is_age_restricted` column reserved only; no Minimum Unit Pricing (MUP), restricted sale hours, or 18+ ID checks built in MVP. |
+| **`OQ-05`** | **Complex Variable-Weight Settlement** | Store Owner + Technical Lead | Week 2 (Catalogue) / Week 4 (Checkout) | **Excluded from MVP.** Store sells pre-packed / fixed-price packs (`pricing_unit = UNIT`); Stripe `capture_method=manual` + post-weighing delta capture/refund deferred to Phase 2. |
+| **`OQ-13`** | **EPOS Hardware Integration** | Store Owner | Week 2 (Inventory) | **Excluded from MVP.** No live till/POS sync, scanner drivers, or thermal printer SDKs; managed via Admin Portal + CSV stock-takes + safety-stock thresholds. |
+| **Scope-04** | **Multi-Store Support** | Store Owner | Phase 0 / Baseline | **Excluded from MVP.** Single physical store (`store_settings` singleton `id = 1`). |
+| **Scope-05** | **Marketplace Functionality** | Store Owner | Phase 0 / Baseline | **Excluded from MVP.** Single merchant; no third-party sellers or split payouts. |
+| **Scope-06** | **Advanced Promotional Campaigns** | Store Owner | Week 3 (Promotions) | **Excluded from MVP.** Percentage & fixed-amount promo codes only; no BOGOF, multi-buy, or loyalty points. |
+| **Scope-07** | **Native Driver Application** | Store Owner | Week 5 (Delivery) | **Excluded from MVP.** No driver mobile app or live GPS tracking; Admin Portal delivery manifest + status updates only. |
 
 ---
 
-## 4. Fulfilment, Slots, Accounts & Launch Dependencies
+## Category C — Production Launch Blockers (Do NOT Block Local Foundation or Auth Dev)
 
-| ID | Topic | Question / Decision Required | Decision Owner | Deadline | Current Assumption (If Pending) | Blocker? |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **OQ-09** | **Delivery Coverage Area** | Provide the exact list of serviceable **Eircode routing keys** (e.g., `D01`, `D02`) and/or max delivery radius. | Store Owner | Before Week 3 | Configurable `allowed_eircode_prefixes` list in `store_settings`. | No (Pre-Week 3) |
-| **OQ-10** | **Delivery Fee, Collection Fee & Min Order** | Confirm minimum order value (€), standard delivery fee (€), free-delivery threshold (€), and collection fee (€). | Store Owner | Before Week 3 | Configurable in `store_settings` (placeholders only in docs, not hardcoded). | No (Pre-Week 3) |
-| **OQ-11** | **Slot Capacity Model** | Confirm whether slot capacity is capped by order count (`max_orders`) only for MVP. | Store Owner | Before Week 3 | `max_orders` per slot; separate `DELIVERY` and `COLLECTION` slot pools (`OQ-12`). | No (Pre-Week 3) |
-| **OQ-12** | **Separate vs. Shared Picking Slots** | Confirm whether delivery and collection slots have independent order limits or share a single picker cap. | Store Owner | Before Week 3 | Independent `slot_type` capacities in `fulfilment_slots`. | No (Pre-Week 3) |
-| **OQ-13** | **EPOS / Inventory Sync Confirmation** | Confirm acceptance that MVP has **no live EPOS hardware sync** and relies on Admin Portal + CSV stock-takes + safety stock buffers. | Store Owner | Before Phase 1 | Excluded from MVP; safety-stock threshold recommended. | **PHASE-1 BLOCKER** |
-| **OQ-14** | **Guest Checkout vs. Account Required** | Confirm whether MVP requires customer registration/login before checkout (with guest browsing & local cart merge on login). | Store Owner + Product Lead | Before Week 3 | Authenticated customer required at checkout; guest cart merges on login. | No (Pre-Week 3) |
-| **OQ-15** | **Store Legal, Apple, Google & Stripe KYB Accounts** | Confirm ownership and Week 1 initiation of: Apple Developer Account, Google Play Console, Stripe Ireland KYB, AWS EU account, domain DNS, Privacy Policy & Terms URLs. | Store Owner | Week 1 Day 1 | External review/KYB takes 1–2 weeks; delays block production Stripe & mobile store launch. | **PHASE-1 BLOCKER** |
-| **OQ-16** | **Transactional Email Domain & SES Access** | Confirm sending domain (e.g., `orders@<store>.ie`) and request AWS SES production access in `eu-west-1`. | Store Owner + Tech Ops | Week 1 | AWS SES (`eu-west-1`) behind email adapter. | No (Week 1 Ops) |
+| ID | Requirement | Decision Owner | Target Initiation | Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| **OQ-15** | **Stripe Ireland KYB, AWS EU Account, Apple Developer, Google Play Console & Legal URLs** | Store Owner | Week 1 Day 1 (parallel track) | Does **not** block local Docker/PostgreSQL/Auth/TDD development, but 1–2 week external verification blocks staging/production payments and Week 7–8 mobile store submissions. |
+| **OQ-16** | **AWS SES Sending Domain & Production Access (`eu-west-1`)** | Store Owner + Tech Ops | Week 1 (parallel track) | Local dev uses Mailpit; SES production approval is required before staging/live customer email delivery. |

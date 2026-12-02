@@ -24,17 +24,32 @@ The following capabilities are **explicitly excluded from the 8-week MVP** and r
 
 ---
 
-## 2. Phase 1 Prerequisites & Remaining Blockers
+## 2. Classified Blocker Tracking
 
-Before Phase 1 implementation begins, the following blockers from [OPEN_QUESTIONS.md](./OPEN_QUESTIONS.md) must be resolved by their respective owners:
+Local foundation, repository scaffolding, PostgreSQL schema/Alembic setup, and `auth` / `customers` TDD development (Week 1) are **not blocked** by production account setups or downstream tax decisions. Decisions are tracked in three explicit categories from [OPEN_QUESTIONS.md](./OPEN_QUESTIONS.md):
 
-| Blocker | Decision Needed | Owner | Impact If Unresolved |
+### Category A — Development Blockers (Required Before Affected Module Implementation)
+| ID | Decision Needed | Owner | Required Before |
 | :--- | :--- | :--- | :--- |
-| **`OQ-02`** | Alcohol / age-restricted sales at MVP launch (Yes/No) | Store Owner + Legal | MUP engine, delivery window restrictions, 18+ verification scope. |
-| **`OQ-03` & `OQ-04`** | Irish VAT categories, line-vs-bucket rounding, delivery fee VAT treatment | Irish Tax Advisor / Accountant | Configurable `tax_categories` & `store_settings` rules for pricing/reporting. |
-| **`OQ-05`** | Variable-weight items: Pre-packed fixed price (MVP default) vs Stripe manual-capture | Store Owner + Tech Lead | Checkout PaymentIntent `capture_method` & picking reconciliation flow. |
-| **`OQ-13`** | Confirm no live EPOS hardware sync in MVP | Store Owner | Inventory management workflow & safety-stock operations. |
-| **`OQ-15`** | Initiate Apple Developer, Google Play, Stripe Ireland KYB, AWS EU accounts & legal URLs | Store Owner | 1–2 week external verification directly threatens Week 7–8 launch. |
+| **`OQ-01`** | **Irish DRS (Re-turn) deposit rules** (eligible SKUs, per-unit deposit amount, 0% VAT & non-discountable receipt rules) | Store Owner + Irish Tax Advisor | **Week 2** (Catalogue Pricing & Financial Math) |
+| **`OQ-03`** | **Irish VAT categories & rounding method** (`LINE_LEVEL` vs `BUCKET_LEVEL`) | Irish Tax Advisor / Accountant | **Week 2** (Pricing/VAT & Reporting) |
+| **`OQ-04`** | **Delivery fee VAT treatment** (`delivery_vat_mode`); checkout remains blocked (`tax_config_confirmed = FALSE`) until configured | Irish Tax Advisor / Accountant | **Week 3** (Checkout & Reporting) |
+| **`OQ-09`, `OQ-10`, `OQ-11`, `OQ-12`, `OQ-14`** | Serviceable Eircode prefixes, fees/min order, slot capacities/pools, authenticated checkout policy | Store Owner | **Week 3** (Slots, Cart & Checkout) |
+| **`OQ-06`, `OQ-07`, `OQ-08`** | Substitution price-delta policy, 15m hold TTL/late-webhook refund rule, cancellation cutoff | Store Owner + Tech Lead | **Week 4–5** (Checkout & Picking) |
+| **`OQ-17`** | Delivery manifest PII masking retention window | Store Owner / DPO | **Week 6** (GDPR Automation) |
+
+### Category B — MVP Scope Confirmations (Explicitly Excluded Features)
+| ID | Confirmation Needed | Owner | Required Before |
+| :--- | :--- | :--- | :--- |
+| **`OQ-02`** | Confirm exclusion of alcohol / age-restricted items from MVP | Store Owner + Legal | **Week 2** |
+| **`OQ-05`** | Confirm exclusion of complex variable-weight settlement (use fixed pre-packed items) | Store Owner + Tech Lead | **Week 2 / Week 4** |
+| **`OQ-13`** | Confirm exclusion of live EPOS hardware sync (Admin Portal + CSV only) | Store Owner | **Week 2** |
+
+### Category C — Production Launch Blockers (Parallel Ops Track — Do NOT Block Week 1 Dev)
+| ID | Account / Setup Needed | Owner | Initiate By |
+| :--- | :--- | :--- | :--- |
+| **`OQ-15`** | Stripe Ireland KYB, AWS EU account, Apple Developer, Google Play Console, legal URLs | Store Owner | **Week 1 Day 1** |
+| **`OQ-16`** | AWS SES sending domain verification & production access (`eu-west-1`) | Store Owner + Tech Ops | **Week 1** |
 
 ---
 
@@ -42,53 +57,53 @@ Before Phase 1 implementation begins, the following blockers from [OPEN_QUESTION
 
 ```mermaid
 flowchart LR
-    W1["Week 1<br/>Foundation, CI/CD,<br/>Auth, GDPR & Audit Base"] --> W2["Week 2<br/>Catalogue, Config VAT,<br/>Inventory & Admin Base"]
+    W1["Week 1<br/>Foundation, CI/CD,<br/>Auth, GDPR & Audit Base"] --> W2["Week 2<br/>Catalogue, Config VAT/DRS,<br/>Inventory & Admin Base"]
     W2 --> W3["Week 3<br/>Cart, Promo Split,<br/>Slots & Storefront Shell"]
-    W3 --> W4["Week 4<br/>Idempotent Checkout,<br/>Locks, Stripe & Crash Recovery"]
+    W3 --> W4["Week 4<br/>Idempotent Checkout,<br/>Lock Order, Stripe & Recovery"]
     W4 --> W5["Week 5<br/>Picking, Substitutions,<br/>Delivery & Collection"]
-    W5 --> W6["Week 6<br/>Reliable Outbox, Refunds,<br/>Reconciliation & VAT CSV"]
+    W5 --> W6["Week 6<br/>Outbox, Concurrent Refunds,<br/>Reconciliation Runs & GDPR"]
     W6 --> W7["Week 7<br/>Security/RBAC Tests,<br/>E2E & Store Submissions"]
     W7 --> W8["Week 8<br/>UAT, Data Seeding,<br/>Production Launch"]
 ```
 
 ### Week 1 — Foundation, CI/CD, Auth & Security Core
-- **Backend (TDD)**: Monorepo scaffolding, `docker-compose.yml` (PostgreSQL 16 + Mailpit), CI (`ruff`, `mypy --strict`, `pytest`), `UnitOfWork`, `Decimal` money/VAT core, Alembic baseline (`DATABASE_DESIGN.md` incl. append-only `audit_logs` trigger), `auth` & `customers` modules (Argon2id, JWT + refresh token family revocation, 30-min single-use password reset, RBAC, Eircode addresses).
+- **Backend (TDD)**: Monorepo scaffolding, `docker-compose.yml` (PostgreSQL 16 + Mailpit), CI (`ruff`, `mypy --strict`, `pytest`), `UnitOfWork`, `Decimal` money/VAT/DRS core, Alembic baseline (`DATABASE_DESIGN.md` incl. append-only `audit_logs` trigger), `auth` & `customers` modules (Argon2id, JWT + refresh token family revocation, 30-min single-use password reset, RBAC, Eircode addresses).
 - **Web & Mobile**: Next.js `(storefront)` + `(admin)` scaffold; Flutter app scaffold + OpenAPI client codegen (`scripts/generate-clients.sh`).
-- **Exit Gate**: Auth, refresh reuse revocation, password reset enumeration, and RBAC security tests green.
+- **Exit Gate**: Security/authentication tests and all applicable CI tests pass.
 
-### Week 2 — Catalogue, Configurable VAT & Inventory
-- **Backend (TDD)**: `categories`, `catalogue`, `pricing_vat` (DB-configured `tax_categories`, no hardcoded rates), `inventory` (`inventory_movements`, safety-stock thresholds), PostgreSQL `pg_trgm` search, S3 presigned image upload, Admin CSV stock import.
+### Week 2 — Catalogue, Configurable VAT, DRS & Inventory
+- **Backend (TDD)**: `categories`, `catalogue`, `pricing_vat` (DB-configured `tax_categories` + `deposit_amount_eur` per-unit DRS semantics, no hardcoded tax rates), `inventory` (`inventory_movements`, safety-stock thresholds), PostgreSQL `pg_trgm` search, S3 presigned image upload, Admin CSV stock import.
 - **Web & Mobile**: Admin Catalogue/VAT/Inventory UI; Customer browse, search, and product detail views.
-- **Exit Gate**: Configurable VAT extraction unit tests & catalogue search integration tests green.
+- **Exit Gate**: Configurable Decimal VAT/DRS tests & catalogue search integration tests pass.
 
 ### Week 3 — Cart, Proportional Promos & Fulfilment Slots
 - **Backend (TDD)**: `cart` (guest merge), `promotions` (largest-remainder proportional discount allocation excluding DRS/delivery), `slots` (generator, cutoff enforcement, `reserved_count <= max_orders`).
 - **Web & Mobile**: Persistent cart, promo entry, Delivery vs Collection mode, Eircode validation, slot picker.
-- **Exit Gate**: Concurrent slot booking tests & exact-cent discount apportionment tests green.
+- **Exit Gate**: Concurrent slot booking tests & exact-cent discount apportionment tests pass.
 
-### Week 4 — Idempotent Checkout, Concurrency Locks & Stripe
-- **Backend (TDD)**: `checkout`, `payments`, `orders`: `Idempotency-Key` (`IN_PROGRESS`/`COMPLETED`/conflict), ordered `SELECT ... FOR UPDATE` (`ORDER BY product_id ASC`), 15-min `stock_reservations`, deterministic `pi_create_{order_id}` PaymentIntent, signed `/webhooks/stripe` deduplication (`webhook_events`), reservation expiry-vs-late-webhook auto-refund handler.
+### Week 4 — Idempotent Checkout, Global Lock Order, Stripe & Payment Recovery
+- **Backend (TDD)**: `checkout`, `payments`, `orders`: `Idempotency-Key` (`IN_PROGRESS`/`COMPLETED`/conflict), global lock order (`orders → fulfilment_slots → inventory_items ORDER BY product_id ASC → stock_reservations`), `tax_config_confirmed` guard, two-phase checkout with compensating transaction on definitive Stripe rejection and hold preservation on uncertain status, deterministic `pi_create_{order_id}` PaymentIntent, `RECOVER_STALE_PAYMENTS` sweep, signed `/webhooks/stripe` with post-commit `processed_at` (`webhook_events`), expiry-vs-late-webhook auto-refund handler.
 - **Web & Mobile**: Stripe Elements (Web) & `flutter_stripe` PaymentSheet with Apple Pay / Google Pay (Mobile).
-- **Exit Gate**: All **6 inventory/payment concurrency & crash-recovery acceptance tests** (`AC-04`) pass against live PostgreSQL.
+- **Exit Gate**: All PostgreSQL concurrency, lock-ordering, idempotency, webhook, and payment failure/recovery tests (`AC-04`) pass.
 
 ### Week 5 — Picking, Substitutions, Delivery & Store Collection
-- **Backend (TDD)**: Order finite state machine, picking & substitution recording, partial refund delta calculation, Delivery manifest/dispatch, Collection `pickup_code` staging/handover, customer self-cancellation before `cutoff_at`.
+- **Backend (TDD)**: Order finite state machine, picking & substitution recording, partial refund delta calculation, Delivery manifest/dispatch, Collection `pickup_code` staging/handover, customer self-cancellation under global lock order.
 - **Admin & Customer UI**: Admin Picking/Packing board, Delivery manifest, Collection desk view; Customer order tracker & self-cancel.
-- **Exit Gate**: Full `DELIVERY` and `COLLECTION` lifecycle integration tests green.
+- **Exit Gate**: Full `DELIVERY`, `COLLECTION`, and concurrent cancellation integration tests pass.
 
-### Week 6 — Reliable Outbox, Refunds, Reconciliation & GDPR
-- **Backend (TDD)**: `outbox_jobs` worker (`SKIP LOCKED`, 30s timeout, 120s lease, exponential backoff up to 5 attempts, `DEAD_LETTER`, lease reaper, stuck-job metrics), AWS SES + FCM dispatch, Admin manual refunds, daily `RECONCILE_STRIPE` job, `admin_reporting` (Daily Sales, Irish VAT Summary CSV), GDPR `DELETE /customers/me` anonymization preserving 6-year financial ledger.
-- **Web & Mobile**: FCM device registration & deep links; Admin Reports/Reconciliation/Dead-Letter views; GDPR deletion UI.
-- **Exit Gate**: Outbox backoff/lease-reaper tests, reconciliation mismatch tests, and GDPR retention tests green.
+### Week 6 — Reliable Outbox, Concurrent Refunds, `reconciliation_runs` & GDPR
+- **Backend (TDD)**: `outbox_jobs` worker (`SKIP LOCKED`, 30s timeout, 120s lease, exponential backoff up to 5 attempts, `DEAD_LETTER`, 60s lease reaper, stuck-job metrics), AWS SES + FCM dispatch, Admin manual refunds under `payments` row lock (`FOR UPDATE`), daily `RECONCILE_STRIPE` persisting to **`reconciliation_runs`**, `admin_reporting` (Daily Sales, Irish VAT Summary CSV), GDPR `DELETE /customers/me` anonymization preserving 6-year financial ledger.
+- **Web & Mobile**: FCM device registration & deep links; Admin Reports, `reconciliation_runs`, and `DEAD_LETTER` inspection views; GDPR deletion UI.
+- **Exit Gate**: Outbox lease recovery tests, concurrent refund tests, `reconciliation_runs` mismatch tests, and GDPR retention tests pass.
 
 ### Week 7 — Security Hardening, E2E & Mobile Store Submissions
 - **Verification**: Full RBAC & append-only `audit_logs` security suite, Playwright E2E (Web + Admin), Flutter integration tests, peak-load test (5,000-customer evening simulation).
-- **Release & Infra**: Production AWS (`eu-west-1`) provisioning + CloudWatch alerts (stuck/dead-lettered outbox jobs, reconciliation mismatches, 5xx spikes); submit iOS (App Store Connect) & Android (Google Play Console) builds.
+- **Release & Infra**: Production AWS (`eu-west-1`) provisioning + CloudWatch alerts (stuck/dead-lettered outbox jobs, `reconciliation_runs` mismatches, 5xx spikes); submit iOS (App Store Connect) & Android (Google Play Console) builds.
 - **Exit Gate**: Zero critical/high defects; mobile builds submitted for review.
 
 ### Week 8 — Store UAT, Catalogue Onboarding & Go-Live
-- **Onboarding & UAT**: Load live products, verified `tax_categories`, initial stock, Eircodes, and Week 1 slots; staff execute dry-run picking/substitution/refund drills.
-- **Go-Live**: Switch Stripe to Live keys, run €1 live transaction + refund smoke test, cut over DNS, monitor logs & reconciliation for 72 hours.
+- **Onboarding & UAT**: Load live products, accountant-approved `tax_categories` & `store_settings` (`tax_config_confirmed = TRUE`), initial stock, Eircodes, and Week 1 slots; staff execute dry-run picking/substitution/refund drills.
+- **Go-Live**: Switch Stripe to Live keys, run €1 live transaction + refund smoke test, cut over DNS, monitor logs & `reconciliation_runs` for 72 hours.
 
 ---
 
@@ -96,17 +111,26 @@ flowchart LR
 
 | Risk ID | Risk Description | Likelihood | Impact | Mitigation |
 | :--- | :--- | :--- | :--- | :--- |
-| **R-01** | **Apple / Google Review or Stripe KYB Delay** | High | Critical | Start accounts Week 1 Day 1; submit mobile builds Week 7; Next.js Customer Web serves as Day-1 launch channel if App Review lags. |
+| **R-01** | **Apple / Google Review or Stripe KYB Delay** | High | Critical | Start Category C accounts Week 1 Day 1; submit mobile builds Week 7; Next.js Customer Web serves as Day-1 launch channel if App Review lags. |
 | **R-02** | **In-Store Walk-in Stock Drift (No EPOS Sync)** | High | High | Enforce safety-stock thresholds, fast CSV/Admin stock-takes, and clean substitution/auto-refund workflow. |
-| **R-03** | **Unconfirmed Tax / Variable-Weight Rules** | Medium | High | Freeze tax/weight decisions via `PHASE-1 BLOCKERS` before coding pricing/checkout; keep tax rules DB-configurable. |
+| **R-03** | **Late Category A Tax / DRS / Scope Decisions** | Medium | High | Keep local foundation decoupled in Week 1; enforce `tax_config_confirmed` DB guard so unapproved tax defaults cannot reach production. |
 | **R-04** | **Scope Creep Beyond €20k / 8 Weeks** | High | Critical | Enforce MVP exclusion list (Section 1.2); defer any added requests to Phase 2. |
 
 ---
 
 ## 5. Recommended Phase 1 Tasks (Upon Approval)
 
-1. **Task 1.1**: Scaffold monorepo (`backend/`, `web/`, `mobile/`), `docker-compose.yml`, and GitHub Actions (`ruff`, `mypy`, `pytest`).
-2. **Task 1.2**: Implement `app/core/` (`database.py`, `uow.py`, `money.py` configurable VAT & largest-remainder math, `security.py`, `exceptions.py`) with 100% unit test coverage.
-3. **Task 1.3**: Author Alembic initial schema migration (`DATABASE_DESIGN.md`), including `outbox_jobs` lease/DLQ columns, `idempotency_keys` state machine, and append-only `audit_logs` trigger.
+1. **Task 1.1**: Scaffold monorepo (`backend/`, `web/`, `mobile/`), `docker-compose.yml`, and GitHub Actions (`ruff`, `mypy --strict`, `pytest`).
+2. **Task 1.2**: Implement `app/core/` (`database.py`, `uow.py`, `money.py` configurable VAT/DRS & largest-remainder math, `security.py`, `exceptions.py`) with strong test coverage across:
+   - Decimal financial calculations and VAT
+   - Largest-remainder discount allocation
+   - Inventory and slot invariants
+   - Payment failure and recovery
+   - Idempotency and webhook handling
+   - Concurrent refund handling
+   - Security and authentication
+   - Outbox lease recovery
+   *(All applicable CI tests must pass before merge.)*
+3. **Task 1.3**: Author Alembic initial schema migration (`DATABASE_DESIGN.md`), including `outbox_jobs` lease/DLQ columns, `idempotency_keys` state machine, `stock_reservations` uniqueness, `webhook_events` post-commit tracking, `store_settings.tax_config_confirmed` guard, and append-only `audit_logs` trigger.
 4. **Task 1.4**: Implement `auth` and `customers` modules via TDD (Argon2id, refresh family revocation, enumeration-safe password reset, RBAC, Eircode addresses, GDPR anonymization).
 5. **Task 1.5**: Scaffold Next.js `(storefront)` + `(admin)` and Flutter app with OpenAPI client generation (`scripts/generate-clients.sh`).

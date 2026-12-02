@@ -127,7 +127,7 @@ CREATE TABLE products (
     estimated_weight_grams INTEGER NULL CHECK (estimated_weight_grams IS NULL OR estimated_weight_grams > 0),
     unit_price_incl_vat    NUMERIC(12, 2) NOT NULL CHECK (unit_price_incl_vat >= 0),
     compare_at_price       NUMERIC(12, 2) NULL CHECK (compare_at_price IS NULL OR compare_at_price >= 0),
-    deposit_amount_eur     NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_amount_eur >= 0),
+    deposit_amount_eur     NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_amount_eur >= 0), -- Per-unit DRS deposit (0% VAT, non-discountable)
     allergens              TEXT[] NOT NULL DEFAULT '{}',
     dietary_tags           TEXT[] NOT NULL DEFAULT '{}',
     image_url              TEXT NULL,
@@ -174,12 +174,17 @@ CREATE TABLE store_settings (
     delivery_fee_eur            NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (delivery_fee_eur >= 0),
     free_delivery_threshold_eur NUMERIC(12, 2) NULL CHECK (free_delivery_threshold_eur IS NULL OR free_delivery_threshold_eur >= 0),
     collection_fee_eur          NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (collection_fee_eur >= 0),
-    delivery_vat_mode           VARCHAR(32) NOT NULL DEFAULT 'STANDARD_23'
-                                CHECK (delivery_vat_mode IN ('STANDARD_23', 'PROPORTIONAL', 'ZERO_OR_EXEMPT')),
-    vat_rounding_mode           VARCHAR(32) NOT NULL DEFAULT 'LINE_LEVEL'
-                                CHECK (vat_rounding_mode IN ('LINE_LEVEL', 'BUCKET_LEVEL')),
+    delivery_vat_mode           VARCHAR(32) NULL DEFAULT NULL
+                                CHECK (delivery_vat_mode IS NULL OR delivery_vat_mode IN ('STANDARD_23', 'PROPORTIONAL', 'ZERO_OR_EXEMPT')),
+    vat_rounding_mode           VARCHAR(32) NULL DEFAULT NULL
+                                CHECK (vat_rounding_mode IS NULL OR vat_rounding_mode IN ('LINE_LEVEL', 'BUCKET_LEVEL')),
+    tax_config_confirmed        BOOLEAN NOT NULL DEFAULT FALSE,
+    tax_confirmed_at            TIMESTAMPTZ NULL,
     allowed_eircode_prefixes    TEXT[] NOT NULL DEFAULT '{}',
-    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_store_settings_tax_confirmed CHECK (
+        tax_config_confirmed = FALSE OR (delivery_vat_mode IS NOT NULL AND vat_rounding_mode IS NOT NULL)
+    )
 );
 
 CREATE TABLE promotions (
@@ -277,7 +282,7 @@ CREATE TABLE order_items (
     discount_allocated         NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (discount_allocated >= 0),
     vat_rate                   NUMERIC(5, 4) NOT NULL CHECK (vat_rate >= 0),
     vat_amount                 NUMERIC(12, 2) NOT NULL CHECK (vat_amount >= 0),
-    deposit_amount             NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_amount >= 0),
+    deposit_amount             NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (deposit_amount >= 0), -- Extended line deposit (products.deposit_amount_eur * ordered_qty)
     line_total                 NUMERIC(12, 2) NOT NULL CHECK (line_total >= 0),
     substitution_pref          VARCHAR(32) NOT NULL CHECK (substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')),
     pick_status                VARCHAR(32) NOT NULL DEFAULT 'PENDING'
@@ -292,7 +297,8 @@ CREATE TABLE stock_reservations (
     qty        NUMERIC(10, 3) NOT NULL CHECK (qty > 0),
     status     VARCHAR(16) NOT NULL CHECK (status IN ('ACTIVE', 'COMMITTED', 'RELEASED', 'EXPIRED')),
     expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_stock_reservations_order_product UNIQUE (order_id, product_id)
 );
 CREATE INDEX ix_stock_reservations_active_exp ON stock_reservations(expires_at) WHERE status = 'ACTIVE';
 
@@ -384,7 +390,13 @@ CREATE TABLE webhook_events (
     stripe_event_id VARCHAR(128) NOT NULL UNIQUE,
     event_type      VARCHAR(100) NOT NULL,
     payload_hash    CHAR(64) NOT NULL,
-    processed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    status          VARCHAR(16) NOT NULL DEFAULT 'RECEIVED' CHECK (status IN ('RECEIVED', 'PROCESSED', 'FAILED')),
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    processed_at    TIMESTAMPTZ NULL,
+    CONSTRAINT ck_webhook_processed_at CHECK (
+        (status = 'PROCESSED' AND processed_at IS NOT NULL) OR
+        (status <> 'PROCESSED')
+    )
 );
 
 CREATE TABLE idempotency_keys (
@@ -472,6 +484,10 @@ CREATE INDEX ix_audit_logs_entity ON audit_logs(entity_type, entity_id, created_
 
 ## 3. Data Integrity, Retention & Operational Notes
 
-1. **Append-Only Audit Trail**: In production, the application PostgreSQL role is granted `SELECT, INSERT` only on `audit_logs` (no `UPDATE` or `DELETE` privileges), enforced alongside a `BEFORE UPDATE OR DELETE` PostgreSQL trigger rejecting mutations.
-2. **Deadlock-Free Locking Order**: Multi-row locks always follow `fulfilment_slots` → `inventory_items (ORDER BY product_id ASC)` → `orders`.
-3. **6-Year Financial Retention vs. GDPR**: `orders`, `order_items`, `payments`, and `refunds` use `ON DELETE RESTRICT` referencing `customer_profiles`, allowing PII fields to be scrubbed in `users`/`customer_profiles`/`customer_addresses` without destroying tax/VAT accounting history.
+1. **Global Deadlock-Free Lock Ordering**: Every multi-table transaction acquires `SELECT ... FOR UPDATE` row locks strictly in the order: **`orders` → `fulfilment_slots` → `inventory_items (ORDER BY product_id ASC)` → `stock_reservations (ORDER BY product_id ASC)`**.
+2. **Webhook Processing Semantics**: On webhook receipt, the handler inserts `webhook_events` with `status = 'RECEIVED'` and `processed_at = NULL` (`ON CONFLICT DO NOTHING`) and locks the row `FOR UPDATE`. If `status = 'PROCESSED'`, it returns `200 OK` immediately as a duplicate. `status = 'PROCESSED'` and `processed_at = now()` are set **only at the end of the transaction** after all order, payment, inventory, and outbox mutations succeed; if the transaction rolls back, `processed_at` remains `NULL` so Stripe retries can reprocess cleanly.
+3. **Concurrent Refund Aggregation Safety**: Before inserting a `refunds` row or calling Stripe, the refund service locks the parent `payments` row (`SELECT ... FROM payments WHERE id = :id FOR UPDATE`), computes `COALESCE(SUM(amount), 0)` across `refunds` where `status IN ('PENDING', 'SUCCEEDED')`, verifies `existing_total + new_refund <= payment.amount_captured`, and atomically increments `payments.amount_refunded` under that row lock (backed by `CHECK (amount_refunded <= amount_captured)`).
+4. **DRS Deposit Semantics**: `products.deposit_amount_eur` stores the **per-unit** Irish DRS deposit (`0.00` if exempt). `order_items.deposit_amount` stores the **extended line deposit** (`deposit_amount_eur * ordered_qty`), which carries `0%` VAT and is excluded from promo discount calculations.
+5. **Explicit Tax Configuration Guard**: `store_settings.delivery_vat_mode` and `store_settings.vat_rounding_mode` default to `NULL` with `tax_config_confirmed = FALSE`. Checkout is blocked until an administrator confirms accountant-approved settings (`OQ-03`, `OQ-04`).
+6. **Append-Only Audit Trail**: In production, the application PostgreSQL role is granted `SELECT, INSERT` only on `audit_logs` (no `UPDATE` or `DELETE` privileges), enforced alongside a `BEFORE UPDATE OR DELETE` PostgreSQL trigger rejecting mutations.
+7. **6-Year Financial Retention vs. GDPR**: `orders`, `order_items`, `payments`, and `refunds` use `ON DELETE RESTRICT` referencing `customer_profiles`, allowing PII fields to be scrubbed in `users`/`customer_profiles`/`customer_addresses` without destroying tax/VAT accounting history.
