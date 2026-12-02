@@ -281,17 +281,41 @@ async def test_auth_refresh_rotation_replay_revocation_and_logout_http_contract(
         )
         assert logout_resp.status_code == 204
 
+        # Repeating logout for the same already-revoked non-expired token is idempotent
+        repeat_logout_resp = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": t3},
+            headers={"Authorization": f"Bearer {access1}"},
+        )
+        assert repeat_logout_resp.status_code == 204
+
+        unknown_logout_resp = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": "unknown-session-token"},
+            headers={"Authorization": f"Bearer {access1}"},
+        )
+        assert unknown_logout_resp.status_code == 401
+        assert unknown_logout_resp.json()["error"]["code"] == "INVALID_REFRESH_TOKEN"
+
         after_logout = await client.post("/api/v1/auth/refresh", json={"refresh_token": t3})
         assert after_logout.status_code == 401
         assert after_logout.json()["error"]["code"] == "REFRESH_TOKEN_REVOKED"
 
-        # Expired unrevoked token
+        # Expired unrevoked token rejected on both /refresh and /logout
         login2_resp = await client.post(
             "/api/v1/auth/login",
             json={"email": "refresh@example.ie", "password": "SuperSecurePassword1!"},
         )
         t4 = login2_resp.json()["refresh_token"]
         tokens[-1].expires_at = clock_box[0]
+        expired_logout_resp = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": t4},
+            headers={"Authorization": f"Bearer {access1}"},
+        )
+        assert expired_logout_resp.status_code == 401
+        assert expired_logout_resp.json()["error"]["code"] == "REFRESH_TOKEN_EXPIRED"
+
         expired_resp = await client.post("/api/v1/auth/refresh", json={"refresh_token": t4})
         assert expired_resp.status_code == 401
         assert expired_resp.json()["error"]["code"] == "REFRESH_TOKEN_EXPIRED"

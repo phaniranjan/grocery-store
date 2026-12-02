@@ -286,3 +286,57 @@ async def test_logout_revokes_target_family_or_all_user_sessions() -> None:
     await service.logout(user_id=user_id, refresh_token=None)
     assert all(tok.revoked_at is not None for tok in store.refresh_tokens)
     assert isinstance(uuid4(), UUID)
+
+
+@pytest.mark.unit
+async def test_logout_rejects_unknown_foreign_or_expired_tokens_while_staying_idempotent() -> None:
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    clock_box = [t0]
+    store = _InMemoryLifecycleStore()
+    uow_log: list[_FakeUnitOfWork] = []
+    service = _build_service(store, uow_log, clock_box)
+
+    owner = await service.register(
+        RegisterRequest(
+            email="owner-logout@dublin.ie",
+            password="StrongPassword123!",
+            first_name="Orla",
+            last_name="Murphy",
+            phone="+353871234567",
+        )
+    )
+    other = await service.register(
+        RegisterRequest(
+            email="other-logout@dublin.ie",
+            password="StrongPassword123!",
+            first_name="Liam",
+            last_name="Walsh",
+            phone="+353871234568",
+        )
+    )
+
+    # Unknown refresh token fails
+    with pytest.raises(AuthenticationError) as unknown_exc:
+        await service.logout(user_id=owner.user.id, refresh_token="does-not-exist")
+    assert unknown_exc.value.code == "INVALID_REFRESH_TOKEN"
+    assert uow_log[-1].committed is False
+
+    # Another user's refresh token fails
+    with pytest.raises(AuthenticationError) as foreign_exc:
+        await service.logout(user_id=owner.user.id, refresh_token=other.refresh_token)
+    assert foreign_exc.value.code == "INVALID_REFRESH_TOKEN"
+    assert uow_log[-1].committed is False
+
+    # First logout revokes owner's token; repeating logout with the already-revoked
+    # (non-expired) token remains idempotent
+    await service.logout(user_id=owner.user.id, refresh_token=owner.refresh_token)
+    assert uow_log[-1].committed is True
+    await service.logout(user_id=owner.user.id, refresh_token=owner.refresh_token)
+    assert uow_log[-1].committed is True
+
+    # Expired refresh token fails on logout
+    clock_box[0] = t0 + timedelta(days=30, seconds=1)
+    with pytest.raises(AuthenticationError) as expired_exc:
+        await service.logout(user_id=other.user.id, refresh_token=other.refresh_token)
+    assert expired_exc.value.code == "REFRESH_TOKEN_EXPIRED"
+    assert uow_log[-1].committed is False

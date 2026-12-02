@@ -248,13 +248,17 @@ class AuthService:
             if refresh_token is not None:
                 token_hash = hash_token_sha256(refresh_token)
                 token = await auth_repo.get_refresh_token_by_hash(token_hash, for_update=True)
-                if token is not None:
-                    if token.user_id != user_id:
-                        raise AuthenticationError(
-                            "Invalid refresh token.",
-                            code="INVALID_REFRESH_TOKEN",
-                        )
-                    await auth_repo.revoke_refresh_token_family(token.family_id, revoked_at=now)
+                if token is None or token.user_id != user_id:
+                    raise AuthenticationError(
+                        "Invalid refresh token.",
+                        code="INVALID_REFRESH_TOKEN",
+                    )
+                if token.expires_at <= now:
+                    raise AuthenticationError(
+                        "Refresh token has expired.",
+                        code="REFRESH_TOKEN_EXPIRED",
+                    )
+                await auth_repo.revoke_refresh_token_family(token.family_id, revoked_at=now)
             else:
                 await auth_repo.revoke_all_user_refresh_tokens(user_id, revoked_at=now)
             await uow.commit()

@@ -359,6 +359,21 @@ async def test_refresh_rotation_replay_family_revocation_expired_and_logout_in_p
         )
         assert logout_resp.status_code == 204
 
+        repeat_logout_resp = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": t3},
+            headers={"Authorization": f"Bearer {access2}"},
+        )
+        assert repeat_logout_resp.status_code == 204
+
+        unknown_logout_resp = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": "nonexistent-pg-token"},
+            headers={"Authorization": f"Bearer {access2}"},
+        )
+        assert unknown_logout_resp.status_code == 401
+        assert unknown_logout_resp.json()["error"]["code"] == "INVALID_REFRESH_TOKEN"
+
         t3_after_logout = await client.post("/api/v1/auth/refresh", json={"refresh_token": t3})
         assert t3_after_logout.status_code == 401
         assert t3_after_logout.json()["error"]["code"] == "REFRESH_TOKEN_REVOKED"
@@ -376,6 +391,14 @@ async def test_refresh_rotation_replay_family_revocation_expired_and_logout_in_p
                 ),
                 {"uid": user_id, "h": hash_token_sha256(t4)},
             )
+
+        expired_logout_resp = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": t4},
+            headers={"Authorization": f"Bearer {access2}"},
+        )
+        assert expired_logout_resp.status_code == 401
+        assert expired_logout_resp.json()["error"]["code"] == "REFRESH_TOKEN_EXPIRED"
 
         expired_resp = await client.post("/api/v1/auth/refresh", json={"refresh_token": t4})
         assert expired_resp.status_code == 401
