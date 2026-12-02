@@ -52,10 +52,20 @@ jobs:
         run: ruff format --check .
 
       - name: Run Mypy static type check
-        run: mypy app tests
+        run: mypy app tests alembic
 
       - name: Run Pytest suite
         env:
           APP_ENV: test
           DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
         run: pytest
+
+      - name: Verify Alembic upgrade and downgrade cycle
+        env:
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
+        run: |
+          alembic upgrade head
+          alembic current
+          alembic downgrade base
+          alembic upgrade head

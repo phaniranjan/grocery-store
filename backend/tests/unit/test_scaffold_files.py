@@ -33,8 +33,10 @@ def test_backend_ci_workflow_runs_quality_gates_and_postgres_16() -> None:
     assert postgres_service["image"] == "postgres:16-alpine"
     assert "ruff check ." in step_runs
     assert "ruff format --check ." in step_runs
-    assert "mypy app tests" in step_runs
+    assert "mypy app tests alembic" in step_runs
     assert "pytest" in step_runs
+    assert "alembic upgrade head" in step_runs
+    assert "alembic downgrade base" in step_runs
 
 
 @pytest.mark.unit
