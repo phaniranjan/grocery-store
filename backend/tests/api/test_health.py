@@ -95,7 +95,7 @@ async def test_health_ready_returns_503_and_logs_without_exposing_secrets(
     app = create_app(settings=test_settings)
     app.state.db_engine = _UnhealthyEngine()
 
-    with caplog.at_level(logging.ERROR, logger="app.db"):
+    with caplog.at_level(logging.ERROR, logger="app.core.database"):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://testserver"
         ) as client:
@@ -146,6 +146,7 @@ async def test_lifespan_initializes_and_disposes_async_engine(
     async with app.router.lifespan_context(app):
         engine = app.state.db_engine
         assert engine is not None
+        assert app.state.session_factory is not None
         assert str(engine.url).startswith("postgresql+asyncpg://")
         assert disposed is False
 

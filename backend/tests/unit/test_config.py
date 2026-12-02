@@ -79,10 +79,34 @@ def test_production_accepts_explicit_non_dev_configuration() -> None:
         app_env="production",
         app_debug=False,
         database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        jwt_secret_key="prod-only-cryptographically-random-secret-key-64bytes",
     )
 
     assert settings.app_env == "production"
     assert settings.app_debug is False
+
+
+@pytest.mark.unit
+def test_production_requires_explicit_non_default_jwt_secret(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            app_env="production",
+            app_debug=False,
+            database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        )
+
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            app_env="production",
+            app_debug=False,
+            database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+            jwt_secret_key="too-short",
+        )
 
 
 @pytest.mark.unit

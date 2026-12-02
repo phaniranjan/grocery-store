@@ -44,9 +44,11 @@ def test_env_example_declares_required_postgres_settings() -> None:
     for key in (
         "APP_NAME=",
         "APP_ENV=",
+        "LOG_LEVEL=",
         "POSTGRES_DB=",
         "POSTGRES_USER=",
         "POSTGRES_PASSWORD=",
         "DATABASE_URL=postgresql+asyncpg://",
+        "JWT_SECRET_KEY=",
     ):
         assert key in env_example
