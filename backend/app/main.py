@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request, Response
 
 from app.api.error_handlers import register_exception_handlers
 from app.api.health import router as health_router
+from app.api.v1.auth import router as auth_v1_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging, request_id_ctx
@@ -41,6 +42,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         debug=resolved_settings.app_debug,
         lifespan=lifespan,
     )
+    app.state.settings = resolved_settings
 
     @app.middleware("http")
     async def request_id_middleware(
@@ -59,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(auth_v1_router)
     return app
 
 
