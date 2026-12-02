@@ -1,7 +1,11 @@
+import logging
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 def create_db_engine(settings: Settings) -> AsyncEngine:
@@ -19,5 +23,6 @@ async def check_database_connectivity(engine: AsyncEngine) -> bool:
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
     except Exception:
+        logger.exception("Database readiness check failed")
         return False
     return True

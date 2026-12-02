@@ -23,10 +23,11 @@ Production-grade modular monolithic grocery commerce platform for a single-store
    cp .env.example .env
    ```
 
-2. **Start PostgreSQL 16 via Docker Compose**:
+2. **Start PostgreSQL 16 via Docker Compose** (bound to `127.0.0.1:5432`):
    ```bash
    docker compose up -d postgres
    ```
+   *(Note: Mailpit for local transactional email testing is intentionally deferred from Task 1.1 to Task 1.4 / Week 6 when password-reset emails and the `notifications` outbox are implemented.)*
 
 3. **Create Python virtual environment and install dependencies**:
    ```bash
@@ -46,6 +47,7 @@ Production-grade modular monolithic grocery commerce platform for a single-store
    ```
    - Liveness probe (no DB dependency): `GET http://localhost:8000/health/live`
    - Readiness probe (`SELECT 1` against PostgreSQL): `GET http://localhost:8000/health/ready`
+   - *Production safeguard*: when `APP_ENV=production`, `APP_DEBUG` must be `false`, `DATABASE_URL` must be explicitly configured, and development credentials/local host defaults are rejected at startup.
 
 5. **Run Quality Checks & Tests**:
    ```bash

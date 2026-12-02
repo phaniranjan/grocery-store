@@ -1,5 +1,8 @@
+from pathlib import Path
+
 import pytest
-from app.config import Settings
+from app.config import Settings, get_settings
+from app.main import create_app
 from pydantic import ValidationError
 
 
@@ -27,3 +30,76 @@ def test_settings_rejects_invalid_app_env() -> None:
             app_env="invalid-env",  # type: ignore[arg-type]
             database_url="postgresql+asyncpg://user:pass@localhost:5432/grocery_store",
         )
+
+
+@pytest.mark.unit
+def test_production_rejects_app_debug_true() -> None:
+    with pytest.raises(ValidationError, match="APP_DEBUG must be false"):
+        Settings(
+            app_env="production",
+            app_debug=True,
+            database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        )
+
+
+@pytest.mark.unit
+def test_production_requires_explicit_database_url(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    with pytest.raises(ValidationError, match="DATABASE_URL must be explicitly provided"):
+        Settings(app_env="production", app_debug=False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql+asyncpg://grocery_user:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        "postgresql+asyncpg://prod_api:grocery_dev_password@rds.eu-west-1.internal:5432/grocery_prod",
+        "postgresql+asyncpg://prod_api:grocery_test_password@rds.eu-west-1.internal:5432/grocery_prod",
+        "postgresql+asyncpg://prod_api:StrongProdSecret99@localhost:5432/grocery_prod",
+        "postgresql+asyncpg://prod_api@rds.eu-west-1.internal:5432/grocery_prod",
+    ],
+)
+def test_production_rejects_dev_credentials_and_defaults(bad_url: str) -> None:
+    with pytest.raises(ValidationError, match="Development database credentials"):
+        Settings(
+            app_env="production",
+            app_debug=False,
+            database_url=bad_url,
+        )
+
+
+@pytest.mark.unit
+def test_production_accepts_explicit_non_dev_configuration() -> None:
+    settings = Settings(
+        app_env="production",
+        app_debug=False,
+        database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+    )
+
+    assert settings.app_env == "production"
+    assert settings.app_debug is False
+
+
+@pytest.mark.unit
+def test_startup_fails_on_invalid_production_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("APP_DEBUG", "true")
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+    )
+    get_settings.cache_clear()
+
+    try:
+        with pytest.raises(ValidationError):
+            create_app()
+    finally:
+        get_settings.cache_clear()

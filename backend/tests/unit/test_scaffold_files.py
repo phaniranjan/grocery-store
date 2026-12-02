@@ -7,7 +7,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.unit
-def test_docker_compose_defines_postgres_16_with_healthcheck() -> None:
+def test_docker_compose_defines_postgres_16_localhost_binding_and_healthcheck() -> None:
     compose_path = REPO_ROOT / "docker-compose.yml"
     assert compose_path.is_file()
 
@@ -15,7 +15,7 @@ def test_docker_compose_defines_postgres_16_with_healthcheck() -> None:
     postgres = data["services"]["postgres"]
 
     assert postgres["image"] == "postgres:16-alpine"
-    assert "5432" in str(postgres["ports"])
+    assert postgres["ports"] == ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
     assert "pg_isready" in str(postgres["healthcheck"]["test"])
     assert "postgres_data" in data["volumes"]
 

@@ -1,8 +1,15 @@
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_USERNAMES = frozenset({"grocery_user", "postgres"})
+_DEV_PASSWORDS = frozenset(
+    {"", "grocery_dev_password", "grocery_test_password", "password", "postgres"}
+)
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class Settings(BaseSettings):
@@ -28,6 +35,37 @@ class Settings(BaseSettings):
         if not value.startswith("postgresql+asyncpg://"):
             raise ValueError("DATABASE_URL must use the 'postgresql+asyncpg://' scheme.")
         return value
+
+    @model_validator(mode="after")
+    def validate_production_safeguards(self) -> "Settings":
+        """Reject debug mode, missing DATABASE_URL, or dev credentials in production."""
+        if self.app_env != "production":
+            return self
+
+        if self.app_debug:
+            raise ValueError("APP_DEBUG must be false when APP_ENV is 'production'.")
+
+        if "database_url" not in self.model_fields_set:
+            raise ValueError(
+                "DATABASE_URL must be explicitly provided when APP_ENV is 'production'."
+            )
+
+        parsed = urlsplit(self.database_url)
+        username = parsed.username or ""
+        password = parsed.password or ""
+        hostname = (parsed.hostname or "").lower()
+
+        if (
+            username in _DEV_USERNAMES
+            or password in _DEV_PASSWORDS
+            or hostname in _LOCAL_HOSTS
+            or not hostname
+        ):
+            raise ValueError(
+                "Development database credentials or local defaults are not allowed in production."
+            )
+
+        return self
 
 
 @lru_cache(maxsize=1)
