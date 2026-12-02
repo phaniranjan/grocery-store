@@ -16,6 +16,7 @@ from app.modules.auth.schemas import LoginRequest, RegisterRequest
 from app.modules.auth.service import AuthService
 from app.modules.customers.models import CustomerProfileModel, SubstitutionPreference
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 
 
 class FakeUnitOfWork:
@@ -25,6 +26,7 @@ class FakeUnitOfWork:
         self.session: object = object()
         self.committed = False
         self.rolled_back = False
+        self.rollback_count = 0
 
     async def __aenter__(self) -> "FakeUnitOfWork":
         return self
@@ -37,12 +39,14 @@ class FakeUnitOfWork:
     ) -> None:
         if not self.committed and not self.rolled_back:
             self.rolled_back = True
+            self.rollback_count += 1
 
     async def commit(self) -> None:
         self.committed = True
 
     async def rollback(self) -> None:
         self.rolled_back = True
+        self.rollback_count += 1
 
 
 class InMemoryAuthStore:
@@ -276,3 +280,45 @@ async def test_login_authenticates_active_user_and_rejects_bad_password_or_inact
         await service.login(LoginRequest(email="user@dublin.ie", password="VerySecurePassword1!"))
     assert inactive_exc.value.code == "INACTIVE_ACCOUNT"
     assert isinstance(uuid4(), UUID)
+
+
+@pytest.mark.unit
+async def test_register_explicitly_rolls_back_once_on_integrity_error_race() -> None:
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    store = InMemoryAuthStore()
+    uow_log: list[FakeUnitOfWork] = []
+
+    class _RacingAuthRepo(FakeAuthRepository):
+        async def add_user(self, user: UserModel) -> UserModel:
+            raise IntegrityError("INSERT INTO users ...", {}, Exception("uq_users_email"))
+
+    def uow_factory() -> FakeUnitOfWork:
+        uow = FakeUnitOfWork()
+        uow_log.append(uow)
+        return uow
+
+    service = AuthService(
+        uow_factory=uow_factory,  # type: ignore[arg-type]
+        settings=Settings(app_env="test"),
+        password_hasher=PasswordHasher(),
+        auth_repo_factory=lambda _session: _RacingAuthRepo(store),
+        customer_repo_factory=lambda _session: FakeCustomerProfileRepository(store),
+        clock=lambda: now,
+    )
+
+    with pytest.raises(ConflictError) as exc_info:
+        await service.register(
+            RegisterRequest(
+                email="race@dublin.ie",
+                password="VerySecurePassword1!",
+                first_name="Orla",
+                last_name="Ryan",
+                phone="+353871112239",
+            )
+        )
+
+    assert exc_info.value.code == "EMAIL_ALREADY_REGISTERED"
+    assert len(uow_log) == 1
+    assert uow_log[0].committed is False
+    assert uow_log[0].rolled_back is True
+    assert uow_log[0].rollback_count == 1

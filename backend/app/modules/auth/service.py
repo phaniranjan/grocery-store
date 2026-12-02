@@ -122,6 +122,7 @@ class AuthService:
             try:
                 await auth_repo.add_user(user)
             except IntegrityError as exc:
+                await uow.rollback()
                 raise ConflictError(
                     "An account with this email already exists.",
                     code="EMAIL_ALREADY_REGISTERED",

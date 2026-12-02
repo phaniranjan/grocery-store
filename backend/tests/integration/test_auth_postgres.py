@@ -1,3 +1,4 @@
+import asyncio
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -7,13 +8,17 @@ from uuid import UUID
 import pytest
 from app.config import Settings
 from app.core.database import create_db_engine, create_session_factory
+from app.core.exceptions import ConflictError
 from app.core.security import PasswordHasher, decode_access_token, hash_token_sha256
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.main import create_app
-from app.modules.auth.schemas import RegisterRequest
+from app.modules.auth.models import UserModel
+from app.modules.auth.repository import SqlAlchemyAuthRepository
+from app.modules.auth.schemas import AuthTokenResponse, RegisterRequest
 from app.modules.auth.service import AuthService
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -186,5 +191,76 @@ async def test_register_rolls_back_user_atomically_if_profile_creation_fails_in_
                 text("SELECT COUNT(*) FROM users WHERE email = 'atomic-rollback@example.ie'")
             )
             assert count == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_concurrent_duplicate_registrations_enforce_unique_email_in_postgres(
+    migrated_db: Settings,
+) -> None:
+    engine = create_db_engine(migrated_db)
+    session_factory = create_session_factory(engine)
+    pre_insert_barrier = asyncio.Barrier(2)
+
+    class _SynchronizedAuthRepo(SqlAlchemyAuthRepository):
+        def __init__(self, session: AsyncSession) -> None:
+            super().__init__(session)
+
+        async def get_user_by_email(self, email: str) -> UserModel | None:
+            existing = await super().get_user_by_email(email)
+            # Synchronize both concurrent transactions past the pre-insert check so they
+            # race directly against PostgreSQL's uq_users_email unique constraint.
+            await asyncio.wait_for(pre_insert_barrier.wait(), timeout=10.0)
+            return existing
+
+    service = AuthService(
+        uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+        settings=migrated_db,
+        password_hasher=PasswordHasher(),
+        auth_repo_factory=_SynchronizedAuthRepo,
+    )
+    payload = RegisterRequest(
+        email="concurrent-race@example.ie",
+        password="DublinGroceryPass123!",
+        first_name="Aoife",
+        last_name="Brennan",
+        phone="+353871234568",
+    )
+
+    try:
+        results = await asyncio.gather(
+            service.register(payload),
+            service.register(payload),
+            return_exceptions=True,
+        )
+
+        successes = [item for item in results if isinstance(item, AuthTokenResponse)]
+        conflicts = [item for item in results if isinstance(item, ConflictError)]
+        assert len(successes) == 1
+        assert len(conflicts) == 1
+        assert conflicts[0].code == "EMAIL_ALREADY_REGISTERED"
+
+        async with engine.connect() as conn:
+            users_count = await conn.scalar(
+                text("SELECT COUNT(*) FROM users WHERE email = 'concurrent-race@example.ie'")
+            )
+            profiles_count = await conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM customer_profiles cp "
+                    "JOIN users u ON u.id = cp.user_id "
+                    "WHERE u.email = 'concurrent-race@example.ie'"
+                )
+            )
+            tokens_count = await conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM refresh_tokens rt "
+                    "JOIN users u ON u.id = rt.user_id "
+                    "WHERE u.email = 'concurrent-race@example.ie'"
+                )
+            )
+            assert users_count == 1
+            assert profiles_count == 1
+            assert tokens_count == 1
     finally:
         await engine.dispose()
