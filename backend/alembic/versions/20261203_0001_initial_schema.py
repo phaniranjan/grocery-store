@@ -52,7 +52,7 @@ def upgrade() -> None:
         sa.UniqueConstraint("email", name="uq_users_email"),
         sa.CheckConstraint(
             "role IN ('CUSTOMER', 'PICKER_STAFF', 'STORE_MANAGER', 'ADMIN')",
-            name="ck_users_role",
+            name="role",
         ),
     )
 
@@ -178,7 +178,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "default_substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')",
-            name="ck_customer_profiles_default_substitution_pref",
+            name="default_substitution_pref",
         ),
     )
 
@@ -255,7 +255,7 @@ def upgrade() -> None:
             name="fk_categories_parent_id_categories",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("parent_id <> id", name="ck_categories_no_self_parent"),
+        sa.CheckConstraint("parent_id <> id", name="no_self_parent"),
     )
 
     op.create_table(
@@ -272,7 +272,7 @@ def upgrade() -> None:
         sa.Column("is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.PrimaryKeyConstraint("id", name="pk_tax_categories"),
         sa.UniqueConstraint("code", name="uq_tax_categories_code"),
-        sa.CheckConstraint("rate >= 0 AND rate <= 1", name="ck_tax_categories_rate"),
+        sa.CheckConstraint("rate >= 0 AND rate <= 1", name="rate"),
     )
 
     op.create_table(
@@ -354,22 +354,22 @@ def upgrade() -> None:
             name="fk_products_tax_category_id_tax_categories",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("pricing_unit IN ('UNIT', 'KG')", name="ck_products_pricing_unit"),
+        sa.CheckConstraint("pricing_unit IN ('UNIT', 'KG')", name="pricing_unit"),
         sa.CheckConstraint(
             "estimated_weight_grams IS NULL OR estimated_weight_grams > 0",
-            name="ck_products_estimated_weight_grams",
+            name="estimated_weight_grams",
         ),
         sa.CheckConstraint(
             "unit_price_incl_vat >= 0",
-            name="ck_products_unit_price_incl_vat",
+            name="unit_price_incl_vat",
         ),
         sa.CheckConstraint(
             "compare_at_price IS NULL OR compare_at_price >= 0",
-            name="ck_products_compare_at_price",
+            name="compare_at_price",
         ),
         sa.CheckConstraint(
             "deposit_amount_eur >= 0",
-            name="ck_products_deposit_amount_eur",
+            name="deposit_amount_eur",
         ),
     )
     op.create_index(
@@ -421,14 +421,14 @@ def upgrade() -> None:
             name="fk_inventory_items_product_id_products",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("on_hand_qty >= 0", name="ck_inventory_items_on_hand_qty"),
+        sa.CheckConstraint("on_hand_qty >= 0", name="on_hand_qty"),
         sa.CheckConstraint(
             "reserved_qty >= 0 AND reserved_qty <= on_hand_qty",
-            name="ck_inventory_items_reserved_qty",
+            name="reserved_qty",
         ),
         sa.CheckConstraint(
             "low_stock_threshold >= 0",
-            name="ck_inventory_items_low_stock_threshold",
+            name="low_stock_threshold",
         ),
     )
 
@@ -468,7 +468,7 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "reason IN ('RESTOCK', 'STOCK_TAKE', 'ORDER_COMMIT', "
             "'ORDER_CANCEL', 'DAMAGE', 'EXPIRY')",
-            name="ck_inventory_movements_reason",
+            name="reason",
         ),
     )
     op.create_index(
@@ -523,27 +523,27 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id", name="pk_store_settings"),
-        sa.CheckConstraint("id = 1", name="ck_store_settings_singleton"),
-        sa.CheckConstraint("min_order_eur >= 0", name="ck_store_settings_min_order_eur"),
-        sa.CheckConstraint("delivery_fee_eur >= 0", name="ck_store_settings_delivery_fee_eur"),
+        sa.CheckConstraint("id = 1", name="singleton"),
+        sa.CheckConstraint("min_order_eur >= 0", name="min_order_eur"),
+        sa.CheckConstraint("delivery_fee_eur >= 0", name="delivery_fee_eur"),
         sa.CheckConstraint(
             "free_delivery_threshold_eur IS NULL OR free_delivery_threshold_eur >= 0",
-            name="ck_store_settings_free_delivery_threshold_eur",
+            name="free_delivery_threshold_eur",
         ),
-        sa.CheckConstraint("collection_fee_eur >= 0", name="ck_store_settings_collection_fee_eur"),
+        sa.CheckConstraint("collection_fee_eur >= 0", name="collection_fee_eur"),
         sa.CheckConstraint(
             "delivery_vat_mode IS NULL OR "
             "delivery_vat_mode IN ('STANDARD_23', 'PROPORTIONAL', 'ZERO_OR_EXEMPT')",
-            name="ck_store_settings_delivery_vat_mode",
+            name="delivery_vat_mode",
         ),
         sa.CheckConstraint(
             "vat_rounding_mode IS NULL OR vat_rounding_mode IN ('LINE_LEVEL', 'BUCKET_LEVEL')",
-            name="ck_store_settings_vat_rounding_mode",
+            name="vat_rounding_mode",
         ),
         sa.CheckConstraint(
             "tax_config_confirmed = FALSE OR "
             "(delivery_vat_mode IS NOT NULL AND vat_rounding_mode IS NOT NULL)",
-            name="ck_store_settings_tax_confirmed",
+            name="tax_confirmed",
         ),
     )
 
@@ -580,21 +580,21 @@ def upgrade() -> None:
         sa.UniqueConstraint("code", name="uq_promotions_code"),
         sa.CheckConstraint(
             "discount_type IN ('PERCENTAGE', 'FIXED_AMOUNT')",
-            name="ck_promotions_discount_type",
+            name="discount_type",
         ),
-        sa.CheckConstraint("discount_value > 0", name="ck_promotions_discount_value"),
-        sa.CheckConstraint("min_order_eur >= 0", name="ck_promotions_min_order_eur"),
+        sa.CheckConstraint("discount_value > 0", name="discount_value"),
+        sa.CheckConstraint("min_order_eur >= 0", name="min_order_eur"),
         sa.CheckConstraint(
             "max_discount_eur IS NULL OR max_discount_eur > 0",
-            name="ck_promotions_max_discount_eur",
+            name="max_discount_eur",
         ),
         sa.CheckConstraint(
             "max_total_uses IS NULL OR max_total_uses > 0",
-            name="ck_promotions_max_total_uses",
+            name="max_total_uses",
         ),
-        sa.CheckConstraint("max_uses_per_customer > 0", name="ck_promotions_max_uses_per_customer"),
-        sa.CheckConstraint("current_uses >= 0", name="ck_promotions_current_uses"),
-        sa.CheckConstraint("ends_at > starts_at", name="ck_promotions_dates"),
+        sa.CheckConstraint("max_uses_per_customer > 0", name="max_uses_per_customer"),
+        sa.CheckConstraint("current_uses >= 0", name="current_uses"),
+        sa.CheckConstraint("ends_at > starts_at", name="dates"),
     )
 
     op.create_table(
@@ -654,10 +654,10 @@ def upgrade() -> None:
             name="fk_cart_items_product_id_products",
             ondelete="CASCADE",
         ),
-        sa.CheckConstraint("quantity > 0", name="ck_cart_items_quantity"),
+        sa.CheckConstraint("quantity > 0", name="quantity"),
         sa.CheckConstraint(
             "substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')",
-            name="ck_cart_items_substitution_pref",
+            name="substitution_pref",
         ),
     )
 
@@ -681,16 +681,16 @@ def upgrade() -> None:
         sa.UniqueConstraint("slot_type", "starts_at", name="uq_slots_type_starts"),
         sa.CheckConstraint(
             "slot_type IN ('DELIVERY', 'COLLECTION')",
-            name="ck_fulfilment_slots_slot_type",
+            name="slot_type",
         ),
-        sa.CheckConstraint("max_orders > 0", name="ck_fulfilment_slots_max_orders"),
+        sa.CheckConstraint("max_orders > 0", name="max_orders"),
         sa.CheckConstraint(
             "reserved_count >= 0 AND reserved_count <= max_orders",
-            name="ck_fulfilment_slots_reserved_count",
+            name="reserved_count",
         ),
         sa.CheckConstraint(
             "ends_at > starts_at AND cutoff_at <= starts_at",
-            name="ck_slots_window",
+            name="window",
         ),
     )
     op.create_index(
@@ -778,21 +778,21 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "fulfilment_type IN ('DELIVERY', 'COLLECTION')",
-            name="ck_orders_fulfilment_type",
+            name="fulfilment_type",
         ),
         sa.CheckConstraint(
             "status IN ('PENDING_PAYMENT', 'CONFIRMED', 'PICKING', 'PACKED', "
             "'OUT_FOR_DELIVERY', 'DELIVERED', 'READY_FOR_COLLECTION', 'COLLECTED', "
             "'CANCELLED', 'PARTIALLY_REFUNDED')",
-            name="ck_orders_status",
+            name="status",
         ),
-        sa.CheckConstraint("subtotal_incl_vat >= 0", name="ck_orders_subtotal_incl_vat"),
-        sa.CheckConstraint("discount_amount >= 0", name="ck_orders_discount_amount"),
-        sa.CheckConstraint("delivery_fee_incl_vat >= 0", name="ck_orders_delivery_fee_incl_vat"),
-        sa.CheckConstraint("delivery_fee_vat >= 0", name="ck_orders_delivery_fee_vat"),
-        sa.CheckConstraint("deposit_total >= 0", name="ck_orders_deposit_total"),
-        sa.CheckConstraint("vat_total >= 0", name="ck_orders_vat_total"),
-        sa.CheckConstraint("total_amount >= 0", name="ck_orders_total_amount"),
+        sa.CheckConstraint("subtotal_incl_vat >= 0", name="subtotal_incl_vat"),
+        sa.CheckConstraint("discount_amount >= 0", name="discount_amount"),
+        sa.CheckConstraint("delivery_fee_incl_vat >= 0", name="delivery_fee_incl_vat"),
+        sa.CheckConstraint("delivery_fee_vat >= 0", name="delivery_fee_vat"),
+        sa.CheckConstraint("deposit_total >= 0", name="deposit_total"),
+        sa.CheckConstraint("vat_total >= 0", name="vat_total"),
+        sa.CheckConstraint("total_amount >= 0", name="total_amount"),
     )
     op.create_index(
         "ix_orders_customer_created",
@@ -855,29 +855,29 @@ def upgrade() -> None:
             name="fk_order_items_product_id_products",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("pricing_unit IN ('UNIT', 'KG')", name="ck_order_items_pricing_unit"),
-        sa.CheckConstraint("ordered_qty > 0", name="ck_order_items_ordered_qty"),
+        sa.CheckConstraint("pricing_unit IN ('UNIT', 'KG')", name="pricing_unit"),
+        sa.CheckConstraint("ordered_qty > 0", name="ordered_qty"),
         sa.CheckConstraint(
             "picked_qty IS NULL OR picked_qty >= 0",
-            name="ck_order_items_picked_qty",
+            name="picked_qty",
         ),
         sa.CheckConstraint(
             "actual_weight_grams IS NULL OR actual_weight_grams >= 0",
-            name="ck_order_items_actual_weight_grams",
+            name="actual_weight_grams",
         ),
-        sa.CheckConstraint("unit_price_incl_vat >= 0", name="ck_order_items_unit_price_incl_vat"),
-        sa.CheckConstraint("discount_allocated >= 0", name="ck_order_items_discount_allocated"),
-        sa.CheckConstraint("vat_rate >= 0", name="ck_order_items_vat_rate"),
-        sa.CheckConstraint("vat_amount >= 0", name="ck_order_items_vat_amount"),
-        sa.CheckConstraint("deposit_amount >= 0", name="ck_order_items_deposit_amount"),
-        sa.CheckConstraint("line_total >= 0", name="ck_order_items_line_total"),
+        sa.CheckConstraint("unit_price_incl_vat >= 0", name="unit_price_incl_vat"),
+        sa.CheckConstraint("discount_allocated >= 0", name="discount_allocated"),
+        sa.CheckConstraint("vat_rate >= 0", name="vat_rate"),
+        sa.CheckConstraint("vat_amount >= 0", name="vat_amount"),
+        sa.CheckConstraint("deposit_amount >= 0", name="deposit_amount"),
+        sa.CheckConstraint("line_total >= 0", name="line_total"),
         sa.CheckConstraint(
             "substitution_pref IN ('ALLOW_SIMILAR', 'REFUND')",
-            name="ck_order_items_substitution_pref",
+            name="substitution_pref",
         ),
         sa.CheckConstraint(
             "pick_status IN ('PENDING', 'PICKED', 'SUBSTITUTED', 'OUT_OF_STOCK')",
-            name="ck_order_items_pick_status",
+            name="pick_status",
         ),
     )
     op.create_index("ix_order_items_order_id", "order_items", ["order_id"], unique=False)
@@ -919,10 +919,10 @@ def upgrade() -> None:
             name="fk_stock_reservations_product_id_products",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("qty > 0", name="ck_stock_reservations_qty"),
+        sa.CheckConstraint("qty > 0", name="qty"),
         sa.CheckConstraint(
             "status IN ('ACTIVE', 'COMMITTED', 'RELEASED', 'EXPIRED')",
-            name="ck_stock_reservations_status",
+            name="status",
         ),
     )
     op.create_index(
@@ -986,7 +986,7 @@ def upgrade() -> None:
             name="fk_substitution_records_picker_user_id_users",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("refund_delta_eur >= 0", name="ck_substitution_records_refund_delta"),
+        sa.CheckConstraint("refund_delta_eur >= 0", name="refund_delta"),
     )
 
     op.create_table(
@@ -1066,7 +1066,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "status IN ('PENDING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'FAILED')",
-            name="ck_delivery_fulfilments_status",
+            name="status",
         ),
     )
 
@@ -1106,7 +1106,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "status IN ('STAGING', 'READY', 'COLLECTED')",
-            name="ck_collection_fulfilments_status",
+            name="status",
         ),
     )
 
@@ -1167,15 +1167,15 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "status IN ('REQUIRES_PAYMENT', 'AUTHORIZED', 'SUCCEEDED', "
             "'FAILED', 'CANCELLED', 'PARTIALLY_REFUNDED', 'REFUNDED')",
-            name="ck_payments_status",
+            name="status",
         ),
-        sa.CheckConstraint("amount_authorized >= 0", name="ck_payments_amount_authorized"),
-        sa.CheckConstraint("amount_captured >= 0", name="ck_payments_amount_captured"),
+        sa.CheckConstraint("amount_authorized >= 0", name="amount_authorized"),
+        sa.CheckConstraint("amount_captured >= 0", name="amount_captured"),
         sa.CheckConstraint(
             "amount_refunded >= 0 AND amount_refunded <= amount_captured",
-            name="ck_payments_amount_refunded",
+            name="amount_refunded",
         ),
-        sa.CheckConstraint("currency = 'EUR'", name="ck_payments_currency"),
+        sa.CheckConstraint("currency = 'EUR'", name="currency"),
     )
 
     op.create_table(
@@ -1219,10 +1219,10 @@ def upgrade() -> None:
             name="fk_refunds_initiated_by_user_id_users",
             ondelete="RESTRICT",
         ),
-        sa.CheckConstraint("amount > 0", name="ck_refunds_amount"),
+        sa.CheckConstraint("amount > 0", name="amount"),
         sa.CheckConstraint(
             "status IN ('PENDING', 'SUCCEEDED', 'FAILED')",
-            name="ck_refunds_status",
+            name="status",
         ),
     )
 
@@ -1254,11 +1254,11 @@ def upgrade() -> None:
         sa.UniqueConstraint("stripe_event_id", name="uq_webhook_events_stripe_event_id"),
         sa.CheckConstraint(
             "status IN ('RECEIVED', 'PROCESSED', 'FAILED')",
-            name="ck_webhook_events_status",
+            name="status",
         ),
         sa.CheckConstraint(
             "(status = 'PROCESSED' AND processed_at IS NOT NULL) OR (status <> 'PROCESSED')",
-            name="ck_webhook_processed_at",
+            name="processed_at",
         ),
     )
 
@@ -1299,7 +1299,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "status IN ('IN_PROGRESS', 'COMPLETED')",
-            name="ck_idempotency_keys_status",
+            name="status",
         ),
     )
 
@@ -1343,7 +1343,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "discount_applied_eur >= 0",
-            name="ck_promotion_redemptions_discount_applied_eur",
+            name="discount_applied_eur",
         ),
     )
     op.create_index(
@@ -1379,7 +1379,7 @@ def upgrade() -> None:
             name="fk_device_tokens_user_id_users",
             ondelete="CASCADE",
         ),
-        sa.CheckConstraint("platform IN ('ANDROID', 'IOS')", name="ck_device_tokens_platform"),
+        sa.CheckConstraint("platform IN ('ANDROID', 'IOS')", name="platform"),
     )
 
     op.create_table(
@@ -1422,10 +1422,10 @@ def upgrade() -> None:
         sa.UniqueConstraint("dedupe_key", name="uq_outbox_jobs_dedupe_key"),
         sa.CheckConstraint(
             "status IN ('PENDING', 'PROCESSING', 'SENT', 'DEAD_LETTER')",
-            name="ck_outbox_jobs_status",
+            name="status",
         ),
-        sa.CheckConstraint("attempts >= 0", name="ck_outbox_jobs_attempts"),
-        sa.CheckConstraint("max_attempts > 0", name="ck_outbox_jobs_max_attempts"),
+        sa.CheckConstraint("attempts >= 0", name="attempts"),
+        sa.CheckConstraint("max_attempts > 0", name="max_attempts"),
     )
     op.create_index(
         "ix_outbox_jobs_poll",
@@ -1476,7 +1476,7 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name="pk_reconciliation_runs"),
         sa.CheckConstraint(
             "status IN ('MATCHED', 'MISMATCH_FOUND')",
-            name="ck_reconciliation_runs_status",
+            name="status",
         ),
     )
 

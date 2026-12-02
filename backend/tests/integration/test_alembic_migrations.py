@@ -132,7 +132,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert {
                 "ck_store_settings_tax_confirmed",
                 "uq_stock_reservations_order_product",
-                "ck_webhook_processed_at",
+                "ck_webhook_events_processed_at",
                 "ck_inventory_items_reserved_qty",
                 "ck_payments_amount_refunded",
                 "ck_fulfilment_slots_reserved_count",
