@@ -138,6 +138,7 @@ CREATE TABLE products (
 );
 CREATE INDEX ix_products_category_active ON products(category_id, is_active);
 CREATE INDEX ix_products_name_trgm ON products USING GIN (name gin_trgm_ops);
+CREATE INDEX ix_products_brand_trgm ON products USING GIN (brand gin_trgm_ops);
 CREATE INDEX ix_products_search_tsv ON products USING GIN (
     to_tsvector('english', coalesce(name, '') || ' ' || coalesce(brand, '') || ' ' || coalesce(description, ''))
 );
@@ -489,5 +490,5 @@ CREATE INDEX ix_audit_logs_entity ON audit_logs(entity_type, entity_id, created_
 3. **Concurrent Refund Aggregation Safety**: Before inserting a `refunds` row or calling Stripe, the refund service locks the parent `payments` row (`SELECT ... FROM payments WHERE id = :id FOR UPDATE`), computes `COALESCE(SUM(amount), 0)` across `refunds` where `status IN ('PENDING', 'SUCCEEDED')`, verifies `existing_total + new_refund <= payment.amount_captured`, and atomically increments `payments.amount_refunded` under that row lock (backed by `CHECK (amount_refunded <= amount_captured)`).
 4. **DRS Deposit Semantics**: `products.deposit_amount_eur` stores the **per-unit** Irish DRS deposit (`0.00` if exempt). `order_items.deposit_amount` stores the **extended line deposit** (`deposit_amount_eur * ordered_qty`), which carries `0%` VAT and is excluded from promo discount calculations.
 5. **Explicit Tax Configuration Guard**: `store_settings.delivery_vat_mode` and `store_settings.vat_rounding_mode` default to `NULL` with `tax_config_confirmed = FALSE`. Checkout is blocked until an administrator confirms accountant-approved settings (`OQ-03`, `OQ-04`).
-6. **Append-Only Audit Trail**: In production, the application PostgreSQL role is granted `SELECT, INSERT` only on `audit_logs` (no `UPDATE` or `DELETE` privileges), enforced alongside a `BEFORE UPDATE OR DELETE` PostgreSQL trigger rejecting mutations.
+6. **Append-Only Audit Trail**: In production, the application PostgreSQL role is granted `SELECT, INSERT` only on `audit_logs` (no `UPDATE` or `DELETE` privileges), enforced alongside a `BEFORE UPDATE OR DELETE` PostgreSQL trigger rejecting mutations. Role provisioning and `SELECT, INSERT`-only privilege grants for `audit_logs` must be enforced by deployment/IaC rather than Alembic schema migrations.
 7. **6-Year Financial Retention vs. GDPR**: `orders`, `order_items`, `payments`, and `refunds` use `ON DELETE RESTRICT` referencing `customer_profiles`, allowing PII fields to be scrubbed in `users`/`customer_profiles`/`customer_addresses` without destroying tax/VAT accounting history.
