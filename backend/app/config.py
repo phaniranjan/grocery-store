@@ -10,6 +10,8 @@ _DEV_PASSWORDS = frozenset(
     {"", "grocery_dev_password", "grocery_test_password", "password", "postgres"}
 )
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_DEV_JWT_SECRET = "dev-insecure-jwt-secret-change-in-production-32chars"
+_MIN_PROD_JWT_SECRET_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -24,9 +26,14 @@ class Settings(BaseSettings):
     app_name: str = "grocery-commerce-api"
     app_env: Literal["local", "test", "staging", "production"] = "local"
     app_debug: bool = False
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     database_url: str = (
         "postgresql+asyncpg://grocery_user:grocery_dev_password@localhost:5432/grocery_store"
     )
+    jwt_secret_key: str = _DEV_JWT_SECRET
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 30
 
     @field_validator("database_url")
     @classmethod
@@ -38,7 +45,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_safeguards(self) -> "Settings":
-        """Reject debug mode, missing DATABASE_URL, or dev credentials in production."""
+        """Reject debug mode, missing secrets, or dev credentials in production."""
         if self.app_env != "production":
             return self
 
@@ -63,6 +70,16 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "Development database credentials or local defaults are not allowed in production."
+            )
+
+        if (
+            "jwt_secret_key" not in self.model_fields_set
+            or self.jwt_secret_key == _DEV_JWT_SECRET
+            or len(self.jwt_secret_key) < _MIN_PROD_JWT_SECRET_LENGTH
+        ):
+            raise ValueError(
+                "JWT_SECRET_KEY must be explicitly provided with at least 32 characters in "
+                "production."
             )
 
         return self
