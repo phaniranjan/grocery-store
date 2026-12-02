@@ -79,6 +79,38 @@ class FakeAuthRepository:
         self._store.refresh_tokens.append(token)
         return token
 
+    async def get_refresh_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> RefreshTokenModel | None:
+        _ = for_update
+        for token in self._store.refresh_tokens:
+            if token.token_hash == token_hash:
+                return token
+        return None
+
+    async def revoke_refresh_token_family(
+        self,
+        family_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None:
+        for token in self._store.refresh_tokens:
+            if token.family_id == family_id and token.revoked_at is None:
+                token.revoked_at = revoked_at
+
+    async def revoke_all_user_refresh_tokens(
+        self,
+        user_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None:
+        for token in self._store.refresh_tokens:
+            if token.user_id == user_id and token.revoked_at is None:
+                token.revoked_at = revoked_at
+
 
 class FakeCustomerProfileRepository:
     def __init__(self, store: InMemoryAuthStore, *, fail_on_add: bool = False) -> None:
