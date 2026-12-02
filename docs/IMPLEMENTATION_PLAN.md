@@ -67,7 +67,7 @@ flowchart LR
 ```
 
 ### Week 1 — Foundation, CI/CD, Auth & Security Core
-- **Backend (TDD)**: Monorepo scaffolding, `docker-compose.yml` (PostgreSQL 16 + Mailpit), CI (`ruff`, `mypy --strict`, `pytest`), `UnitOfWork`, `Decimal` money/VAT/DRS core, Alembic baseline (`DATABASE_DESIGN.md` incl. append-only `audit_logs` trigger), `auth` & `customers` modules (Argon2id, JWT + refresh token family revocation, 30-min single-use password reset, RBAC, Eircode addresses).
+- **Backend (TDD)**: Monorepo scaffolding, `docker-compose.yml` (PostgreSQL 16 in Task 1.1; Mailpit added in Task 1.4 when email reset/notifications begin), CI (`ruff`, `mypy --strict`, `pytest`), `UnitOfWork`, `Decimal` money/VAT/DRS core, Alembic baseline (`DATABASE_DESIGN.md` incl. append-only `audit_logs` trigger), `auth` & `customers` modules (Argon2id, JWT + refresh token family revocation, 30-min single-use password reset, RBAC, Eircode addresses).
 - **Web & Mobile**: Next.js `(storefront)` + `(admin)` scaffold; Flutter app scaffold + OpenAPI client codegen (`scripts/generate-clients.sh`).
 - **Exit Gate**: Security/authentication tests and all applicable CI tests pass.
 
@@ -120,7 +120,7 @@ flowchart LR
 
 ## 5. Recommended Phase 1 Tasks (Upon Approval)
 
-1. **Task 1.1**: Scaffold monorepo (`backend/`, `web/`, `mobile/`), `docker-compose.yml`, and GitHub Actions (`ruff`, `mypy --strict`, `pytest`).
+1. **Task 1.1**: Scaffold monorepo (`backend/`, `web/`, `mobile/`), `docker-compose.yml` (PostgreSQL 16 only; Mailpit deferred to Task 1.4/Week 6 email workflows), and GitHub Actions (`ruff`, `mypy --strict`, `pytest`).
 2. **Task 1.2**: Implement `app/core/` (`database.py`, `uow.py`, `money.py` configurable VAT/DRS & largest-remainder math, `security.py`, `exceptions.py`) with strong test coverage across:
    - Decimal financial calculations and VAT
    - Largest-remainder discount allocation

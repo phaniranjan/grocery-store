@@ -1,0 +1,74 @@
+from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_USERNAMES = frozenset({"grocery_user", "postgres"})
+_DEV_PASSWORDS = frozenset(
+    {"", "grocery_dev_password", "grocery_test_password", "password", "postgres"}
+)
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class Settings(BaseSettings):
+    """Runtime configuration loaded from environment variables or a local .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "grocery-commerce-api"
+    app_env: Literal["local", "test", "staging", "production"] = "local"
+    app_debug: bool = False
+    database_url: str = (
+        "postgresql+asyncpg://grocery_user:grocery_dev_password@localhost:5432/grocery_store"
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_asyncpg_scheme(cls, value: str) -> str:
+        """Enforce the asyncpg PostgreSQL driver scheme."""
+        if not value.startswith("postgresql+asyncpg://"):
+            raise ValueError("DATABASE_URL must use the 'postgresql+asyncpg://' scheme.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_production_safeguards(self) -> "Settings":
+        """Reject debug mode, missing DATABASE_URL, or dev credentials in production."""
+        if self.app_env != "production":
+            return self
+
+        if self.app_debug:
+            raise ValueError("APP_DEBUG must be false when APP_ENV is 'production'.")
+
+        if "database_url" not in self.model_fields_set:
+            raise ValueError(
+                "DATABASE_URL must be explicitly provided when APP_ENV is 'production'."
+            )
+
+        parsed = urlsplit(self.database_url)
+        username = parsed.username or ""
+        password = parsed.password or ""
+        hostname = (parsed.hostname or "").lower()
+
+        if (
+            username in _DEV_USERNAMES
+            or password in _DEV_PASSWORDS
+            or hostname in _LOCAL_HOSTS
+            or not hostname
+        ):
+            raise ValueError(
+                "Development database credentials or local defaults are not allowed in production."
+            )
+
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()
