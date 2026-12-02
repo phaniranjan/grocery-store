@@ -28,6 +28,8 @@ def test_argon2id_password_hashing_and_verification() -> None:
     assert hasher.verify_password("SuperSecurePass123!", hashed) is True
     assert hasher.verify_password("WrongPassword", hashed) is False
     assert hasher.verify_password("SuperSecurePass123!", "invalid-hash") is False
+    assert hasher.verify_password("SuperSecurePass123!", "$argon2id$v=19$m=65536$bad") is False
+    assert hasher.verify_password("SuperSecurePass123!", "") is False
 
 
 @pytest.mark.unit

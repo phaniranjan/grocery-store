@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import jwt
 from argon2 import PasswordHasher as Argon2PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 from app.config import Settings
 from app.core.exceptions import AuthenticationError
@@ -48,7 +48,7 @@ class PasswordHasher:
         """Verify a plaintext password against a stored Argon2id hash."""
         try:
             return self._hasher.verify(password_hash, plain_password)
-        except (VerifyMismatchError, ValueError):
+        except (VerifyMismatchError, VerificationError, InvalidHashError, ValueError):
             return False
 
     def needs_rehash(self, password_hash: str) -> bool:
