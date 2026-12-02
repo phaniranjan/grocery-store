@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 
@@ -21,6 +21,7 @@ from app.modules.auth.schemas import (
     AuthenticatedUserResponse,
     AuthTokenResponse,
     LoginRequest,
+    RefreshRequest,
     RegisterRequest,
 )
 from app.modules.customers.models import CustomerProfileModel
@@ -32,6 +33,17 @@ from app.modules.customers.repository import (
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _to_user_response(user: UserModel) -> AuthenticatedUserResponse:
+    return AuthenticatedUserResponse(
+        id=user.id,
+        email=user.email,
+        role=UserRole(user.role),
+        is_active=user.is_active,
+        email_verified_at=user.email_verified_at,
+        created_at=user.created_at,
+    )
 
 
 class AuthService:
@@ -62,14 +74,17 @@ class AuthService:
         auth_repo: AuthRepository,
         user: UserModel,
         now: datetime,
-    ) -> AuthTokenResponse:
+        *,
+        family_id: UUID | None = None,
+    ) -> tuple[AuthTokenResponse, RefreshTokenModel]:
         raw_refresh_token = generate_opaque_token()
         refresh_record = RefreshTokenModel(
             id=uuid4(),
             user_id=user.id,
             token_hash=hash_token_sha256(raw_refresh_token),
-            family_id=uuid4(),
+            family_id=family_id or uuid4(),
             expires_at=now + timedelta(days=self._settings.refresh_token_expire_days),
+            created_at=now,
         )
         await auth_repo.add_refresh_token(refresh_record)
 
@@ -80,19 +95,13 @@ class AuthService:
             settings=self._settings,
             now=now,
         )
-        return AuthTokenResponse(
+        response = AuthTokenResponse(
             access_token=access_token,
             refresh_token=raw_refresh_token,
             expires_in=self._settings.access_token_expire_minutes * 60,
-            user=AuthenticatedUserResponse(
-                id=user.id,
-                email=user.email,
-                role=role,
-                is_active=user.is_active,
-                email_verified_at=user.email_verified_at,
-                created_at=user.created_at,
-            ),
+            user=_to_user_response(user),
         )
+        return response, refresh_record
 
     async def register(self, payload: RegisterRequest) -> AuthTokenResponse:
         """Register a customer account, create its profile, and issue session tokens atomically."""
@@ -141,7 +150,7 @@ class AuthService:
             )
             await customer_repo.add_profile(profile)
 
-            response = await self._issue_tokens_for_user(auth_repo, user, now)
+            response, _ = await self._issue_tokens_for_user(auth_repo, user, now)
             await uow.commit()
             return response
 
@@ -177,6 +186,89 @@ class AuthService:
                 user.password_hash = self._password_hasher.hash_password(payload.password)
                 user.updated_at = now
 
-            response = await self._issue_tokens_for_user(auth_repo, user, now)
+            response, _ = await self._issue_tokens_for_user(auth_repo, user, now)
             await uow.commit()
             return response
+
+    async def refresh(self, payload: RefreshRequest) -> AuthTokenResponse:
+        """Rotate a valid refresh token or revoke its entire token family on replay."""
+        now = self._clock()
+        token_hash = hash_token_sha256(payload.refresh_token)
+
+        async with self._uow_factory() as uow:
+            auth_repo = self._auth_repo_factory(uow.session)
+            token = await auth_repo.get_refresh_token_by_hash(token_hash, for_update=True)
+
+            if token is None:
+                raise AuthenticationError(
+                    "Invalid refresh token.",
+                    code="INVALID_REFRESH_TOKEN",
+                )
+
+            if token.revoked_at is not None:
+                await auth_repo.revoke_refresh_token_family(token.family_id, revoked_at=now)
+                await uow.commit()
+                raise AuthenticationError(
+                    "Refresh token has been revoked.",
+                    code="REFRESH_TOKEN_REVOKED",
+                )
+
+            if token.expires_at <= now:
+                raise AuthenticationError(
+                    "Refresh token has expired.",
+                    code="REFRESH_TOKEN_EXPIRED",
+                )
+
+            user = await auth_repo.get_user_by_id(token.user_id)
+            if user is None or not user.is_active:
+                await auth_repo.revoke_refresh_token_family(token.family_id, revoked_at=now)
+                await uow.commit()
+                raise AuthenticationError(
+                    "Account is inactive or disabled.",
+                    code="INACTIVE_ACCOUNT",
+                )
+
+            response, replacement = await self._issue_tokens_for_user(
+                auth_repo,
+                user,
+                now,
+                family_id=token.family_id,
+            )
+            token.revoked_at = now
+            token.replaced_by_id = replacement.id
+            await uow.commit()
+            return response
+
+    async def logout(self, *, user_id: UUID, refresh_token: str | None = None) -> None:
+        """Revoke the specified refresh token family or all active user refresh tokens."""
+        now = self._clock()
+
+        async with self._uow_factory() as uow:
+            auth_repo = self._auth_repo_factory(uow.session)
+            if refresh_token is not None:
+                token_hash = hash_token_sha256(refresh_token)
+                token = await auth_repo.get_refresh_token_by_hash(token_hash, for_update=True)
+                if token is not None:
+                    if token.user_id != user_id:
+                        raise AuthenticationError(
+                            "Invalid refresh token.",
+                            code="INVALID_REFRESH_TOKEN",
+                        )
+                    await auth_repo.revoke_refresh_token_family(token.family_id, revoked_at=now)
+            else:
+                await auth_repo.revoke_all_user_refresh_tokens(user_id, revoked_at=now)
+            await uow.commit()
+
+    async def get_authenticated_user(self, user_id: UUID) -> AuthenticatedUserResponse:
+        """Load an active authenticated user from storage for JWT Bearer validation."""
+        async with self._uow_factory() as uow:
+            auth_repo = self._auth_repo_factory(uow.session)
+            user = await auth_repo.get_user_by_id(user_id)
+            if user is None:
+                raise AuthenticationError("Invalid access token.")
+            if not user.is_active:
+                raise AuthenticationError(
+                    "Account is inactive or disabled.",
+                    code="INACTIVE_ACCOUNT",
+                )
+            return _to_user_response(user)

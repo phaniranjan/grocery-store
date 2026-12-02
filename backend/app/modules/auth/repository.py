@@ -1,7 +1,8 @@
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.auth.models import RefreshTokenModel, UserModel
@@ -17,6 +18,27 @@ class AuthRepository(Protocol):
     async def add_user(self, user: UserModel) -> UserModel: ...
 
     async def add_refresh_token(self, token: RefreshTokenModel) -> RefreshTokenModel: ...
+
+    async def get_refresh_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> RefreshTokenModel | None: ...
+
+    async def revoke_refresh_token_family(
+        self,
+        family_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None: ...
+
+    async def revoke_all_user_refresh_tokens(
+        self,
+        user_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None: ...
 
 
 class SqlAlchemyAuthRepository:
@@ -42,3 +64,46 @@ class SqlAlchemyAuthRepository:
         self._session.add(token)
         await self._session.flush()
         return token
+
+    async def get_refresh_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> RefreshTokenModel | None:
+        stmt = select(RefreshTokenModel).where(RefreshTokenModel.token_hash == token_hash)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await self._session.scalars(stmt)).first()
+
+    async def revoke_refresh_token_family(
+        self,
+        family_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None:
+        stmt = (
+            update(RefreshTokenModel)
+            .where(
+                RefreshTokenModel.family_id == family_id,
+                RefreshTokenModel.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at)
+        )
+        await self._session.execute(stmt)
+
+    async def revoke_all_user_refresh_tokens(
+        self,
+        user_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None:
+        stmt = (
+            update(RefreshTokenModel)
+            .where(
+                RefreshTokenModel.user_id == user_id,
+                RefreshTokenModel.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at)
+        )
+        await self._session.execute(stmt)

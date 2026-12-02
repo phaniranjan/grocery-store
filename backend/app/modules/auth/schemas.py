@@ -52,6 +52,18 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class RefreshRequest(BaseModel):
+    """Refresh token rotation payload."""
+
+    refresh_token: NonEmptyName = Field(min_length=1, max_length=512)
+
+
+class LogoutRequest(BaseModel):
+    """Optional logout payload identifying the session refresh token family to revoke."""
+
+    refresh_token: NonEmptyName | None = Field(default=None, min_length=1, max_length=512)
+
+
 class AuthenticatedUserResponse(BaseModel):
     """Public representation of an authenticated user (never exposes password hash)."""
 
