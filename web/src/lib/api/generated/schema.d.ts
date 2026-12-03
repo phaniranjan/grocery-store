@@ -211,6 +211,58 @@ export interface paths {
         patch: operations["update_store_settings_api_v1_admin_settings_patch"];
         trace?: never;
     };
+    "/api/v1/admin/slots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all fulfilment slots (including full, blocked, and past-cutoff) for admins */
+        get: operations["list_admin_slots_api_v1_admin_slots_get"];
+        put?: never;
+        /** Create an ad-hoc delivery or collection slot */
+        post: operations["create_slot_api_v1_admin_slots_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/slots/generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generate recurring delivery and collection slots over N days from templates */
+        post: operations["generate_slots_api_v1_admin_slots_generate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/slots/{slot_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update slot max_orders capacity, cutoff_at, or block status */
+        patch: operations["update_slot_api_v1_admin_slots__slot_id__patch"];
+        trace?: never;
+    };
     "/api/v1/admin/tax-categories": {
         parameters: {
             query?: never;
@@ -576,6 +628,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/slots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List open delivery or collection slots within a date range */
+        get: operations["list_public_slots_api_v1_slots_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/slots/serviceability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Validate Eircode delivery serviceability and quote delivery or collection fees */
+        get: operations["check_slot_serviceability_api_v1_slots_serviceability_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health/live": {
         parameters: {
             query?: never;
@@ -627,6 +713,16 @@ export interface components {
         AdminPromotionListResponse: {
             /** Items */
             items: components["schemas"]["PromotionResponse"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminSlotListResponse
+         * @description Operational admin list of all matching fulfilment slots.
+         */
+        AdminSlotListResponse: {
+            /** Items */
+            items: components["schemas"]["SlotResponse"][];
             /** Total */
             total: number;
         };
@@ -1170,6 +1266,44 @@ export interface components {
          * @enum {string}
          */
         DiscountType: "PERCENTAGE" | "FIXED_AMOUNT";
+        /**
+         * FulfilmentQuoteResponse
+         * @description Eircode serviceability check and fee quote for delivery or store collection.
+         */
+        FulfilmentQuoteResponse: {
+            /** Fee Incl Vat */
+            fee_incl_vat: string;
+            /**
+             * Free Delivery Applied
+             * @default false
+             */
+            free_delivery_applied: boolean;
+            /** Free Delivery Threshold Eur */
+            free_delivery_threshold_eur?: string | null;
+            /** Matched Prefix */
+            matched_prefix?: string | null;
+            /** Meets Min Order */
+            meets_min_order: boolean;
+            /** Merchandise Subtotal Incl Vat */
+            merchandise_subtotal_incl_vat: string;
+            /** Message */
+            message?: string | null;
+            /** Min Order Eur */
+            min_order_eur: string;
+            /** Normalized Eircode */
+            normalized_eircode?: string | null;
+            /** Reason Code */
+            reason_code?: string | null;
+            /** Serviceable */
+            serviceable: boolean;
+            slot_type: components["schemas"]["FulfilmentType"];
+        };
+        /**
+         * FulfilmentType
+         * @description Supported order fulfilment modes.
+         * @enum {string}
+         */
+        FulfilmentType: "DELIVERY" | "COLLECTION";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -1713,6 +1847,17 @@ export interface components {
             starts_at?: string | null;
         };
         /**
+         * PublicSlotListResponse
+         * @description Storefront list of open fulfilment slots with optional Eircode fee quote.
+         */
+        PublicSlotListResponse: {
+            /** Items */
+            items: components["schemas"]["SlotResponse"][];
+            quote?: components["schemas"]["FulfilmentQuoteResponse"] | null;
+            /** Total */
+            total: number;
+        };
+        /**
          * RefreshRequest
          * @description Refresh token rotation payload.
          */
@@ -1745,6 +1890,157 @@ export interface components {
             password: string;
             /** Phone */
             phone: string;
+        };
+        /**
+         * SlotCreateRequest
+         * @description Admin request payload to create an ad-hoc delivery or collection slot.
+         */
+        SlotCreateRequest: {
+            /**
+             * Cutoff At
+             * Format: date-time
+             */
+            cutoff_at: string;
+            /**
+             * Ends At
+             * Format: date-time
+             */
+            ends_at: string;
+            /**
+             * Is Blocked
+             * @default false
+             */
+            is_blocked: boolean;
+            /** Max Orders */
+            max_orders: number;
+            /** Slot Date */
+            slot_date?: string | null;
+            slot_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+        };
+        /**
+         * SlotGenerateRequest
+         * @description Admin request payload to generate slots over a range of days from templates.
+         */
+        SlotGenerateRequest: {
+            /**
+             * Days
+             * @default 7
+             */
+            days: number;
+            /**
+             * Skip Existing
+             * @default true
+             */
+            skip_existing: boolean;
+            /** Start Date */
+            start_date?: string | null;
+            /** Templates */
+            templates: components["schemas"]["SlotTemplateInput"][];
+        };
+        /**
+         * SlotGenerateResponse
+         * @description Result summary for batch slot generation.
+         */
+        SlotGenerateResponse: {
+            /** Created Count */
+            created_count: number;
+            /** Items */
+            items: components["schemas"]["SlotResponse"][];
+            /** Skipped Count */
+            skipped_count: number;
+        };
+        /**
+         * SlotResponse
+         * @description Serialized delivery or Click & Collect slot with live remaining capacity.
+         */
+        SlotResponse: {
+            /**
+             * Cutoff At
+             * Format: date-time
+             */
+            cutoff_at: string;
+            /**
+             * Ends At
+             * Format: date-time
+             */
+            ends_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Blocked */
+            is_blocked: boolean;
+            /** Is Open */
+            is_open: boolean;
+            /** Max Orders */
+            max_orders: number;
+            /** Remaining Capacity */
+            remaining_capacity: number;
+            /** Reserved Count */
+            reserved_count: number;
+            /**
+             * Slot Date
+             * Format: date
+             */
+            slot_date: string;
+            slot_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+        };
+        /**
+         * SlotTemplateInput
+         * @description Recurring local Europe/Dublin time-window template used to generate slots.
+         */
+        SlotTemplateInput: {
+            /**
+             * Cutoff Minutes Before
+             * @default 120
+             */
+            cutoff_minutes_before: number;
+            /**
+             * Days Of Week
+             * @description Optional ISO Python weekdays (0=Monday .. 6=Sunday); defaults to all days.
+             */
+            days_of_week?: number[] | null;
+            /**
+             * End Time
+             * Format: time
+             */
+            end_time: string;
+            /**
+             * Is Blocked
+             * @default false
+             */
+            is_blocked: boolean;
+            /** Max Orders */
+            max_orders: number;
+            slot_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Start Time
+             * Format: time
+             */
+            start_time: string;
+        };
+        /**
+         * SlotUpdateRequest
+         * @description Admin request payload to adjust slot capacity, cutoff, or block status.
+         */
+        SlotUpdateRequest: {
+            /** Cutoff At */
+            cutoff_at?: string | null;
+            /** Is Blocked */
+            is_blocked?: boolean | null;
+            /** Max Orders */
+            max_orders?: number | null;
         };
         /**
          * StoreSettingsResponse
@@ -2421,6 +2717,140 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StoreSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_slots_api_v1_admin_slots_get: {
+        parameters: {
+            query?: {
+                type?: components["schemas"]["FulfilmentType"] | null;
+                from?: string | null;
+                to?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSlotListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_slot_api_v1_admin_slots_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SlotCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SlotResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    generate_slots_api_v1_admin_slots_generate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SlotGenerateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SlotGenerateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_slot_api_v1_admin_slots__slot_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SlotUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SlotResponse"];
                 };
             };
             /** @description Validation Error */
@@ -3270,6 +3700,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PromoValidationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_public_slots_api_v1_slots_get: {
+        parameters: {
+            query?: {
+                type?: components["schemas"]["FulfilmentType"] | null;
+                from?: string | null;
+                to?: string | null;
+                eircode?: string | null;
+                /** @description Optional EUR merchandise subtotal string for delivery fee quote. */
+                merchandise_subtotal_incl_vat?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicSlotListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_slot_serviceability_api_v1_slots_serviceability_get: {
+        parameters: {
+            query?: {
+                type?: components["schemas"]["FulfilmentType"];
+                eircode?: string | null;
+                merchandise_subtotal_incl_vat?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FulfilmentQuoteResponse"];
                 };
             };
             /** @description Validation Error */
