@@ -48,3 +48,52 @@ export function getServerApiBaseUrl(): string {
     process.env.NODE_ENV;
   return resolveApiBaseUrl(configured, appEnv);
 }
+
+export function resolveAllowedImageOrigins(
+  rawValue?: string,
+  appEnv: string | undefined =
+    process.env.NEXT_PUBLIC_APP_ENV?.trim() || process.env.NODE_ENV,
+): string[] {
+  const candidate = rawValue?.trim();
+  if (!candidate) {
+    return [];
+  }
+
+  const origins = new Set<string>();
+  for (const part of candidate.split(",")) {
+    const entry = part.trim();
+    if (!entry) {
+      continue;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error(`Invalid NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS entry: "${entry}"`);
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(
+        `NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS entries must use http or https protocol, received "${parsed.protocol}"`,
+      );
+    }
+
+    if (appEnv === "production" && parsed.protocol !== "https:") {
+      throw new Error(
+        `NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS must use https in production, received "${entry}"`,
+      );
+    }
+
+    origins.add(parsed.origin);
+  }
+
+  return Array.from(origins);
+}
+
+export function getAllowedImageOrigins(): string[] {
+  return resolveAllowedImageOrigins(
+    process.env.NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS,
+    process.env.NEXT_PUBLIC_APP_ENV?.trim() || process.env.NODE_ENV,
+  );
+}

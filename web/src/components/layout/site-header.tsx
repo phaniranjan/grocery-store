@@ -71,6 +71,12 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
                 Home Delivery &amp; Store Collection
               </span>
               <Link
+                href="/catalogue"
+                className="rounded-lg px-3 py-2 text-sm font-semibold text-brand-700 hover:bg-brand-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              >
+                Browse Catalogue
+              </Link>
+              <Link
                 href="/admin/login"
                 className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
               >
