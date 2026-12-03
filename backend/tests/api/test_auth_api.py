@@ -5,10 +5,11 @@ from uuid import UUID
 import pytest
 from app.config import Settings
 from app.core.exceptions import ConflictError
-from app.core.security import PasswordHasher, UserRole
+from app.core.security import PasswordHasher, UserRole, decrypt_outbox_secret
 from app.main import create_app
-from app.modules.auth.dependencies import get_auth_service
+from app.modules.auth.dependencies import get_auth_service, get_password_reset_rate_limiter
 from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
+from app.modules.auth.rate_limiter import InMemorySlidingWindowRateLimiter
 from app.modules.auth.service import AuthService
 from app.modules.customers.models import CustomerProfileModel
 from app.modules.notifications.models import OutboxJobModel
@@ -150,6 +151,7 @@ def _create_test_client(
     list[RefreshTokenModel],
     list[datetime],
     list[OutboxJobModel],
+    InMemorySlidingWindowRateLimiter,
 ]:
     settings = Settings(
         app_env="test",
@@ -162,6 +164,11 @@ def _create_test_client(
     outbox_jobs: list[OutboxJobModel] = []
     profiles: dict[UUID, CustomerProfileModel] = {}
     clock_box = [datetime.now(UTC)]
+    rate_limiter = InMemorySlidingWindowRateLimiter(
+        max_requests=settings.password_reset_rate_limit_requests,
+        window_seconds=settings.password_reset_rate_limit_window_seconds,
+        clock=lambda: clock_box[0],
+    )
 
     service = AuthService(
         uow_factory=lambda: _ApiFakeUoW(),  # type: ignore[arg-type,return-value]
@@ -173,13 +180,14 @@ def _create_test_client(
         clock=lambda: clock_box[0],
     )
     app.dependency_overrides[get_auth_service] = lambda: service
+    app.dependency_overrides[get_password_reset_rate_limiter] = lambda: rate_limiter
     client = AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver")
-    return client, users, tokens, clock_box, outbox_jobs
+    return client, users, tokens, clock_box, outbox_jobs, rate_limiter
 
 
 @pytest.mark.api
 async def test_auth_register_and_login_http_contract() -> None:
-    client, users, _tokens, _clock, _jobs = _create_test_client()
+    client, users, _tokens, _clock, _jobs, _rl = _create_test_client()
     async with client:
         register_resp = await client.post(
             "/api/v1/auth/register",
@@ -250,7 +258,7 @@ async def test_auth_register_and_login_http_contract() -> None:
 
 @pytest.mark.api
 async def test_auth_register_rejects_short_password_and_invalid_email() -> None:
-    client, _users, _tokens, _clock, _jobs = _create_test_client()
+    client, _users, _tokens, _clock, _jobs, _rl = _create_test_client()
     async with client:
         resp = await client.post(
             "/api/v1/auth/register",
@@ -267,7 +275,7 @@ async def test_auth_register_rejects_short_password_and_invalid_email() -> None:
 
 @pytest.mark.api
 async def test_auth_refresh_rotation_replay_revocation_and_logout_http_contract() -> None:
-    client, _users, tokens, clock_box, _jobs = _create_test_client()
+    client, _users, tokens, clock_box, _jobs, _rl = _create_test_client()
     async with client:
         reg_resp = await client.post(
             "/api/v1/auth/register",
@@ -368,7 +376,9 @@ async def test_auth_refresh_rotation_replay_revocation_and_logout_http_contract(
 
 @pytest.mark.api
 async def test_auth_password_reset_and_me_http_contract() -> None:
-    client, _users, _tokens, _clock, outbox_jobs = _create_test_client(rate_limit_requests=3)
+    client, _users, _tokens, _clock, outbox_jobs, rate_limiter = _create_test_client(
+        rate_limit_requests=3
+    )
     async with client:
         reg_resp = await client.post(
             "/api/v1/auth/register",
@@ -381,6 +391,7 @@ async def test_auth_password_reset_and_me_http_contract() -> None:
             },
         )
         assert reg_resp.status_code == 201
+        user_id = reg_resp.json()["user"]["id"]
         access_token = reg_resp.json()["access_token"]
         refresh_token = reg_resp.json()["refresh_token"]
 
@@ -404,10 +415,15 @@ async def test_auth_password_reset_and_me_http_contract() -> None:
         assert known_req.status_code == 202
         assert unknown_req.json() == known_req.json()
         assert len(outbox_jobs) == 1
+        assert "reset_token" not in outbox_jobs[0].payload
 
-        raw_reset_token = str(outbox_jobs[0].payload["reset_token"])
+        raw_reset_token = decrypt_outbox_secret(
+            str(outbox_jobs[0].payload["encrypted_reset_token"]),
+            key=Settings(app_env="test").outbox_encryption_key,
+            associated_data=f"password_reset:{user_id}",
+        )
 
-        # Rate limiting kicks in after max_requests from same IP
+        # Rate limiting kicks in after max_requests from same IP without partial consumption
         third_req = await client.post(
             "/api/v1/auth/password-reset/request",
             json={"email": "another@example.ie"},
@@ -419,6 +435,7 @@ async def test_auth_password_reset_and_me_http_contract() -> None:
         )
         assert fourth_req.status_code == 429
         assert fourth_req.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+        assert len(rate_limiter._buckets["pw_reset:email:fourth@example.ie"]) == 0
 
         # Confirm reset updates password and revokes active refresh token
         confirm_resp = await client.post(

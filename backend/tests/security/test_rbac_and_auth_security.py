@@ -8,12 +8,13 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
-from app.core.database import create_session_factory
-from app.core.exceptions import AuthenticationError
+from app.core.database import create_db_engine, create_session_factory
+from app.core.exceptions import AuthenticationError, RateLimitExceededError
 from app.core.security import (
     PasswordHasher,
     UserRole,
     create_access_token,
+    decrypt_outbox_secret,
     hash_token_sha256,
 )
 from app.core.uow import SqlAlchemyUnitOfWork
@@ -24,6 +25,7 @@ from app.modules.auth.dependencies import (
     require_store_manager,
 )
 from app.modules.auth.models import PasswordResetTokenModel
+from app.modules.auth.rate_limiter import PostgresSlidingWindowRateLimiter
 from app.modules.auth.repository import SqlAlchemyAuthRepository
 from app.modules.auth.schemas import (
     AuthenticatedUserResponse,
@@ -265,7 +267,14 @@ async def test_password_reset_flow_ttl_single_use_and_session_revocation_in_post
                     )
                 )
             ).one()
-            raw_token = str(outbox_row.payload["reset_token"])
+            assert "reset_token" not in outbox_row.payload
+            encrypted_token = str(outbox_row.payload["encrypted_reset_token"])
+            raw_token = decrypt_outbox_secret(
+                encrypted_token,
+                key=migrated_db.outbox_encryption_key,
+                associated_data=f"password_reset:{user_id}",
+            )
+            assert encrypted_token != raw_token
             assert reset_row.token_hash == hash_token_sha256(raw_token)
             assert reset_row.token_hash != raw_token
 
@@ -335,23 +344,28 @@ async def test_password_reset_flow_ttl_single_use_and_session_revocation_in_post
         assert req2.status_code == 202
 
         async with engine.begin() as conn:
-            raw_token2 = await conn.scalar(
+            encrypted_token2 = await conn.scalar(
                 text(
-                    "SELECT payload->>'reset_token' FROM outbox_jobs "
+                    "SELECT payload->>'encrypted_reset_token' FROM outbox_jobs "
                     "WHERE job_type = 'EMAIL_PASSWORD_RESET' ORDER BY created_at DESC LIMIT 1"
                 )
+            )
+            raw_token2 = decrypt_outbox_secret(
+                str(encrypted_token2),
+                key=migrated_db.outbox_encryption_key,
+                associated_data=f"password_reset:{user_id}",
             )
             await conn.execute(
                 text(
                     "UPDATE password_reset_tokens SET expires_at = now() - interval '1 minute' "
                     "WHERE token_hash = :h"
                 ),
-                {"h": hash_token_sha256(str(raw_token2))},
+                {"h": hash_token_sha256(raw_token2)},
             )
 
         expired_confirm = await client.post(
             "/api/v1/auth/password-reset/confirm",
-            json={"token": str(raw_token2), "new_password": "ShouldNotWork123!"},
+            json={"token": raw_token2, "new_password": "ShouldNotWork123!"},
         )
         assert expired_confirm.status_code == 401
         assert expired_confirm.json()["error"]["code"] == "INVALID_RESET_TOKEN"
@@ -369,3 +383,110 @@ async def test_password_reset_flow_ttl_single_use_and_session_revocation_in_post
                 json={"email": "pg-reset@example.ie", "password": "ResetNewPassword999!"},
             )
         ).status_code == 200
+
+
+@pytest.mark.integration
+async def test_postgres_rate_limiter_concurrent_atomic_check_and_no_partial_consumption(
+    migrated_db: Settings,
+) -> None:
+    engine = create_db_engine(migrated_db)
+    session_factory = create_session_factory(engine)
+
+    # Two distinct limiter instances simulate separate API processes sharing PostgreSQL.
+    limiter_worker_a = PostgresSlidingWindowRateLimiter(
+        uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+        max_requests=3,
+        window_seconds=900,
+    )
+    limiter_worker_b = PostgresSlidingWindowRateLimiter(
+        uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+        max_requests=3,
+        window_seconds=900,
+    )
+
+    try:
+        # 1. Exhaust email bucket across two separate worker instances
+        for idx, limiter in enumerate((limiter_worker_a, limiter_worker_b, limiter_worker_a)):
+            await limiter.check_and_consume(
+                [f"pw_reset:ip:10.1.0.{idx}", "pw_reset:email:victim@example.ie"]
+            )
+
+        # 2. A fresh IP targeting the exhausted email must fail WITHOUT consuming the IP bucket
+        with pytest.raises(RateLimitExceededError):
+            await limiter_worker_b.check_and_consume(
+                ["pw_reset:ip:10.1.0.99", "pw_reset:email:victim@example.ie"]
+            )
+
+        async with engine.connect() as conn:
+            fresh_ip_count = await conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM rate_limit_events "
+                    "WHERE bucket_key = 'pw_reset:ip:10.1.0.99'"
+                )
+            )
+            assert fresh_ip_count == 0
+
+        # 3. Concurrent race: 8 parallel checks against max_requests=3 allow strictly 3
+        race_results = await asyncio.gather(
+            *[
+                (limiter_worker_a if i % 2 == 0 else limiter_worker_b).check_and_consume(
+                    ["pw_reset:ip:10.2.0.1", "pw_reset:email:race@example.ie"]
+                )
+                for i in range(8)
+            ],
+            return_exceptions=True,
+        )
+        allowed_count = sum(1 for res in race_results if res is None)
+        rejected_count = sum(1 for res in race_results if isinstance(res, RateLimitExceededError))
+        assert allowed_count == 3
+        assert rejected_count == 5
+
+        async with engine.connect() as conn:
+            ip_race_count = await conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM rate_limit_events "
+                    "WHERE bucket_key = 'pw_reset:ip:10.2.0.1'"
+                )
+            )
+            email_race_count = await conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM rate_limit_events "
+                    "WHERE bucket_key = 'pw_reset:email:race@example.ie'"
+                )
+            )
+            assert ip_race_count == 3
+            assert email_race_count == 3
+
+        # 4. Verify HTTP endpoint enforces PostgreSQL-backed rate limit across app instances
+        limited_settings = Settings(
+            app_env=migrated_db.app_env,
+            database_url=migrated_db.database_url,
+            password_reset_rate_limit_requests=2,
+            password_reset_rate_limit_window_seconds=900,
+        )
+        app1 = create_app(limited_settings)
+        app2 = create_app(limited_settings)
+        async with (
+            app1.router.lifespan_context(app1),
+            app2.router.lifespan_context(app2),
+            AsyncClient(transport=ASGITransport(app=app1), base_url="http://testserver") as c1,
+            AsyncClient(transport=ASGITransport(app=app2), base_url="http://testserver") as c2,
+        ):
+            r1 = await c1.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "http-limit-a@example.ie"},
+            )
+            r2 = await c2.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "http-limit-b@example.ie"},
+            )
+            r3 = await c1.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "http-limit-c@example.ie"},
+            )
+            assert r1.status_code == 202
+            assert r2.status_code == 202
+            assert r3.status_code == 429
+            assert r3.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+    finally:
+        await engine.dispose()

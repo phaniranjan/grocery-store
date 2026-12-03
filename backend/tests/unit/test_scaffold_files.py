@@ -52,5 +52,6 @@ def test_env_example_declares_required_postgres_settings() -> None:
         "POSTGRES_PASSWORD=",
         "DATABASE_URL=postgresql+asyncpg://",
         "JWT_SECRET_KEY=",
+        "OUTBOX_ENCRYPTION_KEY=",
     ):
         assert key in env_example

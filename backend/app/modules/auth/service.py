@@ -11,6 +11,7 @@ from app.core.security import (
     PasswordHasher,
     UserRole,
     create_access_token,
+    encrypt_outbox_secret,
     generate_opaque_token,
     hash_token_sha256,
 )
@@ -314,6 +315,11 @@ class AuthService:
             await auth_repo.add_password_reset_token(reset_record)
 
             outbox_repo = self._outbox_repo_factory(uow.session)
+            encrypted_token = encrypt_outbox_secret(
+                raw_token,
+                key=self._settings.outbox_encryption_key,
+                associated_data=f"password_reset:{user.id}",
+            )
             await outbox_repo.add_job(
                 OutboxJobModel(
                     id=uuid4(),
@@ -322,7 +328,7 @@ class AuthService:
                     payload={
                         "user_id": str(user.id),
                         "email": user.email,
-                        "reset_token": raw_token,
+                        "encrypted_reset_token": encrypted_token,
                         "expires_at": expires_at.isoformat(),
                     },
                     created_at=now,

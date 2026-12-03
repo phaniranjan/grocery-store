@@ -9,7 +9,7 @@ from app.config import Settings, get_settings
 from app.core.exceptions import AuthenticationError, PermissionDeniedError
 from app.core.security import PasswordHasher, UserRole, decode_access_token
 from app.core.uow import SqlAlchemyUnitOfWork
-from app.modules.auth.rate_limiter import SlidingWindowRateLimiter
+from app.modules.auth.rate_limiter import PostgresSlidingWindowRateLimiter, RateLimiter
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.auth.service import AuthService
 
@@ -34,19 +34,15 @@ def get_auth_service(request: Request) -> AuthService:
     )
 
 
-def get_password_reset_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
-    """Resolve the per-application password-reset rate limiter."""
-    limiter: SlidingWindowRateLimiter | None = getattr(
-        request.app.state, "password_reset_rate_limiter", None
+def get_password_reset_rate_limiter(request: Request) -> RateLimiter:
+    """Build the PostgreSQL-backed sliding-window rate limiter for password-reset requests."""
+    session_factory = request.app.state.session_factory
+    settings = get_auth_settings(request)
+    return PostgresSlidingWindowRateLimiter(
+        uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+        max_requests=settings.password_reset_rate_limit_requests,
+        window_seconds=settings.password_reset_rate_limit_window_seconds,
     )
-    if limiter is None:
-        settings = get_auth_settings(request)
-        limiter = SlidingWindowRateLimiter(
-            max_requests=settings.password_reset_rate_limit_requests,
-            window_seconds=settings.password_reset_rate_limit_window_seconds,
-        )
-        request.app.state.password_reset_rate_limiter = limiter
-    return limiter
 
 
 async def get_current_user(

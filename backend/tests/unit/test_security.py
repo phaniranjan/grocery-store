@@ -10,6 +10,8 @@ from app.core.security import (
     UserRole,
     create_access_token,
     decode_access_token,
+    decrypt_outbox_secret,
+    encrypt_outbox_secret,
     generate_opaque_token,
     hash_token_sha256,
 )
@@ -172,3 +174,31 @@ def test_jwt_rejects_future_issued_and_exp_not_after_iat() -> None:
     )
     with pytest.raises(AuthenticationError, match="after issued-at"):
         decode_access_token(non_increasing_token, settings=settings, now=now)
+
+
+@pytest.mark.unit
+def test_outbox_secret_encryption_round_trip_and_tamper_rejection() -> None:
+    key = "test-outbox-encryption-secret-key-32bytes"
+    token = "raw-reset-bearer-token-secret"
+
+    enc1 = encrypt_outbox_secret(token, key=key, associated_data="password_reset:u1")
+    enc2 = encrypt_outbox_secret(token, key=key, associated_data="password_reset:u1")
+
+    assert enc1.startswith("v1:")
+    assert enc1 != enc2
+    assert token not in enc1
+    assert decrypt_outbox_secret(enc1, key=key, associated_data="password_reset:u1") == token
+
+    with pytest.raises(AuthenticationError):
+        decrypt_outbox_secret(
+            enc1,
+            key="wrong-outbox-encryption-secret-key-32",
+            associated_data="password_reset:u1",
+        )
+
+    with pytest.raises(AuthenticationError):
+        decrypt_outbox_secret(enc1, key=key, associated_data="password_reset:u2")
+
+    tampered = f"{enc1[:-2]}AA"
+    with pytest.raises(AuthenticationError):
+        decrypt_outbox_secret(tampered, key=key, associated_data="password_reset:u1")

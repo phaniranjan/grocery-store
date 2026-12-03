@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import math
+import os
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -9,6 +11,8 @@ from uuid import uuid4
 import jwt
 from argon2 import PasswordHasher as Argon2PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.config import Settings
 from app.core.exceptions import AuthenticationError
@@ -64,6 +68,59 @@ def generate_opaque_token(nbytes: int = 32) -> str:
 def hash_token_sha256(raw_token: str) -> str:
     """Return a 64-character lowercase SHA-256 hex digest for persisted token storage."""
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _derive_outbox_aes_key(key: str) -> bytes:
+    if not key.strip():
+        raise ValueError("Outbox encryption key must not be blank.")
+    return hashlib.sha256(key.encode("utf-8")).digest()
+
+
+def encrypt_outbox_secret(
+    plaintext: str,
+    *,
+    key: str,
+    associated_data: str = "",
+) -> str:
+    """Encrypt a sensitive outbox payload field using AES-256-GCM authenticated encryption."""
+    aes_key = _derive_outbox_aes_key(key)
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(aes_key).encrypt(
+        nonce,
+        plaintext.encode("utf-8"),
+        associated_data.encode("utf-8"),
+    )
+    encoded = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+    return f"v1:{encoded}"
+
+
+def decrypt_outbox_secret(
+    encrypted_value: str,
+    *,
+    key: str,
+    associated_data: str = "",
+) -> str:
+    """Decrypt and authenticate an AES-256-GCM outbox secret payload field."""
+    if not encrypted_value.startswith("v1:"):
+        raise AuthenticationError("Invalid encrypted outbox payload format.")
+    try:
+        raw = base64.urlsafe_b64decode(encrypted_value.removeprefix("v1:").encode("ascii"))
+    except ValueError as exc:
+        raise AuthenticationError("Invalid encrypted outbox payload encoding.") from exc
+    if len(raw) <= 12:
+        raise AuthenticationError("Invalid encrypted outbox payload length.")
+
+    nonce, ciphertext = raw[:12], raw[12:]
+    aes_key = _derive_outbox_aes_key(key)
+    try:
+        plaintext_bytes = AESGCM(aes_key).decrypt(
+            nonce,
+            ciphertext,
+            associated_data.encode("utf-8"),
+        )
+    except InvalidTag as exc:
+        raise AuthenticationError("Outbox secret authentication failed.") from exc
+    return plaintext_bytes.decode("utf-8")
 
 
 def create_access_token(

@@ -7,7 +7,7 @@ from app.modules.auth.dependencies import (
     get_current_user,
     get_password_reset_rate_limiter,
 )
-from app.modules.auth.rate_limiter import SlidingWindowRateLimiter
+from app.modules.auth.rate_limiter import RateLimiter
 from app.modules.auth.schemas import (
     AuthenticatedUserResponse,
     AuthTokenResponse,
@@ -89,11 +89,12 @@ async def request_password_reset(
     request: Request,
     payload: PasswordResetRequest,
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
-    rate_limiter: Annotated[SlidingWindowRateLimiter, Depends(get_password_reset_rate_limiter)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_password_reset_rate_limiter)],
 ) -> PasswordResetResponse:
     client_host = request.client.host if request.client is not None else "unknown"
-    rate_limiter.check(f"ip:{client_host}")
-    rate_limiter.check(f"email:{payload.email}")
+    await rate_limiter.check_and_consume(
+        [f"pw_reset:ip:{client_host}", f"pw_reset:email:{payload.email}"]
+    )
     return await auth_service.request_password_reset(payload)
 
 

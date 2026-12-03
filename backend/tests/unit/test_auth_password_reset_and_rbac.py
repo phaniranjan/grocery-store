@@ -9,14 +9,14 @@ from app.core.exceptions import (
     PermissionDeniedError,
     RateLimitExceededError,
 )
-from app.core.security import PasswordHasher, UserRole, hash_token_sha256
+from app.core.security import PasswordHasher, UserRole, decrypt_outbox_secret, hash_token_sha256
 from app.modules.auth.dependencies import (
     require_admin,
     require_picker_staff,
     require_store_manager,
 )
 from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
-from app.modules.auth.rate_limiter import SlidingWindowRateLimiter
+from app.modules.auth.rate_limiter import InMemorySlidingWindowRateLimiter
 from app.modules.auth.schemas import (
     AuthenticatedUserResponse,
     LoginRequest,
@@ -211,11 +211,18 @@ async def test_password_reset_request_issues_30min_hashed_token_and_avoids_enume
 
     reset_record = store.reset_tokens[0]
     outbox_job = store.outbox_jobs[0]
-    raw_reset_token = str(outbox_job.payload["reset_token"])
+    assert "reset_token" not in outbox_job.payload
+    encrypted_token = str(outbox_job.payload["encrypted_reset_token"])
+    raw_reset_token = decrypt_outbox_secret(
+        encrypted_token,
+        key=Settings(app_env="test").outbox_encryption_key,
+        associated_data=f"password_reset:{reg.user.id}",
+    )
 
     assert reset_record.user_id == reg.user.id
     assert reset_record.token_hash == hash_token_sha256(raw_reset_token)
     assert reset_record.token_hash != raw_reset_token
+    assert encrypted_token != raw_reset_token
     assert reset_record.expires_at == t0 + timedelta(minutes=30)
     assert reset_record.used_at is None
     assert outbox_job.job_type == "EMAIL_PASSWORD_RESET"
@@ -242,7 +249,11 @@ async def test_password_reset_confirm_updates_password_and_revokes_sessions() ->
         LoginRequest(email="confirm@dublin.ie", password="OldPassword123!")
     )
     await service.request_password_reset(PasswordResetRequest(email="confirm@dublin.ie"))
-    raw_token = str(store.outbox_jobs[0].payload["reset_token"])
+    raw_token = decrypt_outbox_secret(
+        str(store.outbox_jobs[0].payload["encrypted_reset_token"]),
+        key=Settings(app_env="test").outbox_encryption_key,
+        associated_data=f"password_reset:{reg.user.id}",
+    )
 
     clock_box[0] = t0 + timedelta(minutes=10)
     await service.confirm_password_reset(
@@ -291,7 +302,7 @@ async def test_password_reset_confirm_rejects_expired_token() -> None:
     uow_log: list[_FakeUnitOfWork] = []
     service = _build_service(store, uow_log, clock_box)
 
-    await service.register(
+    reg = await service.register(
         RegisterRequest(
             email="exp-reset@dublin.ie",
             password="OldPassword123!",
@@ -301,7 +312,11 @@ async def test_password_reset_confirm_rejects_expired_token() -> None:
         )
     )
     await service.request_password_reset(PasswordResetRequest(email="exp-reset@dublin.ie"))
-    raw_token = str(store.outbox_jobs[0].payload["reset_token"])
+    raw_token = decrypt_outbox_secret(
+        str(store.outbox_jobs[0].payload["encrypted_reset_token"]),
+        key=Settings(app_env="test").outbox_encryption_key,
+        associated_data=f"password_reset:{reg.user.id}",
+    )
 
     clock_box[0] = t0 + timedelta(minutes=30, seconds=1)
     with pytest.raises(AuthenticationError) as exc_info:
@@ -313,15 +328,26 @@ async def test_password_reset_confirm_rejects_expired_token() -> None:
 
 
 @pytest.mark.unit
-def test_password_reset_rate_limiter_enforces_window_limits() -> None:
+async def test_password_reset_rate_limiter_enforces_window_limits_atomically() -> None:
     now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
-    limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=60, clock=lambda: now)
-    limiter.check("ip:127.0.0.1")
-    limiter.check("ip:127.0.0.1")
+    limiter = InMemorySlidingWindowRateLimiter(
+        max_requests=2,
+        window_seconds=60,
+        clock=lambda: now,
+    )
+    await limiter.check_and_consume(["pw_reset:ip:10.0.0.1", "pw_reset:email:target@dublin.ie"])
+    await limiter.check_and_consume(["pw_reset:ip:10.0.0.2", "pw_reset:email:target@dublin.ie"])
 
+    # Email quota is now exhausted; a third request from a fresh IP must fail WITHOUT
+    # consuming quota for that fresh IP.
     with pytest.raises(RateLimitExceededError) as exc_info:
-        limiter.check("ip:127.0.0.1")
+        await limiter.check_and_consume(["pw_reset:ip:10.0.0.3", "pw_reset:email:target@dublin.ie"])
     assert exc_info.value.code == "RATE_LIMIT_EXCEEDED"
+    assert len(limiter._buckets["pw_reset:ip:10.0.0.3"]) == 0
+
+    # Confirm fresh IP can still make its full quota for a different email
+    await limiter.check_and_consume(["pw_reset:ip:10.0.0.3", "pw_reset:email:other@dublin.ie"])
+    assert len(limiter._buckets["pw_reset:ip:10.0.0.3"]) == 1
 
 
 @pytest.mark.unit
