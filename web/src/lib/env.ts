@@ -38,3 +38,13 @@ export function getApiBaseUrl(): string {
     process.env.NEXT_PUBLIC_APP_ENV?.trim() || process.env.NODE_ENV,
   );
 }
+
+export function getServerApiBaseUrl(): string {
+  const configured =
+    process.env.API_BASE_URL?.trim() || process.env.NEXT_PUBLIC_API_BASE_URL;
+  const appEnv =
+    process.env.APP_ENV?.trim() ||
+    process.env.NEXT_PUBLIC_APP_ENV?.trim() ||
+    process.env.NODE_ENV;
+  return resolveApiBaseUrl(configured, appEnv);
+}
