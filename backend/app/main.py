@@ -11,6 +11,7 @@ from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.catalogue import admin_router as catalogue_admin_v1_router
 from app.api.v1.catalogue import public_router as catalogue_v1_router
 from app.api.v1.customers import router as customers_v1_router
+from app.api.v1.inventory import admin_router as inventory_admin_v1_router
 from app.api.v1.pricing_vat import admin_router as pricing_vat_admin_v1_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
@@ -69,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(customers_v1_router)
     app.include_router(catalogue_v1_router)
     app.include_router(catalogue_admin_v1_router)
+    app.include_router(inventory_admin_v1_router)
     app.include_router(pricing_vat_admin_v1_router)
     return app
 

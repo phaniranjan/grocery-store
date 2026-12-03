@@ -39,6 +39,74 @@ export interface paths {
         patch: operations["update_category_api_v1_admin_categories__category_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List stock levels, reserved counts, and low-stock flags */
+        get: operations["list_inventory_api_v1_admin_inventory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/inventory/bulk-import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Atomically import stock-take counts from a UTF-8 CSV file */
+        post: operations["bulk_import_inventory_api_v1_admin_inventory_bulk_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/inventory/{product_id}/adjust": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manually adjust product stock balance or low-stock threshold */
+        post: operations["adjust_inventory_api_v1_admin_inventory__product_id__adjust_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/inventory/{product_id}/movements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** View paginated stock movement ledger for a product */
+        get: operations["list_inventory_movements_api_v1_admin_inventory__product_id__movements_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/products": {
         parameters: {
             query?: never;
@@ -454,6 +522,31 @@ export interface components {
             is_active: boolean;
             role: components["schemas"]["UserRole"];
         };
+        /** Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post */
+        Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post: {
+            /**
+             * File
+             * Format: binary
+             */
+            file: string;
+        };
+        /**
+         * BulkInventoryImportResponse
+         * @description Summary of an atomic CSV bulk stock-take import.
+         */
+        BulkInventoryImportResponse: {
+            /** Adjusted Count */
+            adjusted_count: number;
+            /**
+             * Batch Id
+             * Format: uuid
+             */
+            batch_id: string;
+            /** Items */
+            items: components["schemas"]["InventoryItemResponse"][];
+            /** Processed Count */
+            processed_count: number;
+        };
         /**
          * CategoryCreateRequest
          * @description Payload for creating a root department or child category.
@@ -665,6 +758,134 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /**
+         * InventoryAdjustmentRequest
+         * @description Store manager payload for manual stock adjustment or threshold updates.
+         */
+        InventoryAdjustmentRequest: {
+            /** Counted Qty */
+            counted_qty?: number | string | null;
+            /** Delta Qty */
+            delta_qty?: number | string | null;
+            /** Low Stock Threshold */
+            low_stock_threshold?: number | string | null;
+            /** Note */
+            note?: string | null;
+            reason?: components["schemas"]["InventoryMovementReason"] | null;
+        };
+        /**
+         * InventoryAdjustmentResponse
+         * @description Updated inventory balance alongside the recorded ledger movement (if any).
+         */
+        InventoryAdjustmentResponse: {
+            item: components["schemas"]["InventoryItemResponse"];
+            movement: components["schemas"]["InventoryMovementResponse"] | null;
+        };
+        /**
+         * InventoryItemResponse
+         * @description Current inventory stock balance and low-stock status for a product.
+         */
+        InventoryItemResponse: {
+            /** Available Qty */
+            available_qty: string;
+            /** Barcode */
+            barcode: string | null;
+            /** In Stock */
+            in_stock: boolean;
+            /** Is Active */
+            is_active: boolean;
+            /** Low Stock */
+            low_stock: boolean;
+            /** Low Stock Threshold */
+            low_stock_threshold: string;
+            /** On Hand Qty */
+            on_hand_qty: string;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name */
+            product_name: string;
+            /** Reserved Qty */
+            reserved_qty: string;
+            /** Sku */
+            sku: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * InventoryListResponse
+         * @description Paginated store inventory listing.
+         */
+        InventoryListResponse: {
+            /** Items */
+            items: components["schemas"]["InventoryItemResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * InventoryMovementListResponse
+         * @description Paginated movement history for a product.
+         */
+        InventoryMovementListResponse: {
+            /** Items */
+            items: components["schemas"]["InventoryMovementResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * InventoryMovementReason
+         * @description Supported ledger reasons for inventory stock balance mutations.
+         * @enum {string}
+         */
+        InventoryMovementReason: "RESTOCK" | "STOCK_TAKE" | "ORDER_COMMIT" | "ORDER_CANCEL" | "DAMAGE" | "EXPIRY";
+        /**
+         * InventoryMovementResponse
+         * @description Serialized stock movement ledger entry.
+         */
+        InventoryMovementResponse: {
+            /** Actor User Id */
+            actor_user_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Delta Qty */
+            delta_qty: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Note */
+            note: string | null;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            reason: components["schemas"]["InventoryMovementReason"];
+            /** Reference Id */
+            reference_id: string | null;
         };
         /**
          * LoginRequest
@@ -1250,6 +1471,144 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CategoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_inventory_api_v1_admin_inventory_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                low_stock_only?: boolean;
+                out_of_stock_only?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_import_inventory_api_v1_admin_inventory_bulk_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkInventoryImportResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    adjust_inventory_api_v1_admin_inventory__product_id__adjust_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InventoryAdjustmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryAdjustmentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_inventory_movements_api_v1_admin_inventory__product_id__movements_get: {
+        parameters: {
+            query?: {
+                reason?: components["schemas"]["InventoryMovementReason"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryMovementListResponse"];
                 };
             };
             /** @description Validation Error */
