@@ -12,6 +12,8 @@ _DEV_PASSWORDS = frozenset(
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _DEV_JWT_SECRET = "dev-insecure-jwt-secret-change-in-production-32chars"
 _MIN_PROD_JWT_SECRET_LENGTH = 32
+_DEV_OUTBOX_ENCRYPTION_KEY = "dev-insecure-outbox-key-change-in-production-32"
+_MIN_PROD_OUTBOX_KEY_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -34,6 +36,12 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
+    outbox_encryption_key: str = _DEV_OUTBOX_ENCRYPTION_KEY
+    password_reset_token_expire_minutes: int = 30
+    password_reset_rate_limit_requests: int = 5
+    password_reset_rate_limit_window_seconds: int = 900
+    login_rate_limit_requests: int = 10
+    login_rate_limit_window_seconds: int = 900
 
     @field_validator("database_url")
     @classmethod
@@ -79,6 +87,16 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "JWT_SECRET_KEY must be explicitly provided with at least 32 characters in "
+                "production."
+            )
+
+        if (
+            "outbox_encryption_key" not in self.model_fields_set
+            or self.outbox_encryption_key == _DEV_OUTBOX_ENCRYPTION_KEY
+            or len(self.outbox_encryption_key) < _MIN_PROD_OUTBOX_KEY_LENGTH
+        ):
+            raise ValueError(
+                "OUTBOX_ENCRYPTION_KEY must be explicitly provided with at least 32 characters in "
                 "production."
             )
 

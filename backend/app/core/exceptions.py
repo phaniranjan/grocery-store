@@ -78,3 +78,8 @@ class TaxConfigurationUnconfirmedError(ValidationDomainError):
 class ExternalServiceUnavailableError(DomainException):
     default_code = "EXTERNAL_SERVICE_UNAVAILABLE"
     default_message = "An external service dependency is temporarily unavailable."
+
+
+class RateLimitExceededError(DomainException):
+    default_code = "RATE_LIMIT_EXCEEDED"
+    default_message = "Too many requests. Please try again later."

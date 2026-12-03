@@ -6,7 +6,7 @@ import pytest
 from app.config import Settings
 from app.core.exceptions import AuthenticationError
 from app.core.security import PasswordHasher, decode_access_token, hash_token_sha256
-from app.modules.auth.models import RefreshTokenModel, UserModel
+from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 from app.modules.auth.schemas import LoginRequest, RefreshRequest, RegisterRequest
 from app.modules.auth.service import AuthService
 from app.modules.customers.models import CustomerProfileModel
@@ -95,6 +95,21 @@ class _FakeAuthRepo:
         for token in self._store.refresh_tokens:
             if token.user_id == user_id and token.revoked_at is None:
                 token.revoked_at = revoked_at
+
+    async def add_password_reset_token(
+        self,
+        token: PasswordResetTokenModel,
+    ) -> PasswordResetTokenModel:
+        return token
+
+    async def get_password_reset_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> PasswordResetTokenModel | None:
+        _ = (token_hash, for_update)
+        return None
 
 
 class _FakeCustomerRepo:

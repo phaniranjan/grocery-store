@@ -5,7 +5,7 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.auth.models import RefreshTokenModel, UserModel
+from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 
 
 class AuthRepository(Protocol):
@@ -40,9 +40,21 @@ class AuthRepository(Protocol):
         revoked_at: datetime,
     ) -> None: ...
 
+    async def add_password_reset_token(
+        self,
+        token: PasswordResetTokenModel,
+    ) -> PasswordResetTokenModel: ...
+
+    async def get_password_reset_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> PasswordResetTokenModel | None: ...
+
 
 class SqlAlchemyAuthRepository:
-    """Async SQLAlchemy repository for users and refresh tokens."""
+    """Async SQLAlchemy repository for users, refresh tokens, and password reset tokens."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -107,3 +119,24 @@ class SqlAlchemyAuthRepository:
             .values(revoked_at=revoked_at)
         )
         await self._session.execute(stmt)
+
+    async def add_password_reset_token(
+        self,
+        token: PasswordResetTokenModel,
+    ) -> PasswordResetTokenModel:
+        self._session.add(token)
+        await self._session.flush()
+        return token
+
+    async def get_password_reset_token_by_hash(
+        self,
+        token_hash: str,
+        *,
+        for_update: bool = False,
+    ) -> PasswordResetTokenModel | None:
+        stmt = select(PasswordResetTokenModel).where(
+            PasswordResetTokenModel.token_hash == token_hash
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await self._session.scalars(stmt)).first()

@@ -64,6 +64,25 @@ class LogoutRequest(BaseModel):
     refresh_token: NonEmptyName | None = Field(default=None, min_length=1, max_length=512)
 
 
+class PasswordResetRequest(BaseModel):
+    """Public password-reset request payload."""
+
+    email: NormalizedEmail
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    """Single-use password-reset confirmation payload."""
+
+    token: NonEmptyName = Field(min_length=1, max_length=512)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class PasswordResetResponse(BaseModel):
+    """Generic password-reset response preserving email-enumeration safety."""
+
+    message: str
+
+
 class AuthenticatedUserResponse(BaseModel):
     """Public representation of an authenticated user (never exposes password hash)."""
 
