@@ -636,7 +636,10 @@ export interface components {
          * @description Hydrated cart line item combining persisted quantity/snapshots with live product state.
          */
         CartItemResponse: {
-            /** Available Qty */
+            /**
+             * Available Qty
+             * @description Advisory available stock (on_hand - reserved); not reserved by cart.
+             */
             available_qty: string;
             /** Brand */
             brand: string | null;
@@ -644,7 +647,10 @@ export interface components {
             deposit_amount_eur: string;
             /** Deposit Changed */
             deposit_changed: boolean;
-            /** Deposit Snapshot Eur */
+            /**
+             * Deposit Snapshot Eur
+             * @description DRS deposit captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
+             */
             deposit_snapshot_eur: string;
             /**
              * Id
@@ -689,7 +695,10 @@ export interface components {
             tax_category: components["schemas"]["TaxCategorySummaryResponse"];
             /** Tax Rate Changed */
             tax_rate_changed: boolean;
-            /** Tax Rate Snapshot */
+            /**
+             * Tax Rate Snapshot
+             * @description VAT rate captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
+             */
             tax_rate_snapshot: string;
             /** Unit Display Label */
             unit_display_label: string;
@@ -697,7 +706,10 @@ export interface components {
             unit_price_delta_eur: string;
             /** Unit Price Incl Vat */
             unit_price_incl_vat: string;
-            /** Unit Price Snapshot Eur */
+            /**
+             * Unit Price Snapshot Eur
+             * @description Unit price captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
+             */
             unit_price_snapshot_eur: string;
             /** Warnings */
             warnings: components["schemas"]["CartItemWarningResponse"][];
@@ -786,6 +798,12 @@ export interface components {
          * @description Hydrated persistent shopping cart with live prices, DRS deposits, and change warnings.
          */
         CartResponse: {
+            /**
+             * Availability Advisory
+             * @description Cart availability checks are advisory and do not reserve stock; checkout revalidates and reserves inventory under global lock ordering.
+             * @default true
+             */
+            availability_advisory: boolean;
             /**
              * Customer Id
              * Format: uuid

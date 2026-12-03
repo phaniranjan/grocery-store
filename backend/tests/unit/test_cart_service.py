@@ -500,3 +500,136 @@ async def test_guest_cart_merge_deduplicates_caps_stock_and_skips_unavailable() 
 
     water_final = next(i for i in merged.cart.items if i.product_id == water_id)
     assert water_final.quantity == Decimal("3.000")
+
+
+@pytest.mark.unit
+async def test_advisory_cart_stock_allows_concurrent_shoppers_without_reserving() -> None:
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    state, user_1, _, water_id, _ = _seed_state(now)
+    user_2 = uuid4()
+    state.profiles[user_2] = CustomerProfileModel(
+        id=uuid4(),
+        user_id=user_2,
+        first_name="Liam",
+        last_name="Doyle",
+        phone="+353871234568",
+        default_substitution_pref=SubstitutionPreference.ALLOW_SIMILAR.value,
+        marketing_opt_in=False,
+        created_at=now,
+        updated_at=now,
+    )
+
+    service = CartService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        cart_repo_factory=lambda _session: _MemoryCartRepo(state),
+        clock=lambda: now,
+    )
+
+    cart_1 = await service.add_item(
+        user_1,
+        CartItemAddRequest(product_id=water_id, quantity=Decimal("3")),
+    )
+    cart_2 = await service.add_item(
+        user_2,
+        CartItemAddRequest(product_id=water_id, quantity=Decimal("3")),
+    )
+
+    assert cart_1.availability_advisory is True
+    assert cart_2.availability_advisory is True
+    assert state.inventory[water_id].reserved_qty == Decimal("1.000")
+
+
+@pytest.mark.unit
+async def test_guest_merge_rejects_aggregate_overflow_and_unrounded_precision() -> None:
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    state, user_id, apples_id, _, _ = _seed_state(now)
+    service = CartService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        cart_repo_factory=lambda _session: _MemoryCartRepo(state),
+        clock=lambda: now,
+    )
+
+    # Combined guest sum exceeding Numeric(10, 3) max (9999999.999) must fail without overflow
+    with pytest.raises(ValidationDomainError) as overflow_err:
+        await service.merge_guest_items(
+            user_id,
+            CartMergeRequest(
+                items=[
+                    CartMergeItemRequest(product_id=apples_id, quantity=Decimal("9999999.000")),
+                    CartMergeItemRequest(product_id=apples_id, quantity=Decimal("1.000")),
+                ]
+            ),
+        )
+    assert overflow_err.value.code == "INVALID_QUANTITY"
+
+    # Unquantized >3-decimal quantity constructed directly must be rejected without rounding
+    raw_bad_req = CartMergeRequest.model_construct(
+        items=[CartMergeItemRequest.model_construct(product_id=uuid4(), quantity=Decimal("1.0004"))]
+    )
+    with pytest.raises(ValidationDomainError) as scale_err:
+        await service.merge_guest_items(user_id, raw_bad_req)
+    assert scale_err.value.code == "INVALID_QUANTITY"
+
+    # Exact Numeric(10, 3) max boundary (9999999.000 + 0.999) validates and caps cleanly
+    boundary = await service.merge_guest_items(
+        user_id,
+        CartMergeRequest(
+            items=[
+                CartMergeItemRequest(product_id=apples_id, quantity=Decimal("9999999.000")),
+                CartMergeItemRequest(product_id=apples_id, quantity=Decimal("0.999")),
+            ]
+        ),
+    )
+    assert boundary.notices[0].code == CartMergeNoticeCode.CAPPED_TO_STOCK
+    assert boundary.notices[0].requested_quantity == Decimal("9999999.999")
+    assert boundary.notices[0].applied_quantity == Decimal("4.000")
+
+    # Combined existing cart qty + guest qty > Numeric(10, 3) max must fail cleanly
+    cart = next(iter(state.carts.values()))
+    state.cart_items[(cart.id, apples_id)].quantity = Decimal("9999999.000")
+    with pytest.raises(ValidationDomainError) as combined_overflow:
+        await service.merge_guest_items(
+            user_id,
+            CartMergeRequest(
+                items=[CartMergeItemRequest(product_id=apples_id, quantity=Decimal("1.000"))]
+            ),
+        )
+    assert combined_overflow.value.code == "INVALID_QUANTITY"
+
+
+@pytest.mark.unit
+async def test_quantity_update_acknowledges_price_change_while_pref_update_preserves_snapshot() -> (
+    None
+):
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    state, user_id, apples_id, _, _ = _seed_state(now)
+    service = CartService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        cart_repo_factory=lambda _session: _MemoryCartRepo(state),
+        clock=lambda: now,
+    )
+
+    await service.add_item(
+        user_id,
+        CartItemAddRequest(product_id=apples_id, quantity=Decimal("1.000")),
+    )
+    state.products[apples_id].unit_price_incl_vat = Decimal("3.50")
+
+    # Substitution-only update retains previous snapshot and PRICE_CHANGED warning
+    pref_updated = await service.update_item(
+        user_id,
+        apples_id,
+        CartItemUpdateRequest(substitution_pref=SubstitutionPreference.ALLOW_SIMILAR),
+    )
+    assert pref_updated.items[0].unit_price_snapshot_eur == Decimal("3.00")
+    assert pref_updated.items[0].price_changed is True
+
+    # Changing quantity refreshes snapshot to acknowledge the live price
+    qty_updated = await service.update_item(
+        user_id,
+        apples_id,
+        CartItemUpdateRequest(quantity=Decimal("2.000")),
+    )
+    assert qty_updated.items[0].unit_price_snapshot_eur == Decimal("3.50")
+    assert qty_updated.items[0].price_changed is False
+    assert qty_updated.has_price_changes is False

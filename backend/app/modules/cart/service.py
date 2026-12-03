@@ -41,11 +41,27 @@ from app.modules.pricing_vat.models import DeliveryVatMode, VatRoundingMode
 
 _ZERO_QTY = Decimal("0.000")
 _QTY_SCALE = Decimal("0.001")
+_MAX_CART_QTY = Decimal("9999999.999")
 _RATE_SCALE = Decimal("0.0001")
 
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _validate_raw_qty(quantity: Decimal) -> Decimal:
+    """Validate positive Numeric(10, 3) bounds and scale without silently rounding."""
+    if not quantity.is_finite() or quantity <= Decimal("0"):
+        raise ValidationDomainError(
+            "Ordered quantity must be greater than zero.",
+            code="INVALID_QUANTITY",
+        )
+    if quantity > _MAX_CART_QTY or quantity != quantity.quantize(_QTY_SCALE):
+        raise ValidationDomainError(
+            "Ordered quantity exceeds Numeric(10, 3) precision or scale limits.",
+            code="INVALID_QUANTITY",
+        )
+    return quantity
 
 
 def _available_qty(inventory: InventoryItemModel) -> Decimal:
@@ -59,7 +75,16 @@ def _max_sellable_qty(available_qty: Decimal, pricing_unit: PricingUnit) -> Deci
 
 
 class CartService:
-    """Domain service managing persistent customer carts, live pricing, and stock checks."""
+    """Domain service managing persistent customer carts, live pricing, and advisory stock checks.
+
+    Stock availability checks at cart time are intentionally non-locking and advisory (carts never
+    reserve inventory or lock `inventory_items` rows); authoritative stock revalidation and
+    reservation occur at checkout under global lock ordering.
+
+    Adding, incrementing, or changing item quantity refreshes stored price/deposit/tax snapshots
+    to current live values (acknowledging current pricing), whereas changing only
+    `substitution_pref` preserves the prior snapshot and any price-change warnings.
+    """
 
     def __init__(
         self,
@@ -344,7 +369,11 @@ class CartService:
             )
 
     async def add_item(self, user_id: UUID, payload: CartItemAddRequest) -> CartResponse:
-        """Add or increment a cart item after validating product eligibility, units, and stock."""
+        """Add or increment a cart item after advisory stock validation and snapshot capture.
+
+        Does not lock `inventory_items` or reserve stock; incrementing an existing item refreshes
+        its price/deposit/tax snapshots to acknowledge the current live price.
+        """
         now = self._clock()
         async with self._uow_factory() as uow:
             repo = self._cart_repo_factory(uow.session)
@@ -362,13 +391,13 @@ class CartService:
 
             cart = await repo.get_or_create_cart_for_update(profile.id, updated_at=now)
             existing = await repo.get_cart_item(cart.id, payload.product_id, for_update=True)
+            # Sum without prior quantization so out-of-bounds sums fail explicitly in validation.
             target_qty = (
-                existing.quantity.quantize(_QTY_SCALE) + payload.quantity
-                if existing is not None
-                else payload.quantity
+                existing.quantity + payload.quantity if existing is not None else payload.quantity
             )
             validated_qty = validate_line_quantity(target_qty, pricing_unit, live_deposit)
 
+            # Advisory check only: does not lock or reserve inventory across concurrent shoppers.
             available_qty = _available_qty(inventory)
             if available_qty <= _ZERO_QTY:
                 raise InsufficientStockError(
@@ -439,7 +468,11 @@ class CartService:
         product_id: UUID,
         payload: CartItemUpdateRequest,
     ) -> CartResponse:
-        """Set explicit quantity and/or substitution preference on an existing cart line."""
+        """Set explicit quantity and/or substitution preference on an existing cart line.
+
+        Changing `quantity` refreshes snapshots to the latest live pricing (advisory stock check);
+        changing only `substitution_pref` preserves existing snapshots and price-change warnings.
+        """
         now = self._clock()
         async with self._uow_factory() as uow:
             repo = self._cart_repo_factory(uow.session)
@@ -569,10 +602,12 @@ class CartService:
 
             bundles = await repo.get_product_bundles([entry.product_id for entry in payload.items])
 
-            # Group and validate quantities per product_id preserving first-seen order
+            # Group and validate raw quantities without pre-quantizing so invalid scale or
+            # Numeric(10, 3) overflow is always rejected instead of silently rounded.
             aggregated_qty: dict[UUID, Decimal] = {}
             aggregated_pref: dict[UUID, SubstitutionPreference | None] = {}
             for entry in payload.items:
+                _validate_raw_qty(entry.quantity)
                 bundle = bundles.get(entry.product_id)
                 if bundle is not None:
                     product, category, _tax_category, _inv = bundle
@@ -583,9 +618,17 @@ class CartService:
                             quantize_eur(product.deposit_amount_eur),
                         )
 
-                aggregated_qty[entry.product_id] = (
-                    aggregated_qty.get(entry.product_id, _ZERO_QTY) + entry.quantity
-                ).quantize(_QTY_SCALE)
+                raw_aggregate = aggregated_qty.get(entry.product_id, Decimal("0")) + entry.quantity
+                _validate_raw_qty(raw_aggregate)
+                if bundle is not None:
+                    product, category, _tax_category, _inv = bundle
+                    if product.is_active and category.is_active:
+                        validate_line_quantity(
+                            raw_aggregate,
+                            PricingUnit(product.pricing_unit),
+                            quantize_eur(product.deposit_amount_eur),
+                        )
+                aggregated_qty[entry.product_id] = raw_aggregate.quantize(_QTY_SCALE)
                 if entry.substitution_pref is not None:
                     aggregated_pref[entry.product_id] = entry.substitution_pref
                 elif entry.product_id not in aggregated_pref:
@@ -631,11 +674,7 @@ class CartService:
                 max_sellable = _max_sellable_qty(available_qty, pricing_unit)
 
                 existing_item = existing_by_product.get(product_id)
-                existing_qty = (
-                    existing_item.quantity.quantize(_QTY_SCALE)
-                    if existing_item is not None
-                    else _ZERO_QTY
-                )
+                existing_qty = existing_item.quantity if existing_item is not None else Decimal("0")
                 desired_total = validate_line_quantity(
                     existing_qty + guest_qty,
                     pricing_unit,

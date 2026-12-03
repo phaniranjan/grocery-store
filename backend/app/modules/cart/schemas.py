@@ -144,15 +144,32 @@ class CartItemResponse(BaseModel):
     quantity: Decimal
     substitution_pref: SubstitutionPreference
     is_active: bool
-    available_qty: Decimal
+    available_qty: Decimal = Field(
+        description="Advisory available stock (on_hand - reserved); not reserved by cart."
+    )
     in_stock: bool
     low_stock: bool
     unit_price_incl_vat: Decimal
     deposit_amount_eur: Decimal
     tax_category: TaxCategorySummaryResponse
-    unit_price_snapshot_eur: Decimal
-    deposit_snapshot_eur: Decimal
-    tax_rate_snapshot: Decimal
+    unit_price_snapshot_eur: Decimal = Field(
+        description=(
+            "Unit price captured when added or when quantity changed; updating only "
+            "substitution_pref preserves the prior snapshot."
+        )
+    )
+    deposit_snapshot_eur: Decimal = Field(
+        description=(
+            "DRS deposit captured when added or when quantity changed; updating only "
+            "substitution_pref preserves the prior snapshot."
+        )
+    )
+    tax_rate_snapshot: Decimal = Field(
+        description=(
+            "VAT rate captured when added or when quantity changed; updating only "
+            "substitution_pref preserves the prior snapshot."
+        )
+    )
     price_changed: bool
     deposit_changed: bool
     tax_rate_changed: bool
@@ -173,6 +190,13 @@ class CartResponse(BaseModel):
     promo_code: str | None
     items: list[CartItemResponse]
     item_count: int
+    availability_advisory: bool = Field(
+        default=True,
+        description=(
+            "Cart availability checks are advisory and do not reserve stock; checkout "
+            "revalidates and reserves inventory under global lock ordering."
+        ),
+    )
     has_warnings: bool
     has_price_changes: bool
     has_stock_issues: bool
