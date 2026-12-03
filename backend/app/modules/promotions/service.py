@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -117,6 +117,7 @@ class PromotionService:
                 )
 
             promo = PromotionModel(
+                id=uuid4(),
                 code=payload.code,
                 discount_type=payload.discount_type.value,
                 discount_value=payload.discount_value,
@@ -147,10 +148,13 @@ class PromotionService:
                 await uow.commit()
             except IntegrityError as exc:
                 await uow.rollback()
-                raise ConflictError(
-                    f"Promotion code '{payload.code}' already exists.",
-                    code="PROMO_CODE_CONFLICT",
-                ) from exc
+                error_text = str(exc).lower()
+                if "uq_promotions_code" in error_text or "duplicate key" in error_text:
+                    raise ConflictError(
+                        f"Promotion code '{payload.code}' already exists.",
+                        code="PROMO_CODE_CONFLICT",
+                    ) from exc
+                raise
             return _to_promotion_response(promo)
 
     async def update_promotion(
