@@ -120,7 +120,7 @@ async function rotateSessionAndFetchUser(params: {
   keyring?: SessionKeyring;
   isProd: boolean;
 }): Promise<
-  | { ok: true; user: AuthenticatedUser; cookieHeader: string }
+  | { ok: true; user: AuthenticatedUser; accessToken: string; cookieHeader: string }
   | { ok: false; response: Response }
 > {
   const clearCookieHeader = buildClearedCookieHeader(params.isProd);
@@ -198,7 +198,7 @@ async function rotateSessionAndFetchUser(params: {
       isProd: params.isProd,
     });
 
-    return { ok: true, user: me, cookieHeader };
+    return { ok: true, user: me, accessToken: rotated.access_token, cookieHeader };
   } catch (error) {
     if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
       return {
@@ -639,4 +639,102 @@ export async function handleAuthLogoutPost(
       { "Cache-Control": "no-store" },
     );
   }
+}
+
+function withCookieAndNoStore(response: Response, cookieHeader: string): Response {
+  const headers = new Headers(response.headers);
+  headers.append("Set-Cookie", cookieHeader);
+  headers.set("Cache-Control", "no-store");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export async function withAdminSession(
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps,
+  action: (params: {
+    client: ApiClient;
+    accessToken: string;
+    apiBaseUrl: string;
+    fetchImpl: typeof globalThis.fetch;
+  }) => Promise<Response>,
+): Promise<Response> {
+  const isProd = deps.isProduction ?? isProductionRuntime();
+  const clearCookieHeader = buildClearedCookieHeader(isProd);
+  const nowSec = Math.floor((deps.nowMs ?? Date.now()) / 1000);
+  const session = unsealSessionCookie(cookieValue, {
+    keyring: deps.keyring,
+    nowSeconds: nowSec,
+  });
+
+  if (!session) {
+    return jsonError(401, "UNAUTHENTICATED", "Authentication required.", {
+      "Set-Cookie": clearCookieHeader,
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+  const client = createApiClient({ baseUrl: apiBaseUrl, fetch: fetchImpl });
+
+  if (isAccessTokenExpired(session, nowSec)) {
+    const refreshed = await rotateSessionAndFetchUser({
+      client,
+      session,
+      nowSec,
+      keyring: deps.keyring,
+      isProd,
+    });
+    if (!refreshed.ok) {
+      return refreshed.response;
+    }
+
+    const response = await action({
+      client,
+      accessToken: refreshed.accessToken,
+      apiBaseUrl,
+      fetchImpl,
+    });
+    return withCookieAndNoStore(response, refreshed.cookieHeader);
+  }
+
+  const initialResponse = await action({
+    client,
+    accessToken: session.at,
+    apiBaseUrl,
+    fetchImpl,
+  });
+
+  if (initialResponse.status !== 401) {
+    const headers = new Headers(initialResponse.headers);
+    headers.set("Cache-Control", "no-store");
+    return new Response(initialResponse.body, {
+      status: initialResponse.status,
+      statusText: initialResponse.statusText,
+      headers,
+    });
+  }
+
+  const refreshed = await rotateSessionAndFetchUser({
+    client,
+    session,
+    nowSec,
+    keyring: deps.keyring,
+    isProd,
+  });
+  if (!refreshed.ok) {
+    return refreshed.response;
+  }
+
+  const retriedResponse = await action({
+    client,
+    accessToken: refreshed.accessToken,
+    apiBaseUrl,
+    fetchImpl,
+  });
+  return withCookieAndNoStore(retriedResponse, refreshed.cookieHeader);
 }

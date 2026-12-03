@@ -19,6 +19,10 @@ describe("shared layout and UI primitives", () => {
     render(<SiteHeader variant="admin" />);
 
     expect(screen.getByText(/operations portal/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /^inventory$/i })).toHaveAttribute(
+      "href",
+      "/admin/inventory",
+    );
     expect(screen.getByRole("link", { name: /view storefront/i })).toHaveAttribute("href", "/");
   });
 
