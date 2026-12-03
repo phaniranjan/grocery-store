@@ -119,6 +119,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                 "ix_outbox_jobs_stuck",
                 "ix_audit_logs_entity",
                 "ix_rate_limit_events_bucket_created",
+                "ix_rate_limit_events_created_at",
             }.issubset(indexes)
 
             constraints = set(

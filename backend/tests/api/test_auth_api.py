@@ -7,7 +7,11 @@ from app.config import Settings
 from app.core.exceptions import ConflictError
 from app.core.security import PasswordHasher, UserRole, decrypt_outbox_secret
 from app.main import create_app
-from app.modules.auth.dependencies import get_auth_service, get_password_reset_rate_limiter
+from app.modules.auth.dependencies import (
+    get_auth_service,
+    get_login_rate_limiter,
+    get_password_reset_rate_limiter,
+)
 from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 from app.modules.auth.rate_limiter import InMemorySlidingWindowRateLimiter
 from app.modules.auth.service import AuthService
@@ -145,6 +149,7 @@ class _MemoryCustomerRepo:
 def _create_test_client(
     *,
     rate_limit_requests: int = 5,
+    login_rate_limit_requests: int = 10,
 ) -> tuple[
     AsyncClient,
     dict[str, UserModel],
@@ -156,6 +161,7 @@ def _create_test_client(
     settings = Settings(
         app_env="test",
         password_reset_rate_limit_requests=rate_limit_requests,
+        login_rate_limit_requests=login_rate_limit_requests,
     )
     app = create_app(settings)
     users: dict[str, UserModel] = {}
@@ -167,6 +173,11 @@ def _create_test_client(
     rate_limiter = InMemorySlidingWindowRateLimiter(
         max_requests=settings.password_reset_rate_limit_requests,
         window_seconds=settings.password_reset_rate_limit_window_seconds,
+        clock=lambda: clock_box[0],
+    )
+    login_rate_limiter = InMemorySlidingWindowRateLimiter(
+        max_requests=settings.login_rate_limit_requests,
+        window_seconds=settings.login_rate_limit_window_seconds,
         clock=lambda: clock_box[0],
     )
 
@@ -181,6 +192,7 @@ def _create_test_client(
     )
     app.dependency_overrides[get_auth_service] = lambda: service
     app.dependency_overrides[get_password_reset_rate_limiter] = lambda: rate_limiter
+    app.dependency_overrides[get_login_rate_limiter] = lambda: login_rate_limiter
     client = AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver")
     return client, users, tokens, clock_box, outbox_jobs, rate_limiter
 
@@ -471,3 +483,22 @@ async def test_auth_password_reset_and_me_http_contract() -> None:
             json={"email": "reset-api@example.ie", "password": "NewSecurePassword123!"},
         )
         assert new_login.status_code == 200
+
+
+@pytest.mark.api
+async def test_auth_login_rate_limiting_http_contract() -> None:
+    client, _users, _tokens, _clock, _jobs, _rl = _create_test_client(login_rate_limit_requests=2)
+    async with client:
+        for idx in range(2):
+            resp = await client.post(
+                "/api/v1/auth/login",
+                json={"email": f"attempt{idx}@example.ie", "password": "WrongPassword123!"},
+            )
+            assert resp.status_code == 401
+
+        throttled = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "attempt2@example.ie", "password": "WrongPassword123!"},
+        )
+        assert throttled.status_code == 429
+        assert throttled.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"

@@ -41,8 +41,15 @@ def upgrade() -> None:
         ["bucket_key", "created_at"],
         unique=False,
     )
+    op.create_index(
+        "ix_rate_limit_events_created_at",
+        "rate_limit_events",
+        ["created_at"],
+        unique=False,
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("ix_rate_limit_events_created_at", table_name="rate_limit_events")
     op.drop_index("ix_rate_limit_events_bucket_created", table_name="rate_limit_events")
     op.drop_table("rate_limit_events")

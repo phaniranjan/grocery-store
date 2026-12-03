@@ -5,6 +5,7 @@ from fastapi import APIRouter, Body, Depends, Request, status
 from app.modules.auth.dependencies import (
     get_auth_service,
     get_current_user,
+    get_login_rate_limiter,
     get_password_reset_rate_limiter,
 )
 from app.modules.auth.rate_limiter import RateLimiter
@@ -22,6 +23,10 @@ from app.modules.auth.schemas import (
 from app.modules.auth.service import AuthService
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+
+
+def _extract_client_host(request: Request) -> str:
+    return request.client.host if request.client is not None else "unknown"
 
 
 @router.post(
@@ -44,9 +49,15 @@ async def register(
     summary="Authenticate user and issue JWT access + refresh tokens",
 )
 async def login(
+    request: Request,
     payload: LoginRequest,
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_login_rate_limiter)],
 ) -> AuthTokenResponse:
+    client_host = _extract_client_host(request)
+    await rate_limiter.check_and_consume(
+        [f"login:ip:{client_host}", f"login:email:{payload.email}"]
+    )
     return await auth_service.login(payload)
 
 
@@ -91,7 +102,7 @@ async def request_password_reset(
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
     rate_limiter: Annotated[RateLimiter, Depends(get_password_reset_rate_limiter)],
 ) -> PasswordResetResponse:
-    client_host = request.client.host if request.client is not None else "unknown"
+    client_host = _extract_client_host(request)
     await rate_limiter.check_and_consume(
         [f"pw_reset:ip:{client_host}", f"pw_reset:email:{payload.email}"]
     )

@@ -118,7 +118,10 @@ class RateLimitEventModel(Base):
     """Persisted sliding-window rate-limit timestamp event for multi-instance enforcement."""
 
     __tablename__ = "rate_limit_events"
-    __table_args__ = (Index("ix_rate_limit_events_bucket_created", "bucket_key", "created_at"),)
+    __table_args__ = (
+        Index("ix_rate_limit_events_bucket_created", "bucket_key", "created_at"),
+        Index("ix_rate_limit_events_created_at", "created_at"),
+    )
 
     id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True),

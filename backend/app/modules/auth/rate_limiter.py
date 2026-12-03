@@ -55,6 +55,23 @@ class InMemorySlidingWindowRateLimiter:
         for key in ordered_keys:
             self._buckets[key].append(now)
 
+    async def purge_expired_events(self, *, batch_size: int = 1000) -> int:
+        """Remove up to batch_size expired rate-limit entries across inactive buckets."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1.")
+        cutoff = self._clock() - self._window
+        deleted = 0
+        for key in list(self._buckets.keys()):
+            bucket = self._buckets[key]
+            while bucket and bucket[0] <= cutoff and deleted < batch_size:
+                bucket.popleft()
+                deleted += 1
+            if not bucket:
+                del self._buckets[key]
+            if deleted >= batch_size:
+                break
+        return deleted
+
 
 class PostgresSlidingWindowRateLimiter:
     """PostgreSQL-backed sliding-window rate limiter shared across workers/instances."""
@@ -124,3 +141,26 @@ class PostgresSlidingWindowRateLimiter:
                     )
                 )
             await uow.commit()
+
+    async def purge_expired_events(self, *, batch_size: int = 1000) -> int:
+        """Delete at most batch_size oldest expired events globally in one transaction."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1.")
+
+        cutoff = self._clock() - self._window
+        stale_ids = (
+            select(RateLimitEventModel.id)
+            .where(RateLimitEventModel.created_at <= cutoff)
+            .order_by(RateLimitEventModel.created_at.asc())
+            .limit(batch_size)
+        )
+        delete_stmt = (
+            delete(RateLimitEventModel)
+            .where(RateLimitEventModel.id.in_(stale_ids))
+            .returning(RateLimitEventModel.id)
+        )
+
+        async with self._uow_factory() as uow:
+            deleted_ids = (await uow.session.scalars(delete_stmt)).all()
+            await uow.commit()
+            return len(deleted_ids)

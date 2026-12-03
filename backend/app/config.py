@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     password_reset_token_expire_minutes: int = 30
     password_reset_rate_limit_requests: int = 5
     password_reset_rate_limit_window_seconds: int = 900
+    login_rate_limit_requests: int = 10
+    login_rate_limit_window_seconds: int = 900
 
     @field_validator("database_url")
     @classmethod

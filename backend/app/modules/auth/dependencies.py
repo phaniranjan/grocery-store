@@ -34,14 +34,37 @@ def get_auth_service(request: Request) -> AuthService:
     )
 
 
-def get_password_reset_rate_limiter(request: Request) -> RateLimiter:
-    """Build the PostgreSQL-backed sliding-window rate limiter for password-reset requests."""
+def _build_postgres_rate_limiter(
+    request: Request,
+    *,
+    max_requests: int,
+    window_seconds: int,
+) -> RateLimiter:
     session_factory = request.app.state.session_factory
-    settings = get_auth_settings(request)
     return PostgresSlidingWindowRateLimiter(
         uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+    )
+
+
+def get_password_reset_rate_limiter(request: Request) -> RateLimiter:
+    """Build the PostgreSQL-backed sliding-window rate limiter for password-reset requests."""
+    settings = get_auth_settings(request)
+    return _build_postgres_rate_limiter(
+        request,
         max_requests=settings.password_reset_rate_limit_requests,
         window_seconds=settings.password_reset_rate_limit_window_seconds,
+    )
+
+
+def get_login_rate_limiter(request: Request) -> RateLimiter:
+    """Build the PostgreSQL-backed sliding-window rate limiter for login attempts."""
+    settings = get_auth_settings(request)
+    return _build_postgres_rate_limiter(
+        request,
+        max_requests=settings.login_rate_limit_requests,
+        window_seconds=settings.login_rate_limit_window_seconds,
     )
 
 

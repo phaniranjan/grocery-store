@@ -369,3 +369,51 @@ async def test_register_explicitly_rolls_back_once_on_integrity_error_race() -> 
     assert uow_log[0].committed is False
     assert uow_log[0].rolled_back is True
     assert uow_log[0].rollback_count == 1
+
+
+@pytest.mark.unit
+async def test_auth_service_caches_dummy_hash_across_instances_while_verifying_unknown_users() -> (
+    None
+):
+    class _SpyHasher(PasswordHasher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hash_calls = 0
+            self.verify_calls = 0
+
+        def hash_password(self, plain_password: str) -> str:
+            self.hash_calls += 1
+            return super().hash_password(plain_password)
+
+        def verify_password(self, plain_password: str, password_hash: str) -> bool:
+            self.verify_calls += 1
+            return super().verify_password(plain_password, password_hash)
+
+    store = InMemoryAuthStore()
+    spy_hasher = _SpyHasher()
+    settings = Settings(app_env="test")
+
+    for _ in range(5):
+        AuthService(
+            uow_factory=FakeUnitOfWork,  # type: ignore[arg-type]
+            settings=settings,
+            password_hasher=spy_hasher,
+            auth_repo_factory=lambda _s: FakeAuthRepository(store),
+            customer_repo_factory=lambda _s: FakeCustomerProfileRepository(store),
+        )
+
+    assert spy_hasher.hash_calls == 0
+
+    service = AuthService(
+        uow_factory=FakeUnitOfWork,  # type: ignore[arg-type]
+        settings=settings,
+        password_hasher=spy_hasher,
+        auth_repo_factory=lambda _s: FakeAuthRepository(store),
+        customer_repo_factory=lambda _s: FakeCustomerProfileRepository(store),
+    )
+    with pytest.raises(AuthenticationError) as exc_info:
+        await service.login(LoginRequest(email="missing@dublin.ie", password="SomePassword123!"))
+
+    assert exc_info.value.code == "INVALID_CREDENTIALS"
+    assert spy_hasher.hash_calls == 0
+    assert spy_hasher.verify_calls == 1

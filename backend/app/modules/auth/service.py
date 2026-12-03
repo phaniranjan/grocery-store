@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -41,6 +42,12 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+@lru_cache(maxsize=1)
+def _get_default_dummy_hash() -> str:
+    """Compute one process-wide Argon2id hash for constant-work unknown-email login checks."""
+    return PasswordHasher().hash_password("timing-constant-dummy-secret")
+
+
 def _to_user_response(user: UserModel) -> AuthenticatedUserResponse:
     return AuthenticatedUserResponse(
         id=user.id,
@@ -75,7 +82,6 @@ class AuthService:
         self._customer_repo_factory = customer_repo_factory
         self._outbox_repo_factory = outbox_repo_factory
         self._clock = clock
-        self._dummy_hash = self._password_hasher.hash_password("timing-constant-dummy-secret")
 
     async def _issue_tokens_for_user(
         self,
@@ -172,7 +178,7 @@ class AuthService:
 
             if user is None:
                 # Execute dummy Argon2 verification to minimize email-enumeration timing signals.
-                self._password_hasher.verify_password(payload.password, self._dummy_hash)
+                self._password_hasher.verify_password(payload.password, _get_default_dummy_hash())
                 raise AuthenticationError(
                     "Invalid email or password.",
                     code="INVALID_CREDENTIALS",

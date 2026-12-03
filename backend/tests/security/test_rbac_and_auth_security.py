@@ -2,6 +2,7 @@ import asyncio
 import subprocess
 import sys
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ from app.modules.auth.dependencies import (
     require_picker_staff,
     require_store_manager,
 )
+from app.modules.auth.maintenance import purge_stale_rate_limit_events
 from app.modules.auth.models import PasswordResetTokenModel
 from app.modules.auth.rate_limiter import PostgresSlidingWindowRateLimiter
 from app.modules.auth.repository import SqlAlchemyAuthRepository
@@ -488,5 +490,116 @@ async def test_postgres_rate_limiter_concurrent_atomic_check_and_no_partial_cons
             assert r2.status_code == 202
             assert r3.status_code == 429
             assert r3.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_login_rate_limiter_throttles_across_postgres_instances(
+    migrated_db: Settings,
+) -> None:
+    limited_settings = Settings(
+        app_env=migrated_db.app_env,
+        database_url=migrated_db.database_url,
+        login_rate_limit_requests=2,
+        login_rate_limit_window_seconds=900,
+    )
+    app1 = create_app(limited_settings)
+    app2 = create_app(limited_settings)
+
+    async with (
+        app1.router.lifespan_context(app1),
+        app2.router.lifespan_context(app2),
+        AsyncClient(transport=ASGITransport(app=app1), base_url="http://testserver") as c1,
+        AsyncClient(transport=ASGITransport(app=app2), base_url="http://testserver") as c2,
+    ):
+        r1 = await c1.post(
+            "/api/v1/auth/login",
+            json={"email": "login-throttle-a@example.ie", "password": "BadPassword123!"},
+        )
+        r2 = await c2.post(
+            "/api/v1/auth/login",
+            json={"email": "login-throttle-b@example.ie", "password": "BadPassword123!"},
+        )
+        r3 = await c1.post(
+            "/api/v1/auth/login",
+            json={"email": "login-throttle-c@example.ie", "password": "BadPassword123!"},
+        )
+        assert r1.status_code == 401
+        assert r2.status_code == 401
+        assert r3.status_code == 429
+        assert r3.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+
+        # Verify password-reset quota uses an independent key prefix
+        reset_resp = await c1.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "login-throttle-a@example.ie"},
+        )
+        assert reset_resp.status_code == 202
+
+
+@pytest.mark.integration
+async def test_rate_limit_maintenance_purges_stale_events_in_bounded_batches_in_postgres(
+    migrated_db: Settings,
+) -> None:
+    engine = create_db_engine(migrated_db)
+    session_factory = create_session_factory(engine)
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    stale_ts = now - timedelta(hours=2)
+    active_ts = now - timedelta(minutes=1)
+
+    try:
+        async with engine.begin() as conn:
+            for idx in range(5):
+                await conn.execute(
+                    text(
+                        "INSERT INTO rate_limit_events (id, bucket_key, created_at) "
+                        "VALUES (:id, :key, :created_at)"
+                    ),
+                    {
+                        "id": uuid4(),
+                        "key": f"login:ip:stale-{idx}",
+                        "created_at": stale_ts + timedelta(seconds=idx),
+                    },
+                )
+            for idx in range(2):
+                await conn.execute(
+                    text(
+                        "INSERT INTO rate_limit_events (id, bucket_key, created_at) "
+                        "VALUES (:id, :key, :created_at)"
+                    ),
+                    {
+                        "id": uuid4(),
+                        "key": f"pw_reset:email:active-{idx}@example.ie",
+                        "created_at": active_ts,
+                    },
+                )
+
+        limiter = PostgresSlidingWindowRateLimiter(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            max_requests=5,
+            window_seconds=900,
+            clock=lambda: now,
+        )
+        first_batch_deleted = await limiter.purge_expired_events(batch_size=2)
+        assert first_batch_deleted == 2
+
+        remaining_deleted = await purge_stale_rate_limit_events(
+            session_factory=session_factory,
+            settings=migrated_db,
+            batch_size=2,
+            max_batches=10,
+            clock=lambda: now,
+        )
+        assert remaining_deleted == 3
+
+        async with engine.connect() as conn:
+            total_rows = await conn.scalar(text("SELECT COUNT(*) FROM rate_limit_events"))
+            stale_rows = await conn.scalar(
+                text("SELECT COUNT(*) FROM rate_limit_events WHERE created_at <= :cutoff"),
+                {"cutoff": now - timedelta(minutes=15)},
+            )
+            assert total_rows == 2
+            assert stale_rows == 0
     finally:
         await engine.dispose()
