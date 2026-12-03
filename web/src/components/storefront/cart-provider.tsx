@@ -1,0 +1,584 @@
+"use client";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  GUEST_CART_STORAGE_KEY,
+  clearGuestCartEntries,
+  formatMilliQty,
+  hydrateGuestCartFromProducts,
+  parseMilliQty,
+  readGuestCartEntries,
+  validateCartQuantityInput,
+  writeGuestCartEntries,
+} from "@/lib/cart/guest-cart";
+import type {
+  CartMergeNoticeResponse,
+  CartMergeResponse,
+  CartResponse,
+  CustomerRegisterRequest,
+  CustomerSessionMeResponse,
+  GuestCartEntry,
+  SubstitutionPreference,
+} from "@/lib/cart/types";
+import type { PricingUnit, StorefrontProduct } from "@/lib/catalogue/types";
+
+export interface CartActionResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface StorefrontCartContextValue {
+  isLoading: boolean;
+  isMutating: boolean;
+  authStatus: "loading" | "authenticated" | "guest";
+  customer: CustomerSessionMeResponse | null;
+  cart: CartResponse | null;
+  itemCount: number;
+  mergeNotices: CartMergeNoticeResponse[];
+  errorMessage: string | null;
+  refreshCart: () => Promise<void>;
+  addItem: (
+    product: StorefrontProduct,
+    quantity: string,
+    substitutionPref?: SubstitutionPreference,
+  ) => Promise<CartActionResult>;
+  updateItem: (
+    productId: string,
+    updates: { quantity?: string; substitution_pref?: SubstitutionPreference },
+    options?: { pricingUnit?: PricingUnit; product?: StorefrontProduct },
+  ) => Promise<CartActionResult>;
+  removeItem: (productId: string) => Promise<CartActionResult>;
+  clearCart: () => Promise<CartActionResult>;
+  loginCustomer: (email: string, password: string) => Promise<CartActionResult>;
+  registerCustomer: (payload: CustomerRegisterRequest) => Promise<CartActionResult>;
+  logoutCustomer: () => Promise<CartActionResult>;
+  dismissMergeNotices: () => void;
+}
+
+const StorefrontCartContext = createContext<StorefrontCartContextValue | null>(null);
+
+async function parseErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await response.json()) as { error?: { message?: string } };
+    if (payload.error?.message) {
+      return payload.error.message;
+    }
+  } catch {
+    // Keep fallback error message
+  }
+  return fallback;
+}
+
+async function hydrateGuestCartFromApi(entries: GuestCartEntry[]): Promise<CartResponse> {
+  if (entries.length === 0) {
+    return hydrateGuestCartFromProducts([], new Map());
+  }
+
+  const productMap = new Map<string, StorefrontProduct>();
+  await Promise.all(
+    entries.map(async (entry) => {
+      try {
+        const resp = await fetch(`/api/catalogue/products/${entry.product_id}`, {
+          method: "GET",
+          cache: "no-store",
+        });
+        if (resp.ok) {
+          const product = (await resp.json()) as StorefrontProduct;
+          productMap.set(product.id, product);
+        }
+      } catch {
+        // Skip unreachable product cleanly
+      }
+    }),
+  );
+
+  return hydrateGuestCartFromProducts(entries, productMap);
+}
+
+export function StorefrontCartProvider({ children }: { children: ReactNode }) {
+  const [isLoading, setIsLoading] = useState(true);
+  const [isMutating, setIsMutating] = useState(false);
+  const [authStatus, setAuthStatus] = useState<"loading" | "authenticated" | "guest">("loading");
+  const [customer, setCustomer] = useState<CustomerSessionMeResponse | null>(null);
+  const [cart, setCart] = useState<CartResponse | null>(null);
+  const [mergeNotices, setMergeNotices] = useState<CartMergeNoticeResponse[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const authStatusRef = useRef(authStatus);
+  authStatusRef.current = authStatus;
+
+  const refreshCart = useCallback(async () => {
+    setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const meResp = await fetch("/api/customer/auth/me", {
+        method: "GET",
+        cache: "no-store",
+      });
+      if (meResp.ok) {
+        const meData = (await meResp.json()) as CustomerSessionMeResponse;
+        if (meData.authenticated && meData.user) {
+          setAuthStatus("authenticated");
+          setCustomer(meData);
+          const cartResp = await fetch("/api/cart", {
+            method: "GET",
+            cache: "no-store",
+          });
+          if (!cartResp.ok) {
+            setErrorMessage(
+              await parseErrorMessage(cartResp, "Unable to load your saved cart right now."),
+            );
+            return;
+          }
+          const cartData = (await cartResp.json()) as CartResponse;
+          setCart(cartData);
+          return;
+        }
+      }
+
+      setAuthStatus("guest");
+      setCustomer(null);
+      const guestEntries = readGuestCartEntries();
+      const hydrated = await hydrateGuestCartFromApi(guestEntries);
+      setCart(hydrated);
+    } catch {
+      setAuthStatus("guest");
+      setCustomer(null);
+      setErrorMessage("Network error while loading shopping cart.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCart();
+  }, [refreshCart]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === GUEST_CART_STORAGE_KEY && authStatusRef.current === "guest") {
+        void refreshCart();
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [refreshCart]);
+
+  const addItem = useCallback(
+    async (
+      product: StorefrontProduct,
+      quantity: string,
+      substitutionPref?: SubstitutionPreference,
+    ): Promise<CartActionResult> => {
+      const validated = validateCartQuantityInput(quantity, product.pricing_unit);
+      if (!validated.ok) {
+        return { ok: false, error: validated.message };
+      }
+
+      setIsMutating(true);
+      setErrorMessage(null);
+
+      try {
+        if (authStatusRef.current === "authenticated") {
+          const resp = await fetch("/api/cart/items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              product_id: product.id,
+              quantity: validated.normalized,
+              ...(substitutionPref ? { substitution_pref: substitutionPref } : {}),
+            }),
+          });
+          if (!resp.ok) {
+            const msg = await parseErrorMessage(resp, "Unable to add item to cart.");
+            return { ok: false, error: msg };
+          }
+          const nextCart = (await resp.json()) as CartResponse;
+          setCart(nextCart);
+          return { ok: true };
+        }
+
+        const availableMilli = parseMilliQty(product.available_qty) ?? 0n;
+        if (!product.is_active) {
+          return { ok: false, error: "This product is currently unavailable." };
+        }
+        if (!product.in_stock || availableMilli <= 0n) {
+          return { ok: false, error: `${product.name} is currently out of stock.` };
+        }
+
+        const entries = readGuestCartEntries();
+        const existingIdx = entries.findIndex((item) => item.product_id === product.id);
+        const existingEntry = existingIdx >= 0 ? entries[existingIdx] : undefined;
+        const existingMilli = existingEntry
+          ? (parseMilliQty(existingEntry.quantity) ?? 0n)
+          : 0n;
+        const nextMilli = existingMilli + validated.milli;
+        if (nextMilli > availableMilli) {
+          return {
+            ok: false,
+            error: `Only ${product.available_qty} of ${product.name} available in stock.`,
+          };
+        }
+
+        const nextEntry: GuestCartEntry = {
+          product_id: product.id,
+          quantity: formatMilliQty(nextMilli),
+          substitution_pref:
+            substitutionPref ?? existingEntry?.substitution_pref ?? "ALLOW_SIMILAR",
+          unit_price_snapshot_eur: product.unit_price_incl_vat,
+          deposit_snapshot_eur: product.deposit_amount_eur,
+          tax_rate_snapshot: product.tax_category.rate,
+        };
+
+        const nextEntries = [...entries];
+        if (existingIdx >= 0) {
+          nextEntries[existingIdx] = nextEntry;
+        } else {
+          nextEntries.push(nextEntry);
+        }
+        writeGuestCartEntries(nextEntries);
+        const hydrated = await hydrateGuestCartFromApi(nextEntries);
+        setCart(hydrated);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "Network error while updating cart." };
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [],
+  );
+
+  const updateItem = useCallback(
+    async (
+      productId: string,
+      updates: { quantity?: string; substitution_pref?: SubstitutionPreference },
+      options?: { pricingUnit?: PricingUnit; product?: StorefrontProduct },
+    ): Promise<CartActionResult> => {
+      let normalizedQty: string | undefined;
+      let nextMilli: bigint | undefined;
+
+      if (updates.quantity !== undefined) {
+        const unit = options?.pricingUnit ?? "KG";
+        const validated = validateCartQuantityInput(updates.quantity, unit);
+        if (!validated.ok) {
+          return { ok: false, error: validated.message };
+        }
+        normalizedQty = validated.normalized;
+        nextMilli = validated.milli;
+      }
+
+      setIsMutating(true);
+      setErrorMessage(null);
+      try {
+        if (authStatusRef.current === "authenticated") {
+          const resp = await fetch(`/api/cart/items/${productId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...(normalizedQty !== undefined ? { quantity: normalizedQty } : {}),
+              ...(updates.substitution_pref !== undefined
+                ? { substitution_pref: updates.substitution_pref }
+                : {}),
+            }),
+          });
+          if (!resp.ok) {
+            const msg = await parseErrorMessage(resp, "Unable to update cart item.");
+            return { ok: false, error: msg };
+          }
+          const nextCart = (await resp.json()) as CartResponse;
+          setCart(nextCart);
+          return { ok: true };
+        }
+
+        const entries = readGuestCartEntries();
+        const idx = entries.findIndex((item) => item.product_id === productId);
+        const existing = idx >= 0 ? entries[idx] : undefined;
+        if (!existing) {
+          return { ok: false, error: "Cart item not found." };
+        }
+
+        let liveProduct = options?.product;
+        if (normalizedQty !== undefined && !liveProduct) {
+          const prodResp = await fetch(`/api/catalogue/products/${productId}`, {
+            method: "GET",
+            cache: "no-store",
+          });
+          if (prodResp.ok) {
+            liveProduct = (await prodResp.json()) as StorefrontProduct;
+          }
+        }
+
+        if (normalizedQty !== undefined && liveProduct && nextMilli !== undefined) {
+          const availableMilli = parseMilliQty(liveProduct.available_qty) ?? 0n;
+          if (!liveProduct.is_active) {
+            return { ok: false, error: "This product is currently unavailable." };
+          }
+          if (availableMilli <= 0n) {
+            return { ok: false, error: `${liveProduct.name} is currently out of stock.` };
+          }
+          if (nextMilli > availableMilli) {
+            return {
+              ok: false,
+              error: `Only ${liveProduct.available_qty} of ${liveProduct.name} available in stock.`,
+            };
+          }
+        }
+
+        const nextEntry: GuestCartEntry = {
+          ...existing,
+          ...(normalizedQty !== undefined ? { quantity: normalizedQty } : {}),
+          ...(updates.substitution_pref !== undefined
+            ? { substitution_pref: updates.substitution_pref }
+            : {}),
+          // Changing quantity refreshes snapshots to acknowledge live pricing; substitution-only keeps prior snapshot.
+          ...(normalizedQty !== undefined && liveProduct
+            ? {
+                unit_price_snapshot_eur: liveProduct.unit_price_incl_vat,
+                deposit_snapshot_eur: liveProduct.deposit_amount_eur,
+                tax_rate_snapshot: liveProduct.tax_category.rate,
+              }
+            : {}),
+        };
+
+        const nextEntries = [...entries];
+        nextEntries[idx] = nextEntry;
+        writeGuestCartEntries(nextEntries);
+        const hydrated = await hydrateGuestCartFromApi(nextEntries);
+        setCart(hydrated);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "Network error while updating cart item." };
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [],
+  );
+
+  const removeItem = useCallback(async (productId: string): Promise<CartActionResult> => {
+    setIsMutating(true);
+    setErrorMessage(null);
+    try {
+      if (authStatusRef.current === "authenticated") {
+        const resp = await fetch(`/api/cart/items/${productId}`, {
+          method: "DELETE",
+        });
+        if (!resp.ok) {
+          return { ok: false, error: await parseErrorMessage(resp, "Unable to remove item.") };
+        }
+        setCart((await resp.json()) as CartResponse);
+        return { ok: true };
+      }
+
+      const nextEntries = readGuestCartEntries().filter((item) => item.product_id !== productId);
+      writeGuestCartEntries(nextEntries);
+      setCart(await hydrateGuestCartFromApi(nextEntries));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error while removing item." };
+    } finally {
+      setIsMutating(false);
+    }
+  }, []);
+
+  const clearCart = useCallback(async (): Promise<CartActionResult> => {
+    setIsMutating(true);
+    setErrorMessage(null);
+    try {
+      if (authStatusRef.current === "authenticated") {
+        const resp = await fetch("/api/cart", { method: "DELETE" });
+        if (!resp.ok) {
+          return { ok: false, error: await parseErrorMessage(resp, "Unable to clear cart.") };
+        }
+        setCart((await resp.json()) as CartResponse);
+        return { ok: true };
+      }
+
+      clearGuestCartEntries();
+      setCart(hydrateGuestCartFromProducts([], new Map()));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error while clearing cart." };
+    } finally {
+      setIsMutating(false);
+    }
+  }, []);
+
+  const mergeGuestAfterAuth = useCallback(async () => {
+    const guestEntries = readGuestCartEntries();
+    if (guestEntries.length > 0) {
+      const mergeResp = await fetch("/api/cart/merge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: guestEntries.map((entry) => ({
+            product_id: entry.product_id,
+            quantity: entry.quantity,
+            substitution_pref: entry.substitution_pref,
+          })),
+        }),
+      });
+      if (mergeResp.ok) {
+        const merged = (await mergeResp.json()) as CartMergeResponse;
+        clearGuestCartEntries();
+        setMergeNotices(merged.notices);
+        setCart(merged.cart);
+        return;
+      }
+    }
+
+    const cartResp = await fetch("/api/cart", { method: "GET", cache: "no-store" });
+    if (cartResp.ok) {
+      setCart((await cartResp.json()) as CartResponse);
+    }
+  }, []);
+
+  const loginCustomer = useCallback(
+    async (email: string, password: string): Promise<CartActionResult> => {
+      setIsMutating(true);
+      setErrorMessage(null);
+      try {
+        const resp = await fetch("/api/customer/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            error: await parseErrorMessage(resp, "Unable to sign in right now."),
+          };
+        }
+        const me = (await resp.json()) as CustomerSessionMeResponse;
+        setAuthStatus("authenticated");
+        authStatusRef.current = "authenticated";
+        setCustomer(me);
+        await mergeGuestAfterAuth();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "Network error while signing in." };
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [mergeGuestAfterAuth],
+  );
+
+  const registerCustomer = useCallback(
+    async (payload: CustomerRegisterRequest): Promise<CartActionResult> => {
+      setIsMutating(true);
+      setErrorMessage(null);
+      try {
+        const resp = await fetch("/api/customer/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            error: await parseErrorMessage(resp, "Unable to create account right now."),
+          };
+        }
+        const me = (await resp.json()) as CustomerSessionMeResponse;
+        setAuthStatus("authenticated");
+        authStatusRef.current = "authenticated";
+        setCustomer(me);
+        await mergeGuestAfterAuth();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "Network error while creating account." };
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [mergeGuestAfterAuth],
+  );
+
+  const logoutCustomer = useCallback(async (): Promise<CartActionResult> => {
+    setIsMutating(true);
+    try {
+      const resp = await fetch("/api/customer/auth/logout", { method: "POST" });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: await parseErrorMessage(resp, "Unable to sign out right now."),
+        };
+      }
+      setAuthStatus("guest");
+      authStatusRef.current = "guest";
+      setCustomer(null);
+      setMergeNotices([]);
+      const hydrated = await hydrateGuestCartFromApi(readGuestCartEntries());
+      setCart(hydrated);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error while signing out." };
+    } finally {
+      setIsMutating(false);
+    }
+  }, []);
+
+  const dismissMergeNotices = useCallback(() => {
+    setMergeNotices([]);
+  }, []);
+
+  const itemCount = cart?.item_count ?? 0;
+
+  const value = useMemo<StorefrontCartContextValue>(
+    () => ({
+      isLoading,
+      isMutating,
+      authStatus,
+      customer,
+      cart,
+      itemCount,
+      mergeNotices,
+      errorMessage,
+      refreshCart,
+      addItem,
+      updateItem,
+      removeItem,
+      clearCart,
+      loginCustomer,
+      registerCustomer,
+      logoutCustomer,
+      dismissMergeNotices,
+    }),
+    [
+      addItem,
+      authStatus,
+      cart,
+      clearCart,
+      customer,
+      dismissMergeNotices,
+      errorMessage,
+      isLoading,
+      isMutating,
+      itemCount,
+      loginCustomer,
+      logoutCustomer,
+      mergeNotices,
+      refreshCart,
+      registerCustomer,
+      removeItem,
+      updateItem,
+    ],
+  );
+
+  return <StorefrontCartContext.Provider value={value}>{children}</StorefrontCartContext.Provider>;
+}
+
+export function useOptionalStorefrontCart(): StorefrontCartContextValue | null {
+  return useContext(StorefrontCartContext);
+}

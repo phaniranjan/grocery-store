@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { AddToCartControl } from "@/components/storefront/add-to-cart-control";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import {
@@ -88,10 +89,11 @@ export function ProductCard({
           </p>
         ) : null}
 
-        <div className="mt-3">
+        <div className="mt-3 space-y-2">
+          <AddToCartControl product={product} variant="card" />
           <Link
             href={`/products/${product.id}`}
-            className="inline-flex min-h-10 w-full items-center justify-center rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+            className="inline-flex min-h-9 w-full items-center justify-center rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
           >
             View details
           </Link>
