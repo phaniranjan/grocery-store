@@ -79,12 +79,12 @@ async def test_cart_persistence_price_snapshots_and_merge_in_postgres(
         admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
 
         # Confirm store VAT configuration
-        settings_resp = await client.put(
-            "/api/v1/admin/store-settings",
+        settings_resp = await client.patch(
+            "/api/v1/admin/settings",
             json={
                 "delivery_vat_mode": "STANDARD_23",
                 "vat_rounding_mode": "LINE_LEVEL",
-                "confirm_tax_config": True,
+                "tax_config_confirmed": True,
             },
             headers=admin_headers,
         )

@@ -63,26 +63,38 @@ def upgrade() -> None:
         ),
     )
     op.create_check_constraint(
-        "ck_cart_items_unit_price_snapshot_eur",
+        "unit_price_snapshot_eur",
         "cart_items",
         "unit_price_snapshot_eur >= 0",
     )
     op.create_check_constraint(
-        "ck_cart_items_deposit_snapshot_eur",
+        "deposit_snapshot_eur",
         "cart_items",
         "deposit_snapshot_eur >= 0",
     )
     op.create_check_constraint(
-        "ck_cart_items_tax_rate_snapshot",
+        "tax_rate_snapshot",
         "cart_items",
         "tax_rate_snapshot >= 0 AND tax_rate_snapshot <= 1",
     )
 
 
 def downgrade() -> None:
-    op.drop_constraint("ck_cart_items_tax_rate_snapshot", "cart_items", type_="check")
-    op.drop_constraint("ck_cart_items_deposit_snapshot_eur", "cart_items", type_="check")
-    op.drop_constraint("ck_cart_items_unit_price_snapshot_eur", "cart_items", type_="check")
+    op.drop_constraint(
+        op.f("ck_cart_items_tax_rate_snapshot"),
+        "cart_items",
+        type_="check",
+    )
+    op.drop_constraint(
+        op.f("ck_cart_items_deposit_snapshot_eur"),
+        "cart_items",
+        type_="check",
+    )
+    op.drop_constraint(
+        op.f("ck_cart_items_unit_price_snapshot_eur"),
+        "cart_items",
+        type_="check",
+    )
     op.drop_column("cart_items", "updated_at")
     op.drop_column("cart_items", "created_at")
     op.drop_column("cart_items", "tax_rate_snapshot")
