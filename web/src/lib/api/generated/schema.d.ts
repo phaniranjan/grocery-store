@@ -524,7 +524,10 @@ export interface components {
         };
         /** Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post */
         Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /**
