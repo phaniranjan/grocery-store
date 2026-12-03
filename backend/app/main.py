@@ -8,6 +8,8 @@ from fastapi import FastAPI, Request, Response
 from app.api.error_handlers import register_exception_handlers
 from app.api.health import router as health_router
 from app.api.v1.auth import router as auth_v1_router
+from app.api.v1.catalogue import admin_router as catalogue_admin_v1_router
+from app.api.v1.catalogue import public_router as catalogue_v1_router
 from app.api.v1.customers import router as customers_v1_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
@@ -64,6 +66,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_router)
     app.include_router(auth_v1_router)
     app.include_router(customers_v1_router)
+    app.include_router(catalogue_v1_router)
+    app.include_router(catalogue_admin_v1_router)
     return app
 
 
