@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getApiBaseUrl, resolveApiBaseUrl } from "@/lib/env";
 
 describe("env configuration", () => {
@@ -38,6 +38,30 @@ describe("env configuration", () => {
         delete process.env.NEXT_PUBLIC_API_BASE_URL;
       } else {
         process.env.NEXT_PUBLIC_API_BASE_URL = prev;
+      }
+    }
+  });
+
+  it("fails explicitly when NODE_ENV is production without NEXT_PUBLIC_APP_ENV or API URL", () => {
+    const prevApiUrl = process.env.NEXT_PUBLIC_API_BASE_URL;
+    const prevAppEnv = process.env.NEXT_PUBLIC_APP_ENV;
+    delete process.env.NEXT_PUBLIC_API_BASE_URL;
+    delete process.env.NEXT_PUBLIC_APP_ENV;
+    vi.stubEnv("NODE_ENV", "production");
+
+    try {
+      expect(() => getApiBaseUrl()).toThrow(/NEXT_PUBLIC_API_BASE_URL/);
+    } finally {
+      vi.unstubAllEnvs();
+      if (prevApiUrl === undefined) {
+        delete process.env.NEXT_PUBLIC_API_BASE_URL;
+      } else {
+        process.env.NEXT_PUBLIC_API_BASE_URL = prevApiUrl;
+      }
+      if (prevAppEnv === undefined) {
+        delete process.env.NEXT_PUBLIC_APP_ENV;
+      } else {
+        process.env.NEXT_PUBLIC_APP_ENV = prevAppEnv;
       }
     }
   });
