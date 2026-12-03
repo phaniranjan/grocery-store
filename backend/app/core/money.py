@@ -91,6 +91,10 @@ def calculate_line_drs_deposit(unit_deposit_eur: Decimal, ordered_qty: Decimal) 
     _require_finite(ordered_qty, label="Ordered quantity")
     if unit_deposit_eur < ZERO_EUR or ordered_qty < Decimal("0"):
         raise ValueError("Deposit amount and ordered quantity must be non-negative.")
+    if ordered_qty != ordered_qty.quantize(Decimal("0.001")):
+        raise ValueError("Ordered quantity cannot exceed 3 decimal places.")
+    if unit_deposit_eur > ZERO_EUR and ordered_qty != ordered_qty.quantize(Decimal("1")):
+        raise ValueError("DRS deposit requires a whole-unit integer ordered quantity.")
     return quantize_eur(unit_deposit_eur * ordered_qty)
 
 

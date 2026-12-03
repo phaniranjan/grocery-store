@@ -97,6 +97,10 @@ def _to_product_response(
     )
 
 
+normalize_ip_for_inet = _normalize_ip_for_inet
+build_product_response = _to_product_response
+
+
 class CatalogueService:
     """Domain service managing 2-level categories and grocery product catalogue."""
 

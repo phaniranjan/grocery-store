@@ -129,8 +129,18 @@ def test_extract_vat_bucket_level_sums_by_rate_before_rounding() -> None:
 @pytest.mark.unit
 def test_calculate_line_drs_deposit_computes_extended_line_amount() -> None:
     assert calculate_line_drs_deposit(Decimal("0.15"), Decimal("6")) == Decimal("0.90")
+    assert calculate_line_drs_deposit(Decimal("0.15"), Decimal("6.000")) == Decimal("0.90")
     assert calculate_line_drs_deposit(Decimal("0.25"), Decimal("2")) == Decimal("0.50")
     assert calculate_line_drs_deposit(Decimal("0.00"), Decimal("3")) == Decimal("0.00")
+
+    with pytest.raises(ValueError, match="whole-unit integer"):
+        calculate_line_drs_deposit(Decimal("0.15"), Decimal("1.005"))
+
+    with pytest.raises(ValueError, match="whole-unit integer"):
+        calculate_line_drs_deposit(Decimal("0.15"), Decimal("1.50"))
+
+    with pytest.raises(ValueError, match="3 decimal places"):
+        calculate_line_drs_deposit(Decimal("0.00"), Decimal("1.0005"))
 
 
 @pytest.mark.unit
