@@ -14,6 +14,7 @@ from app.modules.cart.schemas import (
     CartResponse,
 )
 from app.modules.cart.service import CartService
+from app.modules.promotions.schemas import CartPromoApplyRequest
 
 router = APIRouter(prefix="/api/v1/cart", tags=["cart"])
 
@@ -99,3 +100,30 @@ async def merge_guest_cart(
     cart_service: Annotated[CartService, Depends(get_cart_service)],
 ) -> CartMergeResponse:
     return await cart_service.merge_guest_items(current_user.id, payload)
+
+
+@router.post(
+    "/promo",
+    response_model=CartResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Validate and apply a promotional discount code to the customer cart",
+)
+async def apply_cart_promo(
+    payload: CartPromoApplyRequest,
+    current_user: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
+    cart_service: Annotated[CartService, Depends(get_cart_service)],
+) -> CartResponse:
+    return await cart_service.apply_promo(current_user.id, payload.code)
+
+
+@router.delete(
+    "/promo",
+    response_model=CartResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Remove any applied promotional code from the customer cart",
+)
+async def remove_cart_promo(
+    current_user: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
+    cart_service: Annotated[CartService, Depends(get_cart_service)],
+) -> CartResponse:
+    return await cart_service.remove_promo(current_user.id)

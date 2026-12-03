@@ -316,6 +316,7 @@ describe("Storefront cart UI flows", () => {
           insufficient_stock: false,
           warnings: [],
           line_subtotal_incl_vat: "3.69",
+          discount_allocated: "0.00",
           line_deposit_total: "0.45",
           line_vat_amount: "0.69",
           line_total_incl_vat: "4.14",
@@ -327,6 +328,7 @@ describe("Storefront cart UI flows", () => {
       has_price_changes: false,
       has_stock_issues: false,
       subtotal_incl_vat: "3.69",
+      discount_amount: "0.00",
       deposit_total: "0.45",
       vat_total: "0.69",
       vat_buckets: [
@@ -454,6 +456,7 @@ describe("Storefront cart UI flows", () => {
       has_price_changes: false,
       has_stock_issues: false,
       subtotal_incl_vat: "0.00",
+      discount_amount: "0.00",
       deposit_total: "0.00",
       vat_total: "0.00",
       vat_buckets: [],

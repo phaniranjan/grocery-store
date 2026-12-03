@@ -5,7 +5,12 @@ from typing import Any
 from uuid import UUID
 
 from app.core.exceptions import InsufficientStockError, NotFoundError, ValidationDomainError
-from app.core.money import ZERO_EUR, calculate_line_drs_deposit, quantize_eur
+from app.core.money import (
+    ZERO_EUR,
+    allocate_proportional_discount,
+    calculate_line_drs_deposit,
+    quantize_eur,
+)
 from app.core.uow import UnitOfWork
 from app.modules.cart.models import CartItemModel, CartModel
 from app.modules.cart.repository import (
@@ -38,6 +43,8 @@ from app.modules.pricing_vat.calculator import (
     validate_line_quantity,
 )
 from app.modules.pricing_vat.models import DeliveryVatMode, VatRoundingMode
+from app.modules.promotions.calculator import evaluate_promotion_eligibility
+from app.modules.promotions.repository import PromotionRepository, SqlAlchemyPromotionRepository
 
 _ZERO_QTY = Decimal("0.000")
 _QTY_SCALE = Decimal("0.001")
@@ -77,9 +84,10 @@ def _max_sellable_qty(available_qty: Decimal, pricing_unit: PricingUnit) -> Deci
 class CartService:
     """Domain service managing persistent customer carts, live pricing, and advisory stock checks.
 
-    Stock availability checks at cart time are intentionally non-locking and advisory (carts never
-    reserve inventory or lock `inventory_items` rows); authoritative stock revalidation and
-    reservation occur at checkout under global lock ordering.
+    Stock availability and promotional eligibility checks at cart time are intentionally non-locking
+    and advisory (carts never reserve inventory or consume promotion redemptions); authoritative
+    stock reservation and promotion locking (`SELECT ... FOR UPDATE` on `promotions`) occur at
+    checkout under global lock ordering.
 
     Adding, incrementing, or changing item quantity refreshes stored price/deposit/tax snapshots
     to current live values (acknowledging current pricing), whereas changing only
@@ -91,10 +99,12 @@ class CartService:
         *,
         uow_factory: Callable[[], UnitOfWork],
         cart_repo_factory: Callable[[Any], CartRepository] = SqlAlchemyCartRepository,
+        promo_repo_factory: Callable[[Any], PromotionRepository] = SqlAlchemyPromotionRepository,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._uow_factory = uow_factory
         self._cart_repo_factory = cart_repo_factory
+        self._promo_repo_factory = promo_repo_factory
         self._clock = clock
 
     async def _require_customer_profile(
@@ -126,6 +136,7 @@ class CartService:
         self,
         repo: CartRepository,
         *,
+        session: Any = None,
         customer_id: UUID,
         cart: CartModel | None,
         rows: list[HydratedCartRow],
@@ -137,6 +148,39 @@ class CartService:
             and store_settings.vat_rounding_mode is not None
             and store_settings.delivery_vat_mode is not None
         )
+
+        line_grosses = [
+            quantize_eur(
+                quantize_eur(product.unit_price_incl_vat) * item.quantity.quantize(_QTY_SCALE)
+            )
+            for item, product, _category, _tax_category, _inv in rows
+        ]
+
+        discount_amount = ZERO_EUR
+        line_discount_allocations = [ZERO_EUR for _ in rows]
+        promo_warning_code: str | None = None
+        promo_warning: str | None = None
+        if cart is not None and cart.promo_code is not None:
+            promo_repo = self._promo_repo_factory(session)
+            promo = await promo_repo.get_promotion_by_code(cart.promo_code)
+            redemptions = (
+                await promo_repo.count_customer_redemptions(promo.id, customer_id)
+                if promo is not None
+                else 0
+            )
+            evaluation = evaluate_promotion_eligibility(
+                promo=promo,
+                requested_code=cart.promo_code,
+                line_merchandise_grosses=line_grosses,
+                customer_redemptions=redemptions,
+                now=self._clock(),
+            )
+            if evaluation.eligible:
+                discount_amount = evaluation.discount_amount
+                line_discount_allocations = evaluation.line_allocations
+            else:
+                promo_warning_code = evaluation.reason_code
+                promo_warning = evaluation.message
 
         basket_breakdown: BasketPriceBreakdown | None = None
         if tax_confirmed and rows:
@@ -169,7 +213,7 @@ class CartService:
                 try:
                     basket_breakdown = calculate_basket_pricing(
                         pricable_lines,
-                        discount_amount=ZERO_EUR,
+                        discount_amount=discount_amount,
                         delivery_fee_incl_vat=ZERO_EUR,
                         vat_rounding_mode=vat_rounding_mode,
                         delivery_vat_mode=delivery_vat_mode,
@@ -178,10 +222,16 @@ class CartService:
                 except ValidationDomainError:
                     basket_breakdown = None
 
+        if basket_breakdown is None and discount_amount > ZERO_EUR and line_grosses:
+            line_discount_allocations = allocate_proportional_discount(
+                line_grosses,
+                discount_amount,
+            )
+
         items_out: list[CartItemResponse] = []
         subtotal_incl_vat = ZERO_EUR
         deposit_total = ZERO_EUR
-        has_warnings = False
+        has_warnings = promo_warning is not None
         has_price_changes = False
         has_stock_issues = False
 
@@ -268,17 +318,19 @@ class CartService:
             if basket_breakdown is not None:
                 priced_line = basket_breakdown.lines[idx]
                 line_subtotal = priced_line.merchandise_gross_incl_vat
+                line_discount = priced_line.discount_allocated
                 line_deposit = priced_line.deposit_amount
                 line_vat: Decimal | None = priced_line.vat_amount
                 line_total = priced_line.line_total
             else:
-                line_subtotal = quantize_eur(live_price * qty)
+                line_subtotal = line_grosses[idx]
+                line_discount = line_discount_allocations[idx]
                 try:
                     line_deposit = calculate_line_drs_deposit(live_deposit, qty)
                 except ValueError:
                     line_deposit = quantize_eur(live_deposit * qty)
                 line_vat = None
-                line_total = line_subtotal + line_deposit
+                line_total = quantize_eur(line_subtotal - line_discount) + line_deposit
 
             subtotal_incl_vat += line_subtotal
             deposit_total += line_deposit
@@ -313,6 +365,7 @@ class CartService:
                     insufficient_stock=insufficient_stock,
                     warnings=warnings,
                     line_subtotal_incl_vat=line_subtotal,
+                    discount_allocated=line_discount,
                     line_deposit_total=line_deposit,
                     line_vat_amount=line_vat,
                     line_total_incl_vat=line_total,
@@ -346,10 +399,15 @@ class CartService:
             has_price_changes=has_price_changes,
             has_stock_issues=has_stock_issues,
             subtotal_incl_vat=subtotal_incl_vat,
+            discount_amount=discount_amount,
+            promo_warning_code=promo_warning_code,
+            promo_warning=promo_warning,
             deposit_total=deposit_total,
             vat_total=vat_total,
             vat_buckets=vat_buckets,
-            estimated_total_incl_vat=subtotal_incl_vat + deposit_total,
+            estimated_total_incl_vat=(
+                quantize_eur(subtotal_incl_vat - discount_amount) + deposit_total
+            ),
             tax_config_confirmed=tax_confirmed,
             updated_at=cart.updated_at if cart is not None else None,
         )
@@ -363,6 +421,7 @@ class CartService:
             rows = await repo.list_cart_items_hydrated(cart.id) if cart is not None else []
             return await self._hydrate_cart_response(
                 repo,
+                session=uow.session,
                 customer_id=profile.id,
                 cart=cart,
                 rows=rows,
@@ -455,6 +514,7 @@ class CartService:
             rows = await repo.list_cart_items_hydrated(cart.id)
             response = await self._hydrate_cart_response(
                 repo,
+                session=uow.session,
                 customer_id=profile.id,
                 cart=cart,
                 rows=rows,
@@ -533,6 +593,7 @@ class CartService:
             rows = await repo.list_cart_items_hydrated(cart.id)
             response = await self._hydrate_cart_response(
                 repo,
+                session=uow.session,
                 customer_id=profile.id,
                 cart=cart,
                 rows=rows,
@@ -559,6 +620,7 @@ class CartService:
             rows = await repo.list_cart_items_hydrated(cart.id)
             response = await self._hydrate_cart_response(
                 repo,
+                session=uow.session,
                 customer_id=profile.id,
                 cart=cart,
                 rows=rows,
@@ -575,9 +637,11 @@ class CartService:
             cart = await repo.get_cart_by_customer_id(profile.id, for_update=True)
             if cart is not None:
                 await repo.clear_cart_items(cart.id)
+                cart.promo_code = None
                 cart.updated_at = now
             response = await self._hydrate_cart_response(
                 repo,
+                session=uow.session,
                 customer_id=profile.id,
                 cart=cart,
                 rows=[],
@@ -802,9 +866,98 @@ class CartService:
             rows = await repo.list_cart_items_hydrated(cart.id)
             cart_response = await self._hydrate_cart_response(
                 repo,
+                session=uow.session,
                 customer_id=profile.id,
                 cart=cart,
                 rows=rows,
             )
             await uow.commit()
             return CartMergeResponse(cart=cart_response, notices=notices)
+
+    async def apply_promo(self, user_id: UUID, code: str) -> CartResponse:
+        """Validate and attach a promotional discount code to the customer's cart.
+
+        Promotion eligibility and usage-limit checks at cart time are advisory only and do not
+        reserve a redemption or increment `promotions.current_uses`. Checkout must lock the
+        `promotions` row with `SELECT ... FOR UPDATE`, revalidate global and per-customer limits,
+        and consume/record the redemption atomically within the order-creation transaction.
+        """
+        now = self._clock()
+        async with self._uow_factory() as uow:
+            repo = self._cart_repo_factory(uow.session)
+            profile = await self._require_customer_profile(repo, user_id)
+            cart = await repo.get_cart_by_customer_id(profile.id, for_update=True)
+            if cart is None:
+                raise ValidationDomainError(
+                    "Add eligible items to your cart before applying a promotion code.",
+                    code="PROMO_EMPTY_BASKET",
+                )
+
+            rows = await repo.list_cart_items_hydrated(cart.id)
+            line_grosses = [
+                quantize_eur(
+                    quantize_eur(product.unit_price_incl_vat) * item.quantity.quantize(_QTY_SCALE)
+                )
+                for item, product, _cat, _tax, _inv in rows
+            ]
+
+            promo_repo = self._promo_repo_factory(uow.session)
+            promo = await promo_repo.get_promotion_by_code(code)
+            if promo is None:
+                raise NotFoundError("Promotion code was not found.", code="PROMO_NOT_FOUND")
+
+            redemptions = await promo_repo.count_customer_redemptions(promo.id, profile.id)
+            evaluation = evaluate_promotion_eligibility(
+                promo=promo,
+                requested_code=code,
+                line_merchandise_grosses=line_grosses,
+                customer_redemptions=redemptions,
+                now=now,
+            )
+            if not evaluation.eligible:
+                raise ValidationDomainError(
+                    evaluation.message or "Promotion code is not eligible for this cart.",
+                    code=evaluation.reason_code or "PROMO_INELIGIBLE",
+                )
+
+            cart.promo_code = promo.code
+            cart.updated_at = now
+            response = await self._hydrate_cart_response(
+                repo,
+                session=uow.session,
+                customer_id=profile.id,
+                cart=cart,
+                rows=rows,
+            )
+            await uow.commit()
+            return response
+
+    async def remove_promo(self, user_id: UUID) -> CartResponse:
+        """Remove any promotional discount code currently attached to the customer's cart."""
+        now = self._clock()
+        async with self._uow_factory() as uow:
+            repo = self._cart_repo_factory(uow.session)
+            profile = await self._require_customer_profile(repo, user_id)
+            cart = await repo.get_cart_by_customer_id(profile.id, for_update=True)
+            if cart is None:
+                return await self._hydrate_cart_response(
+                    repo,
+                    session=uow.session,
+                    customer_id=profile.id,
+                    cart=None,
+                    rows=[],
+                )
+
+            if cart.promo_code is not None:
+                cart.promo_code = None
+                cart.updated_at = now
+            rows = await repo.list_cart_items_hydrated(cart.id)
+            response = await self._hydrate_cart_response(
+                repo,
+                session=uow.session,
+                customer_id=profile.id,
+                cart=cart,
+                rows=rows,
+            )
+            await uow.commit()
+            return response
