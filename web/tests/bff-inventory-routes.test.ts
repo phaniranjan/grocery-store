@@ -1,0 +1,322 @@
+import { describe, expect, it, vi } from "vitest";
+import { getSessionCookieName, sealSessionCookie } from "@/lib/auth/session";
+import {
+  handleInventoryAdjustPost,
+  handleInventoryBulkImportPost,
+  handleInventoryListGet,
+  handleInventoryMovementsGet,
+} from "@/lib/inventory/bff-handlers";
+
+const TEST_KEYRING = {
+  activeVersion: "v1",
+  keys: { v1: "test-web-session-secret-at-least-32-chars!!" },
+};
+
+const NOW_MS = Date.UTC(2026, 11, 3, 12, 0, 0);
+const NOW_SEC = Math.floor(NOW_MS / 1000);
+const PRODUCT_ID = "11111111-1111-1111-1111-111111111111";
+
+function makeValidCookie(accessExpOffset = 600): string {
+  return sealSessionCookie(
+    {
+      at: "access-token-1",
+      rt: "refresh-token-1",
+      exp: NOW_SEC + accessExpOffset,
+      rexp: NOW_SEC + 86400,
+    },
+    { keyring: TEST_KEYRING },
+  );
+}
+
+describe("BFF inventory handlers", () => {
+  it("returns 401 and clears cookie when unauthenticated on inventory list", async () => {
+    const response = await handleInventoryListGet(
+      new Request("http://localhost:3000/api/admin/inventory"),
+      undefined,
+      { keyring: TEST_KEYRING, isProduction: false, nowMs: NOW_MS },
+    );
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("Set-Cookie")).toContain(`${getSessionCookieName(false)}=`);
+    expect(response.headers.get("Set-Cookie")).toContain("Max-Age=0");
+  });
+
+  it("forwards inventory list filters with Bearer token and rotates expired access token", async () => {
+    const expiredAccessCookie = makeValidCookie(-10);
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      // 1. POST /api/v1/auth/refresh
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "rotated-access-2",
+            refresh_token: "rotated-refresh-2",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "22222222-2222-2222-2222-222222222222",
+              email: "manager@grocerystore.ie",
+              role: "STORE_MANAGER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      // 2. GET /api/v1/auth/me
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "22222222-2222-2222-2222-222222222222",
+            email: "manager@grocerystore.ie",
+            role: "STORE_MANAGER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      // 3. GET /api/v1/admin/inventory
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [],
+            total: 0,
+            limit: 20,
+            offset: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const response = await handleInventoryListGet(
+      new Request(
+        "http://localhost:3000/api/admin/inventory?q=milk&low_stock_only=true&limit=20&offset=0",
+      ),
+      expiredAccessCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Set-Cookie")).toContain(`${getSessionCookieName(false)}=`);
+
+    const thirdCall = fetchMock.mock.calls[2];
+    const requestedUrl =
+      thirdCall?.[0] instanceof Request ? thirdCall[0].url : String(thirdCall?.[0]);
+    expect(requestedUrl).toContain("/api/v1/admin/inventory");
+    expect(requestedUrl).toContain("q=milk");
+    expect(requestedUrl).toContain("low_stock_only=true");
+  });
+
+  it("enforces same-origin CSRF and UUID validation on inventory adjustments and preserves 409 details", async () => {
+    const cookie = makeValidCookie();
+
+    const csrfRejected = await handleInventoryAdjustPost(
+      new Request(`http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+          Host: "localhost:3000",
+        },
+        body: JSON.stringify({ reason: "RESTOCK", delta_qty: "5" }),
+      }),
+      PRODUCT_ID,
+      cookie,
+      { keyring: TEST_KEYRING, isProduction: false, nowMs: NOW_MS },
+    );
+    expect(csrfRejected.status).toBe(403);
+
+    const badUuid = await handleInventoryAdjustPost(
+      new Request("http://localhost:3000/api/admin/inventory/not-a-uuid/adjust", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+        },
+        body: JSON.stringify({ reason: "RESTOCK", delta_qty: "5" }),
+      }),
+      "not-a-uuid",
+      cookie,
+      { keyring: TEST_KEYRING, isProduction: false, nowMs: NOW_MS },
+    );
+    expect(badUuid.status).toBe(400);
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "STOCK_BELOW_RESERVED",
+            message: "Resulting on_hand_qty cannot be negative or below reserved_qty.",
+            details: [{ product_id: PRODUCT_ID, reserved_qty: "3.000" }],
+          },
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const conflictResp = await handleInventoryAdjustPost(
+      new Request(`http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+        },
+        body: JSON.stringify({ reason: "DAMAGE", delta_qty: "-5" }),
+      }),
+      PRODUCT_ID,
+      cookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(conflictResp.status).toBe(409);
+    const json = (await conflictResp.json()) as {
+      error: { code: string; details: Array<{ reserved_qty: string }> };
+    };
+    expect(json.error.code).toBe("STOCK_BELOW_RESERVED");
+    expect(json.error.details[0]?.reserved_qty).toBe("3.000");
+  });
+
+  it("validates movement reason filter and forwards GET movements", async () => {
+    const cookie = makeValidCookie();
+
+    const badReason = await handleInventoryMovementsGet(
+      new Request(
+        `http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/movements?reason=BOGUS`,
+      ),
+      PRODUCT_ID,
+      cookie,
+      { keyring: TEST_KEYRING, isProduction: false, nowMs: NOW_MS },
+    );
+    expect(badReason.status).toBe(422);
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "33333333-3333-3333-3333-333333333333",
+              product_id: PRODUCT_ID,
+              delta_qty: "5.000",
+              reason: "RESTOCK",
+              reference_id: null,
+              note: "Delivery",
+              actor_user_id: "22222222-2222-2222-2222-222222222222",
+              created_at: "2026-12-03T12:00:00Z",
+            },
+          ],
+          total: 1,
+          limit: 10,
+          offset: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const okResp = await handleInventoryMovementsGet(
+      new Request(
+        `http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/movements?reason=RESTOCK&limit=10&offset=0`,
+      ),
+      PRODUCT_ID,
+      cookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(okResp.status).toBe(200);
+    const body = (await okResp.json()) as { total: number; items: Array<{ reason: string }> };
+    expect(body.total).toBe(1);
+    expect(body.items[0]?.reason).toBe("RESTOCK");
+  });
+
+  it("enforces CSRF and CSV validation on bulk-import and forwards multipart uploads", async () => {
+    const cookie = makeValidCookie();
+
+    function makeMultipartRequest(form: FormData): Request {
+      const req = new Request("http://localhost:3000/api/admin/inventory/bulk-import", {
+        method: "POST",
+        headers: {
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+        },
+      });
+      Object.defineProperty(req, "formData", {
+        value: async () => form,
+      });
+      return req;
+    }
+
+    const emptyForm = new FormData();
+    emptyForm.append("file", new Blob([""], { type: "text/csv" }), "empty.csv");
+
+    const emptyResp = await handleInventoryBulkImportPost(
+      makeMultipartRequest(emptyForm),
+      cookie,
+      { keyring: TEST_KEYRING, isProduction: false, nowMs: NOW_MS },
+    );
+    expect(emptyResp.status).toBe(422);
+
+    const validForm = new FormData();
+    validForm.append(
+      "file",
+      new Blob(["sku,counted_qty\nMILK-1L,18\n"], { type: "text/csv" }),
+      "stock.csv",
+    );
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          batch_id: "44444444-4444-4444-4444-444444444444",
+          processed_count: 1,
+          adjusted_count: 1,
+          items: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const okResp = await handleInventoryBulkImportPost(
+      makeMultipartRequest(validForm),
+      cookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(okResp.status).toBe(200);
+    const json = (await okResp.json()) as { processed_count: number };
+    expect(json.processed_count).toBe(1);
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(init?.body).toBeInstanceOf(FormData);
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe(
+      "Bearer access-token-1",
+    );
+  });
+});

@@ -41,6 +41,18 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
           {isAdmin ? (
             <>
               <Link
+                href="/admin"
+                className="rounded-lg px-3 py-2 text-sm font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              >
+                Dashboard
+              </Link>
+              <Link
+                href="/admin/inventory"
+                className="rounded-lg px-3 py-2 text-sm font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              >
+                Inventory
+              </Link>
+              <Link
                 href="/admin/login"
                 className="rounded-lg px-3 py-2 text-sm font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
               >
