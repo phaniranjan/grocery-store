@@ -1,0 +1,451 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from types import TracebackType
+from uuid import UUID, uuid4
+
+import pytest
+from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainError
+from app.core.security import UserRole
+from app.modules.audit.models import AuditLogModel
+from app.modules.catalogue.models import PricingUnit, ProductModel
+from app.modules.inventory.models import (
+    InventoryItemModel,
+    InventoryMovementModel,
+    InventoryMovementReason,
+)
+from app.modules.inventory.schemas import InventoryAdjustmentRequest
+from app.modules.inventory.service import InventoryService
+from pydantic import ValidationError
+
+
+class _FakeUoW:
+    def __init__(self) -> None:
+        self.session: object = object()
+        self.committed = False
+        self.rolled_back = False
+
+    async def __aenter__(self) -> "_FakeUoW":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        return None
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+class _MemoryState:
+    def __init__(self, now: datetime) -> None:
+        self.products: dict[UUID, ProductModel] = {}
+        self.inventory: dict[UUID, InventoryItemModel] = {}
+        self.movements: list[InventoryMovementModel] = []
+        self.audit_logs: list[AuditLogModel] = []
+        self.locked_order_calls: list[list[UUID]] = []
+        self.now = now
+
+
+class _MemoryInventoryRepo:
+    def __init__(self, state: _MemoryState) -> None:
+        self._state = state
+
+    async def list_inventory_items(
+        self,
+        *,
+        q: str | None,
+        low_stock_only: bool,
+        out_of_stock_only: bool,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[tuple[InventoryItemModel, ProductModel]], int]:
+        rows: list[tuple[InventoryItemModel, ProductModel]] = []
+        needle = q.strip().lower() if q else ""
+        for product_id, inv in self._state.inventory.items():
+            product = self._state.products[product_id]
+            available = max(Decimal("0.000"), inv.on_hand_qty - inv.reserved_qty)
+            if needle and (
+                needle not in product.sku.lower()
+                and needle not in product.name.lower()
+                and needle not in (product.barcode or "").lower()
+            ):
+                continue
+            if low_stock_only and available > inv.low_stock_threshold:
+                continue
+            if out_of_stock_only and available > Decimal("0.000"):
+                continue
+            rows.append((inv, product))
+        rows.sort(key=lambda pair: (pair[1].name, pair[1].sku))
+        total = len(rows)
+        return rows[offset : offset + limit], total
+
+    async def get_inventory_with_product(
+        self,
+        product_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> tuple[InventoryItemModel, ProductModel] | None:
+        _ = for_update
+        inv = self._state.inventory.get(product_id)
+        product = self._state.products.get(product_id)
+        if inv is None or product is None:
+            return None
+        return inv, product
+
+    async def get_products_by_skus(self, skus: list[str]) -> dict[str, ProductModel]:
+        wanted = set(skus)
+        return {
+            product.sku: product
+            for product in self._state.products.values()
+            if product.sku in wanted
+        }
+
+    async def lock_inventory_items_ordered(
+        self,
+        product_ids: list[UUID],
+    ) -> dict[UUID, InventoryItemModel]:
+        ordered = sorted(set(product_ids))
+        self._state.locked_order_calls.append(ordered)
+        return {pid: self._state.inventory[pid] for pid in ordered if pid in self._state.inventory}
+
+    async def add_movement(self, movement: InventoryMovementModel) -> InventoryMovementModel:
+        self._state.movements.append(movement)
+        return movement
+
+    async def list_movements(
+        self,
+        product_id: UUID,
+        *,
+        reason: InventoryMovementReason | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[InventoryMovementModel], int]:
+        rows = [
+            m
+            for m in self._state.movements
+            if m.product_id == product_id and (reason is None or m.reason == reason.value)
+        ]
+        rows.sort(key=lambda m: (m.created_at, str(m.id)), reverse=True)
+        return rows[offset : offset + limit], len(rows)
+
+
+class _MemoryAuditRepo:
+    def __init__(self, state: _MemoryState) -> None:
+        self._state = state
+
+    async def add_entry(self, entry: AuditLogModel) -> AuditLogModel:
+        self._state.audit_logs.append(entry)
+        return entry
+
+
+def _seed_product(
+    state: _MemoryState,
+    *,
+    sku: str,
+    name: str,
+    pricing_unit: PricingUnit = PricingUnit.UNIT,
+    on_hand: Decimal = Decimal("10.000"),
+    reserved: Decimal = Decimal("2.000"),
+    threshold: Decimal = Decimal("5.000"),
+) -> ProductModel:
+    product = ProductModel(
+        id=uuid4(),
+        category_id=uuid4(),
+        tax_category_id=uuid4(),
+        sku=sku,
+        barcode="539000100001",
+        name=name,
+        slug=sku.lower(),
+        brand="Glen",
+        description=None,
+        pricing_unit=pricing_unit.value,
+        unit_display_label="1 pack" if pricing_unit == PricingUnit.UNIT else "1 kg",
+        estimated_weight_grams=1000 if pricing_unit == PricingUnit.KG else None,
+        unit_price_incl_vat=Decimal("3.50"),
+        compare_at_price=None,
+        deposit_amount_eur=Decimal("0.00"),
+        allergens=[],
+        dietary_tags=[],
+        image_url=None,
+        is_age_restricted=False,
+        is_active=True,
+        created_at=state.now,
+        updated_at=state.now,
+    )
+    inv = InventoryItemModel(
+        product_id=product.id,
+        on_hand_qty=on_hand,
+        reserved_qty=reserved,
+        low_stock_threshold=threshold,
+        version=1,
+        updated_at=state.now,
+    )
+    state.products[product.id] = product
+    state.inventory[product.id] = inv
+    return product
+
+
+def _build_service(state: _MemoryState) -> InventoryService:
+    def _tick() -> datetime:
+        state.now = state.now + timedelta(seconds=1)
+        return state.now
+
+    return InventoryService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        inventory_repo_factory=lambda _s: _MemoryInventoryRepo(state),
+        audit_repo_factory=lambda _s: _MemoryAuditRepo(state),
+        clock=_tick,
+    )
+
+
+@pytest.mark.unit
+def test_inventory_adjustment_schema_validation_rejects_floats_and_invalid_combinations() -> None:
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.RESTOCK,
+            delta_qty=5.0,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.STOCK_TAKE,
+            delta_qty=Decimal("1"),
+            counted_qty=Decimal("11"),
+        )
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.RESTOCK,
+            counted_qty=Decimal("10"),
+        )
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.ORDER_COMMIT, delta_qty=Decimal("1")
+        )
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest()
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.RESTOCK, delta_qty=Decimal("1.0005")
+        )
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(reason=InventoryMovementReason.RESTOCK, delta_qty=Decimal("-2"))
+
+    with pytest.raises(ValidationError):
+        InventoryAdjustmentRequest(reason=InventoryMovementReason.DAMAGE, delta_qty=Decimal("2"))
+
+
+@pytest.mark.unit
+async def test_inventory_listing_adjustments_thresholds_and_movement_history() -> None:
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=UTC)
+    state = _MemoryState(now=now)
+    apples = _seed_product(
+        state,
+        sku="APPLES-KG",
+        name="Irish Apples",
+        pricing_unit=PricingUnit.KG,
+        on_hand=Decimal("6.000"),
+        reserved=Decimal("2.000"),
+        threshold=Decimal("5.000"),
+    )
+    milk = _seed_product(
+        state,
+        sku="MILK-1L",
+        name="Whole Milk 1L",
+        pricing_unit=PricingUnit.UNIT,
+        on_hand=Decimal("20.000"),
+        reserved=Decimal("0.000"),
+        threshold=Decimal("5.000"),
+    )
+    service = _build_service(state)
+    mgr_id = uuid4()
+
+    # low_stock_only matches apples (available 4.000 <= 5.000), excludes milk (20.000 > 5.000)
+    low_stock = await service.list_inventory(low_stock_only=True)
+    assert low_stock.total == 1
+    assert low_stock.items[0].product_id == apples.id
+    assert low_stock.items[0].available_qty == Decimal("4.000")
+    assert low_stock.items[0].low_stock is True
+    assert low_stock.items[0].in_stock is True
+
+    # Fractional qty forbidden on UNIT-priced milk
+    with pytest.raises(ValidationDomainError, match="whole-number"):
+        await service.adjust_inventory(
+            milk.id,
+            InventoryAdjustmentRequest(
+                reason=InventoryMovementReason.RESTOCK,
+                delta_qty=Decimal("2.500"),
+            ),
+            actor_user_id=mgr_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address="127.0.0.1",
+            request_id="req-1",
+        )
+
+    # Excessive scale (>3 decimals) forbidden in service layer without silent rounding
+    with pytest.raises(ValidationDomainError, match="Numeric\\(10, 3\\)"):
+        await service.adjust_inventory(
+            apples.id,
+            InventoryAdjustmentRequest.model_construct(
+                reason=InventoryMovementReason.RESTOCK,
+                delta_qty=Decimal("1.0005"),
+                counted_qty=None,
+                low_stock_threshold=None,
+                note=None,
+            ),
+            actor_user_id=mgr_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="req-2",
+        )
+
+    # Cannot reduce on_hand_qty below reserved_qty (reserved = 2.000 on apples)
+    with pytest.raises(ConflictError, match="reserved"):
+        await service.adjust_inventory(
+            apples.id,
+            InventoryAdjustmentRequest(
+                reason=InventoryMovementReason.DAMAGE,
+                delta_qty=Decimal("-4.500"),
+            ),
+            actor_user_id=mgr_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="req-5",
+        )
+
+    # Valid KG fractional restock + threshold update
+    restock = await service.adjust_inventory(
+        apples.id,
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.RESTOCK,
+            delta_qty=Decimal("4.250"),
+            low_stock_threshold=Decimal("3.000"),
+            note="Morning farm delivery",
+        ),
+        actor_user_id=mgr_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address="127.0.0.1",
+        request_id="req-6",
+    )
+    assert restock.item.on_hand_qty == Decimal("10.250")
+    assert restock.item.available_qty == Decimal("8.250")
+    assert restock.item.low_stock is False
+    assert restock.item.version == 2
+    assert restock.movement is not None
+    assert restock.movement.delta_qty == Decimal("4.250")
+
+    # STOCK_TAKE using counted_qty
+    stock_take = await service.adjust_inventory(
+        apples.id,
+        InventoryAdjustmentRequest(
+            reason=InventoryMovementReason.STOCK_TAKE,
+            counted_qty=Decimal("9.500"),
+            note="Evening recount",
+        ),
+        actor_user_id=mgr_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id="req-7",
+    )
+    assert stock_take.item.on_hand_qty == Decimal("9.500")
+    assert stock_take.movement is not None
+    assert stock_take.movement.delta_qty == Decimal("-0.750")
+
+    # Movement history returned reverse chronologically
+    movements = await service.list_movements(apples.id, limit=10, offset=0)
+    assert movements.total == 2
+    assert [m.reason for m in movements.items] == [
+        InventoryMovementReason.STOCK_TAKE,
+        InventoryMovementReason.RESTOCK,
+    ]
+
+    with pytest.raises(NotFoundError):
+        await service.list_movements(uuid4(), limit=10, offset=0)
+
+
+@pytest.mark.unit
+async def test_bulk_csv_import_validates_atomically_and_locks_in_product_id_order() -> None:
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=UTC)
+    state = _MemoryState(now=now)
+    p1 = _seed_product(
+        state,
+        sku="Z-SKU",
+        name="Zed Milk",
+        pricing_unit=PricingUnit.UNIT,
+        on_hand=Decimal("5.000"),
+        reserved=Decimal("1.000"),
+    )
+    p2 = _seed_product(
+        state,
+        sku="A-SKU",
+        name="Alpha Bread",
+        pricing_unit=PricingUnit.UNIT,
+        on_hand=Decimal("8.000"),
+        reserved=Decimal("3.000"),
+    )
+    service = _build_service(state)
+    mgr_id = uuid4()
+
+    # Missing required header rejected
+    with pytest.raises(ValidationDomainError, match="counted_qty"):
+        await service.bulk_import_csv(
+            b"sku,qty\nA-SKU,10\n",
+            actor_user_id=mgr_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="csv-1",
+        )
+
+    # Duplicate SKU in CSV rejected atomically
+    with pytest.raises(ValidationDomainError, match="Duplicate"):
+        await service.bulk_import_csv(
+            b"sku,counted_qty\nA-SKU,10\nA-SKU,12\n",
+            actor_user_id=mgr_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="csv-2",
+        )
+
+    # If row 2 falls below reserved_qty (3.000), row 1 must NOT be mutated
+    with pytest.raises(ConflictError, match="reserved"):
+        await service.bulk_import_csv(
+            b"sku,counted_qty\nZ-SKU,9\nA-SKU,2\n",
+            actor_user_id=mgr_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="csv-3",
+        )
+    assert state.inventory[p1.id].on_hand_qty == Decimal("5.000")
+    assert state.inventory[p2.id].on_hand_qty == Decimal("8.000")
+
+    # Valid UTF-8-BOM CSV updates both rows, acquires locks in sorted product_id ASC order
+    csv_payload = (
+        "\ufeffsku,counted_qty,low_stock_threshold,note\n"
+        "Z-SKU,12,4,Evening count\n"
+        "A-SKU,8,,Verified unchanged\n"
+    ).encode("utf-8")
+    result = await service.bulk_import_csv(
+        csv_payload,
+        actor_user_id=mgr_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address="127.0.0.1",
+        request_id="csv-4",
+    )
+    assert result.processed_count == 2
+    assert result.adjusted_count == 1
+    assert state.locked_order_calls[-1] == sorted([p1.id, p2.id])
+    assert state.inventory[p1.id].on_hand_qty == Decimal("12.000")
+    assert state.inventory[p1.id].low_stock_threshold == Decimal("4.000")
+    assert state.inventory[p2.id].on_hand_qty == Decimal("8.000")
+    assert len(state.movements) == 2
+    assert {m.reference_id for m in state.movements} == {result.batch_id}
