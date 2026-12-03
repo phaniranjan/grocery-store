@@ -630,9 +630,9 @@ class CatalogueService:
                 offset=query.offset,
             )
 
-        return ProductListResponse(
-            items=[_to_product_response(*row) for row in rows],
-            total=total,
-            limit=query.limit,
-            offset=query.offset,
-        )
+            return ProductListResponse(
+                items=[_to_product_response(*row) for row in rows],
+                total=total,
+                limit=query.limit,
+                offset=query.offset,
+            )
