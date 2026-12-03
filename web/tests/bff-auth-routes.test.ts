@@ -258,4 +258,87 @@ describe("BFF auth handlers", () => {
     expect(missingRes.status).toBe(401);
     expect(buildSessionCookieOptions({ maxAgeSeconds: 0, isProduction: false }).maxAge).toBe(0);
   });
+
+  it("revokes newly issued tokens if /api/v1/auth/me fails right after /login", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "jwt-after-login",
+            refresh_token: "rt-after-login",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "11111111-1111-1111-1111-111111111111",
+              email: "manager@grocerystore.ie",
+              role: "STORE_MANAGER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "SERVICE_UNAVAILABLE", message: "DB error", request_id: "r2" },
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const res = await handleAdminLoginPost(
+      makeLoginRequest({ email: "manager@grocerystore.ie", password: "StrongPassword123!" }),
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+      },
+    );
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Set-Cookie")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("clears session cookie and revokes tokens when handleAuthMeGet sees forbidden role", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cookieValue = sealSessionCookie(
+      { at: "demoted-jwt", rt: "demoted-rt", exp: nowSec + 600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "demoted@grocerystore.ie",
+            role: "PICKER_STAFF",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const res = await handleAuthMeGet(cookieValue, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+    });
+
+    expect(res.status).toBe(403);
+    expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

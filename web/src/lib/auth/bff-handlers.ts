@@ -1,4 +1,4 @@
-import { createApiClient, unwrapApiResult } from "@/lib/api/client";
+import { createApiClient, unwrapApiResult, type ApiClient } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
 import { validateSameOriginRequest } from "@/lib/auth/csrf";
 import { isAdminRole } from "@/lib/auth/roles";
@@ -68,6 +68,23 @@ function mapAuthFailureToResponse(error: ApiClientError): Response {
   return jsonError(error.status, error.code, error.message);
 }
 
+async function bestEffortRevokeTokens(
+  client: ApiClient,
+  accessToken: string,
+  refreshToken: string,
+): Promise<void> {
+  try {
+    await client.POST("/api/v1/auth/logout", {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: { refresh_token: refreshToken },
+    });
+  } catch {
+    // Best-effort revocation; caller error response remains authoritative
+  }
+}
+
 export async function handleAdminLoginPost(
   request: Request,
   deps: BffHandlerDeps = {},
@@ -110,25 +127,22 @@ export async function handleAdminLoginPost(
       }),
     );
 
-    const me = await unwrapApiResult(
-      client.GET("/api/v1/auth/me", {
-        headers: {
-          Authorization: `Bearer ${tokens.access_token}`,
-        },
-      }),
-    );
-
-    if (!isAdminRole(me.role)) {
-      try {
-        await client.POST("/api/v1/auth/logout", {
+    let me;
+    try {
+      me = await unwrapApiResult(
+        client.GET("/api/v1/auth/me", {
           headers: {
             Authorization: `Bearer ${tokens.access_token}`,
           },
-          body: { refresh_token: tokens.refresh_token },
-        });
-      } catch {
-        // Best-effort revocation for rejected non-admin session
-      }
+        }),
+      );
+    } catch (meError) {
+      await bestEffortRevokeTokens(client, tokens.access_token, tokens.refresh_token);
+      throw meError;
+    }
+
+    if (!isAdminRole(me.role)) {
+      await bestEffortRevokeTokens(client, tokens.access_token, tokens.refresh_token);
       return jsonError(
         403,
         "ADMIN_ROLE_REQUIRED",
@@ -214,11 +228,15 @@ export async function handleAuthMeGet(
     );
 
     if (!isAdminRole(me.role)) {
+      await bestEffortRevokeTokens(client, session.at, session.rt);
       return jsonError(
         403,
         "ADMIN_ROLE_REQUIRED",
         "Store Manager or Admin role is required to access the Admin Portal.",
-        { "Cache-Control": "no-store" },
+        {
+          "Set-Cookie": clearCookieHeader,
+          "Cache-Control": "no-store",
+        },
       );
     }
 

@@ -28,11 +28,11 @@ export interface SessionCookieOptions {
 }
 
 export function isProductionRuntime(): boolean {
-  const appEnv = process.env.APP_ENV?.trim() || process.env.NEXT_PUBLIC_APP_ENV?.trim();
-  if (appEnv) {
-    return appEnv === "production";
+  if (process.env.NODE_ENV === "production") {
+    return true;
   }
-  return process.env.NODE_ENV === "production";
+  const appEnv = process.env.APP_ENV?.trim() || process.env.NEXT_PUBLIC_APP_ENV?.trim();
+  return appEnv === "production";
 }
 
 export function getSessionCookieName(isProduction: boolean = isProductionRuntime()): string {

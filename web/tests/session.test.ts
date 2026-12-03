@@ -4,6 +4,7 @@ import {
   MAX_SESSION_COOKIE_BYTES,
   buildSessionCookieOptions,
   getSessionCookieName,
+  isProductionRuntime,
   resolveSessionKeyring,
   sealSessionCookie,
   unsealSessionCookie,
@@ -98,6 +99,48 @@ describe("encrypted HttpOnly session cookie", () => {
       }
     }
   });
+
+  it.each([
+    { nodeEnv: "production", appEnv: undefined, nextAppEnv: undefined, expected: true },
+    { nodeEnv: "production", appEnv: undefined, nextAppEnv: "local", expected: true },
+    { nodeEnv: "production", appEnv: "development", nextAppEnv: undefined, expected: true },
+    { nodeEnv: "development", appEnv: "local", nextAppEnv: "local", expected: false },
+    { nodeEnv: "development", appEnv: undefined, nextAppEnv: "production", expected: true },
+  ])(
+    "detects production runtime without allowing downgrade ($nodeEnv / $appEnv / $nextAppEnv -> $expected)",
+    ({ nodeEnv, appEnv, nextAppEnv, expected }) => {
+      const prevAppEnv = process.env.APP_ENV;
+      const prevNextAppEnv = process.env.NEXT_PUBLIC_APP_ENV;
+      vi.stubEnv("NODE_ENV", nodeEnv);
+
+      if (appEnv === undefined) {
+        delete process.env.APP_ENV;
+      } else {
+        process.env.APP_ENV = appEnv;
+      }
+      if (nextAppEnv === undefined) {
+        delete process.env.NEXT_PUBLIC_APP_ENV;
+      } else {
+        process.env.NEXT_PUBLIC_APP_ENV = nextAppEnv;
+      }
+
+      try {
+        expect(isProductionRuntime()).toBe(expected);
+      } finally {
+        vi.unstubAllEnvs();
+        if (prevAppEnv === undefined) {
+          delete process.env.APP_ENV;
+        } else {
+          process.env.APP_ENV = prevAppEnv;
+        }
+        if (prevNextAppEnv === undefined) {
+          delete process.env.NEXT_PUBLIC_APP_ENV;
+        } else {
+          process.env.NEXT_PUBLIC_APP_ENV = prevNextAppEnv;
+        }
+      }
+    },
+  );
 });
 
 describe("CSRF same-origin validation", () => {
