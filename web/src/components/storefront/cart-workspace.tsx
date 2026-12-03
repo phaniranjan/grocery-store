@@ -295,12 +295,16 @@ export function CartWorkspace() {
     cart,
     isMutating,
     mergeNotices,
+    pendingMergeError,
+    pendingGuestCount,
     errorMessage,
     refreshCart,
     updateItem,
     removeItem,
     clearCart,
     logoutCustomer,
+    retryGuestMerge,
+    dismissPendingMergeError,
     dismissMergeNotices,
   } = cartCtx;
 
@@ -353,6 +357,42 @@ export function CartWorkspace() {
           )}
         </div>
       </div>
+
+      {isAuthenticated && (pendingMergeError || pendingGuestCount > 0) ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950"
+        >
+          <div className="space-y-1">
+            <p className="font-bold">Browser cart merge pending</p>
+            <p className="text-xs">
+              {pendingMergeError ??
+                `You have ${pendingGuestCount} local item(s) saved in this browser that have not been merged into your account cart yet.`}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="primary"
+              disabled={isMutating}
+              onClick={() => void retryGuestMerge()}
+              className="min-h-9 px-3 py-1.5 text-xs"
+            >
+              Retry Cart Merge
+            </Button>
+            {pendingMergeError ? (
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={dismissPendingMergeError}
+                className="min-h-9 px-2.5 py-1.5 text-xs"
+              >
+                Dismiss
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {mergeNotices.length > 0 ? (
         <div

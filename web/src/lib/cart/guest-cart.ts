@@ -270,6 +270,7 @@ export function hydrateGuestCartFromProducts(
     customer_id: "00000000-0000-0000-0000-000000000000",
     promo_code: null,
     items: hydratedItems,
+    // Matches backend CartResponse.item_count: number of distinct product lines (UNIT + KG).
     item_count: hydratedItems.length,
     availability_advisory: true,
     has_warnings: hasWarnings,

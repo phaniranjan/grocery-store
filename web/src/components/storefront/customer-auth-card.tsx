@@ -67,6 +67,10 @@ export function CustomerAuthCard() {
         return;
       }
 
+      if (result.mergeOk === false) {
+        return;
+      }
+
       router.push(nextPath);
     } finally {
       setIsSubmitting(false);
@@ -85,6 +89,43 @@ export function CustomerAuthCard() {
             </h1>
             <p className="mt-1 text-sm text-stone-600">{user?.email}</p>
           </div>
+
+          {cartCtx.pendingMergeError || cartCtx.pendingGuestCount > 0 ? (
+            <div
+              role="alert"
+              className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950"
+            >
+              <p className="font-bold">
+                Signed in, but your browser cart could not be merged yet.
+              </p>
+              <p>
+                {cartCtx.pendingMergeError ??
+                  `You have ${cartCtx.pendingGuestCount} unsynced item(s) saved locally in this browser.`}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={cartCtx.isMutating}
+                  onClick={async () => {
+                    const retry = await cartCtx.retryGuestMerge();
+                    if (retry.ok) {
+                      router.push(nextPath);
+                    }
+                  }}
+                  className="min-h-9 px-3 py-1.5 text-xs"
+                >
+                  Retry Cart Merge
+                </Button>
+                <Link
+                  href="/cart"
+                  className="inline-flex min-h-9 items-center justify-center rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-900 hover:bg-stone-50"
+                >
+                  View Saved Cart
+                </Link>
+              </div>
+            </div>
+          ) : null}
 
           <div className="flex flex-wrap gap-3">
             <Link

@@ -34,6 +34,8 @@ import type { PricingUnit, StorefrontProduct } from "@/lib/catalogue/types";
 export interface CartActionResult {
   ok: boolean;
   error?: string;
+  mergeOk?: boolean;
+  mergeError?: string;
 }
 
 export interface StorefrontCartContextValue {
@@ -44,6 +46,8 @@ export interface StorefrontCartContextValue {
   cart: CartResponse | null;
   itemCount: number;
   mergeNotices: CartMergeNoticeResponse[];
+  pendingMergeError: string | null;
+  pendingGuestCount: number;
   errorMessage: string | null;
   refreshCart: () => Promise<void>;
   addItem: (
@@ -61,6 +65,8 @@ export interface StorefrontCartContextValue {
   loginCustomer: (email: string, password: string) => Promise<CartActionResult>;
   registerCustomer: (payload: CustomerRegisterRequest) => Promise<CartActionResult>;
   logoutCustomer: () => Promise<CartActionResult>;
+  retryGuestMerge: () => Promise<CartActionResult>;
+  dismissPendingMergeError: () => void;
   dismissMergeNotices: () => void;
 }
 
@@ -111,6 +117,8 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
   const [customer, setCustomer] = useState<CustomerSessionMeResponse | null>(null);
   const [cart, setCart] = useState<CartResponse | null>(null);
   const [mergeNotices, setMergeNotices] = useState<CartMergeNoticeResponse[]>([]);
+  const [pendingMergeError, setPendingMergeError] = useState<string | null>(null);
+  const [pendingGuestCount, setPendingGuestCount] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const authStatusRef = useRef(authStatus);
@@ -119,6 +127,9 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
   const refreshCart = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
+    const localGuestEntries = readGuestCartEntries();
+    setPendingGuestCount(localGuestEntries.length);
+
     try {
       const meResp = await fetch("/api/customer/auth/me", {
         method: "GET",
@@ -147,8 +158,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
 
       setAuthStatus("guest");
       setCustomer(null);
-      const guestEntries = readGuestCartEntries();
-      const hydrated = await hydrateGuestCartFromApi(guestEntries);
+      const hydrated = await hydrateGuestCartFromApi(localGuestEntries);
       setCart(hydrated);
     } catch {
       setAuthStatus("guest");
@@ -246,6 +256,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
           nextEntries.push(nextEntry);
         }
         writeGuestCartEntries(nextEntries);
+        setPendingGuestCount(nextEntries.length);
         const hydrated = await hydrateGuestCartFromApi(nextEntries);
         setCart(hydrated);
         return { ok: true };
@@ -353,6 +364,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         const nextEntries = [...entries];
         nextEntries[idx] = nextEntry;
         writeGuestCartEntries(nextEntries);
+        setPendingGuestCount(nextEntries.length);
         const hydrated = await hydrateGuestCartFromApi(nextEntries);
         setCart(hydrated);
         return { ok: true };
@@ -405,6 +417,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       }
 
       clearGuestCartEntries();
+      setPendingGuestCount(0);
       setCart(hydrateGuestCartFromProducts([], new Map()));
       return { ok: true };
     } catch {
@@ -414,33 +427,76 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const mergeGuestAfterAuth = useCallback(async () => {
+  const mergeGuestAfterAuth = useCallback(async (): Promise<CartActionResult> => {
     const guestEntries = readGuestCartEntries();
+    setPendingGuestCount(guestEntries.length);
+
     if (guestEntries.length > 0) {
-      const mergeResp = await fetch("/api/cart/merge", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          items: guestEntries.map((entry) => ({
-            product_id: entry.product_id,
-            quantity: entry.quantity,
-            substitution_pref: entry.substitution_pref,
-          })),
-        }),
-      });
-      if (mergeResp.ok) {
-        const merged = (await mergeResp.json()) as CartMergeResponse;
-        clearGuestCartEntries();
-        setMergeNotices(merged.notices);
-        setCart(merged.cart);
-        return;
+      let mergeErrorMsg: string | null = null;
+      try {
+        const mergeResp = await fetch("/api/cart/merge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: guestEntries.map((entry) => ({
+              product_id: entry.product_id,
+              quantity: entry.quantity,
+              substitution_pref: entry.substitution_pref,
+            })),
+          }),
+        });
+        if (mergeResp.ok) {
+          const merged = (await mergeResp.json()) as CartMergeResponse;
+          clearGuestCartEntries();
+          setPendingGuestCount(0);
+          setPendingMergeError(null);
+          setMergeNotices(merged.notices);
+          setCart(merged.cart);
+          return { ok: true };
+        }
+        mergeErrorMsg = await parseErrorMessage(
+          mergeResp,
+          "Unable to merge your browser cart items right now.",
+        );
+      } catch {
+        mergeErrorMsg = "Network error while merging your browser cart items.";
       }
+
+      // Retain local guest entries until backend confirms merge; still try loading saved cart.
+      setPendingMergeError(mergeErrorMsg);
+      try {
+        const cartResp = await fetch("/api/cart", { method: "GET", cache: "no-store" });
+        if (cartResp.ok) {
+          setCart((await cartResp.json()) as CartResponse);
+        }
+      } catch {
+        // Ignore secondary fetch error; merge error remains surfaced for retry
+      }
+      return { ok: false, error: mergeErrorMsg };
     }
 
+    setPendingMergeError(null);
     const cartResp = await fetch("/api/cart", { method: "GET", cache: "no-store" });
     if (cartResp.ok) {
       setCart((await cartResp.json()) as CartResponse);
     }
+    return { ok: true };
+  }, []);
+
+  const retryGuestMerge = useCallback(async (): Promise<CartActionResult> => {
+    if (authStatusRef.current !== "authenticated") {
+      return { ok: false, error: "Sign in to merge your browser cart." };
+    }
+    setIsMutating(true);
+    try {
+      return await mergeGuestAfterAuth();
+    } finally {
+      setIsMutating(false);
+    }
+  }, [mergeGuestAfterAuth]);
+
+  const dismissPendingMergeError = useCallback(() => {
+    setPendingMergeError(null);
   }, []);
 
   const loginCustomer = useCallback(
@@ -463,8 +519,12 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         setAuthStatus("authenticated");
         authStatusRef.current = "authenticated";
         setCustomer(me);
-        await mergeGuestAfterAuth();
-        return { ok: true };
+        const mergeResult = await mergeGuestAfterAuth();
+        return {
+          ok: true,
+          mergeOk: mergeResult.ok,
+          mergeError: mergeResult.error,
+        };
       } catch {
         return { ok: false, error: "Network error while signing in." };
       } finally {
@@ -494,8 +554,12 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         setAuthStatus("authenticated");
         authStatusRef.current = "authenticated";
         setCustomer(me);
-        await mergeGuestAfterAuth();
-        return { ok: true };
+        const mergeResult = await mergeGuestAfterAuth();
+        return {
+          ok: true,
+          mergeOk: mergeResult.ok,
+          mergeError: mergeResult.error,
+        };
       } catch {
         return { ok: false, error: "Network error while creating account." };
       } finally {
@@ -519,7 +583,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       authStatusRef.current = "guest";
       setCustomer(null);
       setMergeNotices([]);
-      const hydrated = await hydrateGuestCartFromApi(readGuestCartEntries());
+      setPendingMergeError(null);
+      const guestEntries = readGuestCartEntries();
+      setPendingGuestCount(guestEntries.length);
+      const hydrated = await hydrateGuestCartFromApi(guestEntries);
       setCart(hydrated);
       return { ok: true };
     } catch {
@@ -544,6 +611,8 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       cart,
       itemCount,
       mergeNotices,
+      pendingMergeError,
+      pendingGuestCount,
       errorMessage,
       refreshCart,
       addItem,
@@ -553,6 +622,8 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       loginCustomer,
       registerCustomer,
       logoutCustomer,
+      retryGuestMerge,
+      dismissPendingMergeError,
       dismissMergeNotices,
     }),
     [
@@ -562,6 +633,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       clearCart,
       customer,
       dismissMergeNotices,
+      dismissPendingMergeError,
       errorMessage,
       isLoading,
       isMutating,
@@ -569,9 +641,12 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       loginCustomer,
       logoutCustomer,
       mergeNotices,
+      pendingGuestCount,
+      pendingMergeError,
       refreshCart,
       registerCustomer,
       removeItem,
+      retryGuestMerge,
       updateItem,
     ],
   );

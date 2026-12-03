@@ -160,6 +160,7 @@ describe("guest cart quantity validation and exact decimal hydration", () => {
       ]),
     );
 
+    expect(hydrated.item_count).toBe(2);
     expect(hydrated.availability_advisory).toBe(true);
     expect(hydrated.has_warnings).toBe(true);
     expect(hydrated.has_price_changes).toBe(true);
@@ -427,6 +428,145 @@ describe("Storefront cart UI flows", () => {
       expect(screen.getAllByText("€4.14").length).toBeGreaterThanOrEqual(1);
     });
     expect(mockRouter.push).toHaveBeenCalledWith("/cart");
+    expect(window.localStorage.getItem(GUEST_CART_STORAGE_KEY)).toBeNull();
+  });
+
+  it("surfaces guest merge failures cleanly, retains local guest cart, and supports retry", async () => {
+    writeGuestCartEntries([
+      {
+        product_id: WATER_ID,
+        quantity: "2.000",
+        substitution_pref: "ALLOW_SIMILAR",
+        unit_price_snapshot_eur: "1.23",
+        deposit_snapshot_eur: "0.15",
+        tax_rate_snapshot: "0.2300",
+      },
+    ]);
+
+    const emptyServerCart: CartResponse = {
+      id: "99999999-9999-4999-8999-999999999999",
+      customer_id: "77777777-7777-4777-8777-777777777777",
+      promo_code: null,
+      items: [],
+      item_count: 0,
+      availability_advisory: true,
+      has_warnings: false,
+      has_price_changes: false,
+      has_stock_issues: false,
+      subtotal_incl_vat: "0.00",
+      deposit_total: "0.00",
+      vat_total: "0.00",
+      vat_buckets: [],
+      estimated_total_incl_vat: "0.00",
+      tax_config_confirmed: true,
+      updated_at: "2026-12-04T00:00:00Z",
+    };
+
+    const succeededMerge: CartMergeResponse = {
+      cart: {
+        ...emptyServerCart,
+        item_count: 1,
+      },
+      notices: [
+        {
+          product_id: WATER_ID,
+          code: "MERGED",
+          message: "Added 2.000 of Sparkling Ballygowan Water to your cart.",
+          requested_quantity: "2.000",
+          applied_quantity: "2.000",
+        },
+      ],
+    };
+
+    let mergeAttempts = 0;
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return Promise.resolve(
+          makeJsonResponse({ authenticated: false, user: null, profile: null }),
+        );
+      }
+      if (url.includes(`/api/catalogue/products/${WATER_ID}`)) {
+        return Promise.resolve(makeJsonResponse(WATER_PRODUCT));
+      }
+      if (url.includes("/api/customer/auth/login") && init?.method === "POST") {
+        return Promise.resolve(
+          makeJsonResponse({
+            authenticated: true,
+            user: {
+              id: "88888888-8888-4888-8888-888888888888",
+              email: "aoife@example.ie",
+              role: "CUSTOMER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-01T10:00:00Z",
+            },
+            profile: {
+              id: "77777777-7777-4777-8777-777777777777",
+              user_id: "88888888-8888-4888-8888-888888888888",
+              email: "aoife@example.ie",
+              first_name: "Aoife",
+              last_name: "Byrne",
+              phone: "+353871234567",
+              default_substitution_pref: "ALLOW_SIMILAR",
+              marketing_opt_in: false,
+              anonymized_at: null,
+              created_at: "2026-12-01T10:00:00Z",
+              updated_at: "2026-12-01T10:00:00Z",
+            },
+          }),
+        );
+      }
+      if (url.includes("/api/cart/merge") && init?.method === "POST") {
+        mergeAttempts += 1;
+        if (mergeAttempts === 1) {
+          return Promise.resolve(
+            makeJsonResponse(
+              { error: { code: "CART_SERVICE_UNAVAILABLE", message: "Cart merge temporarily offline." } },
+              503,
+            ),
+          );
+        }
+        return Promise.resolve(makeJsonResponse(succeededMerge));
+      }
+      if (url.includes("/api/cart")) {
+        return Promise.resolve(makeJsonResponse(emptyServerCart));
+      }
+      return Promise.resolve(makeJsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CustomerAuthCard />
+      </StorefrontCartProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Email address")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText("Email address"), {
+      target: { value: "aoife@example.ie" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "Password123!" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign In & Sync Cart" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Signed in, but your browser cart could not be merged yet."),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Cart merge temporarily offline.")).toBeInTheDocument();
+    });
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(GUEST_CART_STORAGE_KEY)).toContain(WATER_ID);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry Cart Merge" }));
+    await waitFor(() => {
+      expect(mockRouter.push).toHaveBeenCalledWith("/cart");
+    });
     expect(window.localStorage.getItem(GUEST_CART_STORAGE_KEY)).toBeNull();
   });
 });
