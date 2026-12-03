@@ -1,51 +1,30 @@
 import { createApiClient, unwrapApiResult } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
+import {
+  DEFAULT_CATALOGUE_PAGE_SIZE,
+  VALID_SORT_ORDERS,
+  isValidUuid,
+  normalizeSortOrder,
+  parseNonNegativeInt,
+} from "@/lib/catalogue/query";
 import { getServerApiBaseUrl } from "@/lib/env";
 import type {
   CategoryTreeNode,
-  ProductSortOrder,
   StorefrontProduct,
   StorefrontProductListResponse,
   StorefrontProductQuery,
 } from "@/lib/catalogue/types";
 
+export {
+  DEFAULT_CATALOGUE_PAGE_SIZE,
+  isValidUuid,
+  normalizeSortOrder,
+  parseNonNegativeInt,
+};
+
 export interface CatalogueApiDeps {
   apiBaseUrl?: string;
   fetch?: typeof globalThis.fetch;
-}
-
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const VALID_SORT_ORDERS: ReadonlySet<string> = new Set([
-  "relevance",
-  "name_asc",
-  "price_asc",
-  "price_desc",
-  "newest",
-]);
-
-export const DEFAULT_CATALOGUE_PAGE_SIZE = 24;
-
-export function isValidUuid(value: string | undefined | null): value is string {
-  return typeof value === "string" && UUID_PATTERN.test(value.trim());
-}
-
-export function normalizeSortOrder(value: string | undefined | null): ProductSortOrder {
-  if (value && VALID_SORT_ORDERS.has(value)) {
-    return value as ProductSortOrder;
-  }
-  return "relevance";
-}
-
-export function parseNonNegativeInt(raw: string | null | undefined, fallback: number): number {
-  if (!raw) {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return fallback;
-  }
-  return parsed;
 }
 
 function buildPublicClient(deps: CatalogueApiDeps = {}) {

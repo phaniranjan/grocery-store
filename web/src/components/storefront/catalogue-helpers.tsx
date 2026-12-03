@@ -1,5 +1,6 @@
 import Image from "next/image";
 import { Badge } from "@/components/ui/badge";
+import { getAllowedImageOrigins } from "@/lib/env";
 import type { CategoryNode, CategoryTreeNode, StorefrontProduct } from "@/lib/catalogue/types";
 
 export function formatEur(rawAmount: string): string {
@@ -33,7 +34,10 @@ export function isHigherPrice(compareAt: string | null, unitPrice: string): bool
   return Number.isFinite(compareNum) && Number.isFinite(unitNum) && compareNum > unitNum;
 }
 
-export function sanitizeSafeImageUrl(url: string | null | undefined): string | null {
+export function sanitizeSafeImageUrl(
+  url: string | null | undefined,
+  options?: { allowedOrigins?: readonly string[] },
+): string | null {
   if (!url) {
     return null;
   }
@@ -42,17 +46,42 @@ export function sanitizeSafeImageUrl(url: string | null | undefined): string | n
     return null;
   }
   if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+      return null;
+    }
     return trimmed;
   }
+
+  let parsed: URL;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.toString();
-    }
-    return null;
+    parsed = new URL(trimmed);
   } catch {
     return null;
   }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+
+  const allowedOrigins = options?.allowedOrigins ?? getAllowedImageOrigins();
+  if (allowedOrigins.length === 0) {
+    return null;
+  }
+
+  const normalizedAllowed = new Set<string>();
+  for (const origin of allowedOrigins) {
+    try {
+      normalizedAllowed.add(new URL(origin).origin);
+    } catch {
+      // Ignore malformed overrides
+    }
+  }
+
+  if (!normalizedAllowed.has(parsed.origin)) {
+    return null;
+  }
+
+  return parsed.toString();
 }
 
 export function findCategoryBreadcrumb(
@@ -110,7 +139,7 @@ export function ProductImageFrame({
           src={safeSrc}
           alt={product.name}
           fill
-          unoptimized
+          sizes={size === "detail" ? "(min-width: 768px) 45vw, 100vw" : "(min-width: 1280px) 25vw, (min-width: 640px) 50vw, 100vw"}
           className="object-cover"
         />
       ) : (

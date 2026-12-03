@@ -1,12 +1,19 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CategorySidebar } from "@/components/storefront/category-sidebar";
 import { ProductCard } from "@/components/storefront/product-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import {
+  DEFAULT_CATALOGUE_PAGE_SIZE,
+  buildCatalogueHref,
+  buildCatalogueQueryParams,
+  parseCatalogueSearchParams,
+  serializeCatalogueQueryState,
+  type CatalogueBrowserQueryState,
+} from "@/lib/catalogue/query";
 import type {
   CategoryTreeNode,
   ProductSortOrder,
@@ -14,54 +21,12 @@ import type {
 } from "@/lib/catalogue/types";
 
 const QUICK_DIETARY_FILTERS = ["vegan", "vegetarian", "gluten-free", "organic"] as const;
-const PAGE_SIZE = 24;
 
 export interface StorefrontCatalogueBrowserProps {
   initialCategories: CategoryTreeNode[];
   initialProducts: StorefrontProductListResponse;
-  initialQuery: {
-    q: string;
-    categoryId: string | null;
-    dietary: string[];
-    inStockOnly: boolean;
-    sort: ProductSortOrder;
-    offset: number;
-  };
+  initialQuery: CatalogueBrowserQueryState;
   initialError?: string | null;
-}
-
-function buildQueryParams(params: {
-  q: string;
-  categoryId: string | null;
-  dietary: string[];
-  inStockOnly: boolean;
-  sort: ProductSortOrder;
-  offset: number;
-  includeLimit?: boolean;
-}): URLSearchParams {
-  const search = new URLSearchParams();
-  if (params.q) {
-    search.set("q", params.q);
-  }
-  if (params.categoryId) {
-    search.set("category_id", params.categoryId);
-  }
-  for (const tag of params.dietary) {
-    search.append("dietary", tag);
-  }
-  if (params.inStockOnly) {
-    search.set("in_stock_only", "true");
-  }
-  if (params.sort !== "relevance") {
-    search.set("sort", params.sort);
-  }
-  if (params.offset > 0) {
-    search.set("offset", String(params.offset));
-  }
-  if (params.includeLimit) {
-    search.set("limit", String(PAGE_SIZE));
-  }
-  return search;
 }
 
 export function StorefrontCatalogueBrowser({
@@ -70,27 +35,20 @@ export function StorefrontCatalogueBrowser({
   initialQuery,
   initialError = null,
 }: StorefrontCatalogueBrowserProps) {
-  const router = useRouter();
-  const routerRef = useRef(router);
-  routerRef.current = router;
-
-  const isFirstMount = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const [searchInput, setSearchInput] = useState(initialQuery.q);
-  const [appliedSearch, setAppliedSearch] = useState(initialQuery.q);
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(
-    initialQuery.categoryId,
-  );
-  const [selectedDietary, setSelectedDietary] = useState<string[]>(initialQuery.dietary);
-  const [inStockOnly, setInStockOnly] = useState(initialQuery.inStockOnly);
-  const [sortOrder, setSortOrder] = useState<ProductSortOrder>(initialQuery.sort);
-  const [offset, setOffset] = useState(initialQuery.offset);
+  const [appliedQuery, setAppliedQuery] = useState<CatalogueBrowserQueryState>(initialQuery);
+  const appliedQueryRef = useRef(appliedQuery);
+  appliedQueryRef.current = appliedQuery;
 
   const [productsResponse, setProductsResponse] =
     useState<StorefrontProductListResponse>(initialProducts);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
+
+  const serializedInitialQuery = serializeCatalogueQueryState(initialQuery);
+  const lastSyncedInitialQueryRef = useRef(serializedInitialQuery);
 
   const categoryNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -103,92 +61,104 @@ export function StorefrontCatalogueBrowser({
     return map;
   }, [initialCategories]);
 
-  const loadProducts = useCallback(
-    async (
-      nextState: {
-        q: string;
-        categoryId: string | null;
-        dietary: string[];
-        inStockOnly: boolean;
-        sort: ProductSortOrder;
-        offset: number;
-      },
-      syncUrl = true,
-    ) => {
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
+  const loadProducts = useCallback(async (nextState: CatalogueBrowserQueryState) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
-      if (syncUrl) {
-        const urlParams = buildQueryParams(nextState);
-        const queryStr = urlParams.toString();
-        routerRef.current.replace(queryStr ? `/catalogue?${queryStr}` : "/catalogue", {
-          scroll: false,
-        });
-      }
+    const apiParams = buildCatalogueQueryParams(nextState, {
+      limit: DEFAULT_CATALOGUE_PAGE_SIZE,
+    });
+    setIsLoading(true);
+    setErrorMessage(null);
 
-      const apiParams = buildQueryParams({ ...nextState, includeLimit: true });
-      setIsLoading(true);
-      setErrorMessage(null);
+    try {
+      const response = await fetch(`/api/catalogue/products?${apiParams.toString()}`, {
+        method: "GET",
+        signal: controller.signal,
+      });
 
-      try {
-        const response = await fetch(`/api/catalogue/products?${apiParams.toString()}`, {
-          method: "GET",
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          let message = "Unable to load products right now. Please try again.";
-          try {
-            const payload = (await response.json()) as { error?: { message?: string } };
-            if (payload.error?.message) {
-              message = payload.error.message;
-            }
-          } catch {
-            // Preserve generic message on non-JSON failure
+      if (!response.ok) {
+        let message = "Unable to load products right now. Please try again.";
+        try {
+          const payload = (await response.json()) as { error?: { message?: string } };
+          if (payload.error?.message) {
+            message = payload.error.message;
           }
-          setErrorMessage(message);
-          return;
+        } catch {
+          // Preserve generic message on non-JSON failure
         }
+        setErrorMessage(message);
+        return;
+      }
 
-        const data = (await response.json()) as StorefrontProductListResponse;
-        setProductsResponse(data);
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
-          return;
-        }
-        setErrorMessage("Network error while loading the product catalogue. Please retry.");
-      } finally {
-        if (abortControllerRef.current === controller) {
-          setIsLoading(false);
+      const data = (await response.json()) as StorefrontProductListResponse;
+      setProductsResponse(data);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      setErrorMessage("Network error while loading the product catalogue. Please retry.");
+    } finally {
+      if (abortControllerRef.current === controller) {
+        setIsLoading(false);
+      }
+    }
+  }, []);
+
+  const applyFilterTransition = useCallback(
+    (nextState: CatalogueBrowserQueryState, historyMode: "push" | "none" = "push") => {
+      setSearchInput(nextState.q);
+      setAppliedQuery(nextState);
+      appliedQueryRef.current = nextState;
+
+      if (historyMode === "push" && typeof window !== "undefined") {
+        const nextUrl = buildCatalogueHref(nextState);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (nextUrl !== currentUrl) {
+          window.history.pushState(null, "", nextUrl);
         }
       }
+
+      void loadProducts(nextState);
     },
-    [],
+    [loadProducts],
   );
 
   useEffect(() => {
-    if (isFirstMount.current) {
-      isFirstMount.current = false;
+    const handlePopState = () => {
+      if (window.location.pathname !== "/catalogue") {
+        return;
+      }
+      const nextState = parseCatalogueSearchParams(new URLSearchParams(window.location.search));
+      if (
+        serializeCatalogueQueryState(nextState) ===
+        serializeCatalogueQueryState(appliedQueryRef.current)
+      ) {
+        return;
+      }
+      applyFilterTransition(nextState, "none");
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [applyFilterTransition]);
+
+  useEffect(() => {
+    if (serializedInitialQuery === lastSyncedInitialQueryRef.current) {
       return;
     }
-    void loadProducts({
-      q: appliedSearch,
-      categoryId: selectedCategoryId,
-      dietary: selectedDietary,
-      inStockOnly,
-      sort: sortOrder,
-      offset,
-    });
-  }, [
-    appliedSearch,
-    inStockOnly,
-    loadProducts,
-    offset,
-    selectedCategoryId,
-    selectedDietary,
-    sortOrder,
-  ]);
+    lastSyncedInitialQueryRef.current = serializedInitialQuery;
+    abortControllerRef.current?.abort();
+    setSearchInput(initialQuery.q);
+    setAppliedQuery(initialQuery);
+    appliedQueryRef.current = initialQuery;
+    setProductsResponse(initialProducts);
+    setErrorMessage(initialError);
+    setIsLoading(false);
+  }, [initialError, initialProducts, initialQuery, serializedInitialQuery]);
 
   useEffect(() => {
     return () => {
@@ -198,49 +168,83 @@ export function StorefrontCatalogueBrowser({
 
   function handleSearchSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setOffset(0);
-    setAppliedSearch(searchInput.trim());
+    applyFilterTransition({
+      ...appliedQuery,
+      q: searchInput.trim(),
+      offset: 0,
+    });
   }
 
   function handleCategorySelect(categoryId: string | null) {
-    setOffset(0);
-    setSelectedCategoryId(categoryId);
+    applyFilterTransition({
+      ...appliedQuery,
+      categoryId,
+      offset: 0,
+    });
   }
 
   function handleToggleDietary(tag: string) {
-    setOffset(0);
-    setSelectedDietary((prev) =>
-      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag],
-    );
+    const nextDietary = appliedQuery.dietary.includes(tag)
+      ? appliedQuery.dietary.filter((item) => item !== tag)
+      : [...appliedQuery.dietary, tag];
+    applyFilterTransition({
+      ...appliedQuery,
+      dietary: nextDietary,
+      offset: 0,
+    });
+  }
+
+  function handleSortChange(nextSort: ProductSortOrder) {
+    applyFilterTransition({
+      ...appliedQuery,
+      sort: nextSort,
+      offset: 0,
+    });
+  }
+
+  function handleInStockChange(nextInStockOnly: boolean) {
+    applyFilterTransition({
+      ...appliedQuery,
+      inStockOnly: nextInStockOnly,
+      offset: 0,
+    });
+  }
+
+  function handlePageChange(nextOffset: number) {
+    applyFilterTransition({
+      ...appliedQuery,
+      offset: Math.max(0, nextOffset),
+    });
   }
 
   function handleResetFilters() {
-    setSearchInput("");
-    setAppliedSearch("");
-    setSelectedCategoryId(null);
-    setSelectedDietary([]);
-    setInStockOnly(false);
-    setSortOrder("relevance");
-    setOffset(0);
+    applyFilterTransition({
+      q: "",
+      categoryId: null,
+      dietary: [],
+      inStockOnly: false,
+      sort: "relevance",
+      offset: 0,
+    });
   }
 
   const hasActiveFilters =
-    Boolean(appliedSearch) ||
-    selectedCategoryId !== null ||
-    selectedDietary.length > 0 ||
-    inStockOnly ||
-    sortOrder !== "relevance";
+    Boolean(appliedQuery.q) ||
+    appliedQuery.categoryId !== null ||
+    appliedQuery.dietary.length > 0 ||
+    appliedQuery.inStockOnly ||
+    appliedQuery.sort !== "relevance";
 
-  const selectedCategoryLabel = selectedCategoryId
-    ? categoryNameById.get(selectedCategoryId) ?? "Selected category"
+  const selectedCategoryLabel = appliedQuery.categoryId
+    ? categoryNameById.get(appliedQuery.categoryId) ?? "Selected category"
     : "All Departments";
 
   const items = productsResponse.items;
   const total = productsResponse.total;
-  const hasPrev = offset > 0;
-  const hasNext = offset + items.length < total;
-  const startIndex = total === 0 ? 0 : offset + 1;
-  const endIndex = offset + items.length;
+  const hasPrev = appliedQuery.offset > 0;
+  const hasNext = appliedQuery.offset + items.length < total;
+  const startIndex = total === 0 ? 0 : appliedQuery.offset + 1;
+  const endIndex = appliedQuery.offset + items.length;
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 sm:py-10">
@@ -265,7 +269,7 @@ export function StorefrontCatalogueBrowser({
           <Card className="p-4">
             <CategorySidebar
               categories={initialCategories}
-              selectedCategoryId={selectedCategoryId}
+              selectedCategoryId={appliedQuery.categoryId}
               onSelectCategory={handleCategorySelect}
               disabled={isLoading}
             />
@@ -296,11 +300,10 @@ export function StorefrontCatalogueBrowser({
                   </label>
                   <select
                     id="catalogue-sort"
-                    value={sortOrder}
-                    onChange={(event) => {
-                      setOffset(0);
-                      setSortOrder(event.target.value as ProductSortOrder);
-                    }}
+                    value={appliedQuery.sort}
+                    onChange={(event) =>
+                      handleSortChange(event.target.value as ProductSortOrder)
+                    }
                     className="min-h-11 rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
                   >
                     <option value="relevance">Sort: Relevance</option>
@@ -320,7 +323,7 @@ export function StorefrontCatalogueBrowser({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-semibold text-stone-600">Dietary:</span>
                   {QUICK_DIETARY_FILTERS.map((tag) => {
-                    const active = selectedDietary.includes(tag);
+                    const active = appliedQuery.dietary.includes(tag);
                     return (
                       <button
                         key={tag}
@@ -343,11 +346,8 @@ export function StorefrontCatalogueBrowser({
                   <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-stone-800">
                     <input
                       type="checkbox"
-                      checked={inStockOnly}
-                      onChange={(event) => {
-                        setOffset(0);
-                        setInStockOnly(event.target.checked);
-                      }}
+                      checked={appliedQuery.inStockOnly}
+                      onChange={(event) => handleInStockChange(event.target.checked)}
                       className="h-4 w-4 rounded border-stone-300 text-brand-600 focus:ring-brand-600"
                     />
                     <span>In stock only</span>
@@ -372,19 +372,7 @@ export function StorefrontCatalogueBrowser({
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() =>
-                  void loadProducts(
-                    {
-                      q: appliedSearch,
-                      categoryId: selectedCategoryId,
-                      dietary: selectedDietary,
-                      inStockOnly,
-                      sort: sortOrder,
-                      offset,
-                    },
-                    false,
-                  )
-                }
+                onClick={() => void loadProducts(appliedQuery)}
               >
                 Retry
               </Button>
@@ -429,7 +417,7 @@ export function StorefrontCatalogueBrowser({
                   type="button"
                   variant="secondary"
                   disabled={!hasPrev || isLoading}
-                  onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                  onClick={() => handlePageChange(appliedQuery.offset - DEFAULT_CATALOGUE_PAGE_SIZE)}
                 >
                   Previous
                 </Button>
@@ -437,7 +425,7 @@ export function StorefrontCatalogueBrowser({
                   type="button"
                   variant="secondary"
                   disabled={!hasNext || isLoading}
-                  onClick={() => setOffset(offset + PAGE_SIZE)}
+                  onClick={() => handlePageChange(appliedQuery.offset + DEFAULT_CATALOGUE_PAGE_SIZE)}
                 >
                   Next
                 </Button>

@@ -19,6 +19,10 @@ vi.mock("next/navigation", () => ({
 
 import CataloguePage from "@/app/(storefront)/catalogue/page";
 import ProductDetailPage from "@/app/(storefront)/products/[productId]/page";
+import {
+  ProductImageFrame,
+  sanitizeSafeImageUrl,
+} from "@/components/storefront/catalogue-helpers";
 import { StorefrontCatalogueBrowser } from "@/components/storefront/storefront-catalogue-browser";
 import {
   handlePublicCategoriesGet,
@@ -253,11 +257,13 @@ describe("StorefrontCatalogueBrowser interactive UI", () => {
   beforeEach(() => {
     mockRouter.replace.mockReset();
     mockRouter.push.mockReset();
+    window.history.replaceState(null, "", "/catalogue");
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it("renders categories and product cards with VAT, DRS deposit, stock badges, and detail links", () => {
@@ -327,9 +333,9 @@ describe("StorefrontCatalogueBrowser interactive UI", () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
     expect(fetchMock.mock.calls[0]?.[0]).toContain(`category_id=${SUBCAT_ID}`);
-    expect(mockRouter.replace).toHaveBeenCalledWith(`/catalogue?category_id=${SUBCAT_ID}`, {
-      scroll: false,
-    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe(
+      `/catalogue?category_id=${SUBCAT_ID}`,
+    );
 
     const searchInput = screen.getByLabelText("Search products, brands, or descriptions");
     fireEvent.change(searchInput, { target: { value: "apples" } });
@@ -363,7 +369,120 @@ describe("StorefrontCatalogueBrowser interactive UI", () => {
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(6);
     });
-    expect(mockRouter.replace).toHaveBeenLastCalledWith("/catalogue", { scroll: false });
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/catalogue");
+  });
+
+  it("restores filter state on browser popstate navigation and initialQuery updates", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          items: [SAMPLE_PRODUCT_A],
+          total: 1,
+          limit: 24,
+          offset: 0,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          items: [SAMPLE_PRODUCT_A],
+          total: 1,
+          limit: 24,
+          offset: 0,
+        }),
+      )
+      .mockResolvedValueOnce(makeJsonResponse(SAMPLE_LIST));
+    vi.stubGlobal("fetch", fetchMock);
+    const pushStateSpy = vi.spyOn(window.history, "pushState");
+
+    const { rerender } = render(
+      <StorefrontCatalogueBrowser
+        initialCategories={SAMPLE_CATEGORIES}
+        initialProducts={SAMPLE_LIST}
+        initialQuery={{
+          q: "",
+          categoryId: null,
+          dietary: [],
+          inStockOnly: false,
+          sort: "relevance",
+          offset: 0,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Fruit" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    expect(pushStateSpy).toHaveBeenCalledTimes(1);
+
+    const pushCallsBeforePopState = pushStateSpy.mock.calls.length;
+
+    window.history.replaceState(
+      null,
+      "",
+      `/catalogue?q=honeycrisp&category_id=${DEPT_ID}&dietary=vegan&in_stock_only=true&sort=price_desc`,
+    );
+    window.dispatchEvent(new PopStateEvent("popstate"));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    expect(pushStateSpy).toHaveBeenCalledTimes(pushCallsBeforePopState);
+    expect(fetchMock.mock.calls[1]?.[0]).toContain("q=honeycrisp");
+    expect(fetchMock.mock.calls[1]?.[0]).toContain(`category_id=${DEPT_ID}`);
+    expect(screen.getByLabelText("Search products, brands, or descriptions")).toHaveValue(
+      "honeycrisp",
+    );
+    expect(screen.getByRole("button", { name: "Fresh Produce" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.getByRole("button", { name: "vegan" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("In stock only")).toBeChecked();
+    expect(screen.getByLabelText("Sort products")).toHaveValue("price_desc");
+
+    window.history.replaceState(null, "", "/catalogue");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.getByLabelText("Search products, brands, or descriptions")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "All Departments" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.getByLabelText("In stock only")).not.toBeChecked();
+
+    rerender(
+      <StorefrontCatalogueBrowser
+        initialCategories={SAMPLE_CATEGORIES}
+        initialProducts={{
+          items: [SAMPLE_PRODUCT_B],
+          total: 1,
+          limit: 24,
+          offset: 0,
+        }}
+        initialQuery={{
+          q: "sparkling",
+          categoryId: DEPT_ID,
+          dietary: ["gluten-free"],
+          inStockOnly: false,
+          sort: "name_asc",
+          offset: 0,
+        }}
+      />,
+    );
+
+    expect(screen.getByLabelText("Search products, brands, or descriptions")).toHaveValue(
+      "sparkling",
+    );
+    expect(screen.getByRole("button", { name: "gluten-free" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByLabelText("Sort products")).toHaveValue("name_asc");
   });
 
   it("handles pagination and allows retrying after a failed fetch", async () => {
@@ -511,5 +630,40 @@ describe("Storefront SSR pages", () => {
       "href",
       "/catalogue",
     );
+  });
+});
+
+describe("Image URL allowlist sanitization and rendering", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("allows relative paths and approved CDN origins while rejecting unapproved or unsafe URLs", () => {
+    expect(sanitizeSafeImageUrl("/images/apples.jpg")).toBe("/images/apples.jpg");
+    expect(sanitizeSafeImageUrl("//evil.example.com/apples.jpg")).toBeNull();
+    expect(sanitizeSafeImageUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeSafeImageUrl("https://cdn.example.com/water.jpg")).toBeNull();
+
+    vi.stubEnv(
+      "NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS",
+      "https://cdn.example.com,https://storage.googleapis.com",
+    );
+    expect(sanitizeSafeImageUrl("https://cdn.example.com/water.jpg")).toBe(
+      "https://cdn.example.com/water.jpg",
+    );
+    expect(sanitizeSafeImageUrl("https://storage.googleapis.com/bucket/item.webp")).toBe(
+      "https://storage.googleapis.com/bucket/item.webp",
+    );
+    expect(sanitizeSafeImageUrl("https://untrusted.example.com/water.jpg")).toBeNull();
+  });
+
+  it("renders approved remote images and falls back to placeholder when unapproved", () => {
+    const { rerender } = render(<ProductImageFrame product={SAMPLE_PRODUCT_B} />);
+    expect(screen.queryByRole("img", { name: "Sparkling Ballygowan Water" })).not.toBeInTheDocument();
+
+    vi.stubEnv("NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS", "https://cdn.example.com");
+    rerender(<ProductImageFrame product={SAMPLE_PRODUCT_B} />);
+    expect(screen.getByRole("img", { name: "Sparkling Ballygowan Water" })).toBeInTheDocument();
   });
 });

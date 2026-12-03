@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { getApiBaseUrl, resolveApiBaseUrl } from "@/lib/env";
+import {
+  getAllowedImageOrigins,
+  getApiBaseUrl,
+  resolveAllowedImageOrigins,
+  resolveApiBaseUrl,
+} from "@/lib/env";
 
 describe("env configuration", () => {
   it("falls back to localhost backend URL in non-production environments", () => {
@@ -63,6 +68,34 @@ describe("env configuration", () => {
       } else {
         process.env.NEXT_PUBLIC_APP_ENV = prevAppEnv;
       }
+    }
+  });
+
+  it("parses and validates approved external image origins", () => {
+    expect(resolveAllowedImageOrigins(undefined, "production")).toEqual([]);
+    expect(resolveAllowedImageOrigins(" ,  ", "development")).toEqual([]);
+    expect(
+      resolveAllowedImageOrigins(
+        "https://cdn.grocerystore.ie/assets/, https://storage.googleapis.com, https://cdn.grocerystore.ie",
+        "production",
+      ),
+    ).toEqual(["https://cdn.grocerystore.ie", "https://storage.googleapis.com"]);
+
+    expect(() =>
+      resolveAllowedImageOrigins("http://insecure.example.com", "production"),
+    ).toThrow(/https in production/);
+    expect(() =>
+      resolveAllowedImageOrigins("not-a-valid-origin", "development"),
+    ).toThrow(/Invalid NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS/);
+    expect(() =>
+      resolveAllowedImageOrigins("ftp://cdn.grocerystore.ie", "development"),
+    ).toThrow(/http or https/);
+
+    vi.stubEnv("NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS", "https://storage.googleapis.com");
+    try {
+      expect(getAllowedImageOrigins()).toEqual(["https://storage.googleapis.com"]);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });
