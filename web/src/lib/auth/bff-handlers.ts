@@ -124,6 +124,18 @@ async function rotateSessionAndFetchUser(params: {
   | { ok: false; response: Response }
 > {
   const clearCookieHeader = buildClearedCookieHeader(params.isProd);
+  const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
+  if (rexp <= params.nowSec) {
+    return {
+      ok: false,
+      response: jsonError(
+        401,
+        "SESSION_EXPIRED",
+        "Your session has expired. Please sign in again.",
+        { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
+      ),
+    };
+  }
 
   try {
     const rotated = await unwrapApiResult(
@@ -131,6 +143,20 @@ async function rotateSessionAndFetchUser(params: {
         body: { refresh_token: params.session.rt },
       }),
     );
+
+    const remainingRefreshSeconds = rexp - params.nowSec;
+    if (remainingRefreshSeconds <= 0) {
+      await bestEffortRevokeTokens(params.client, rotated.access_token, rotated.refresh_token);
+      return {
+        ok: false,
+        response: jsonError(
+          401,
+          "SESSION_EXPIRED",
+          "Your session has expired. Please sign in again.",
+          { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
+        ),
+      };
+    }
 
     let me: AuthenticatedUser;
     try {
@@ -159,13 +185,12 @@ async function rotateSessionAndFetchUser(params: {
       };
     }
 
-    const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
-    const remainingRefreshSeconds = Math.max(rotated.expires_in, rexp - params.nowSec);
+    const boundedAccessExp = Math.min(params.nowSec + rotated.expires_in, rexp);
     const cookieHeader = buildActiveCookieHeader({
       session: {
         at: rotated.access_token,
         rt: rotated.refresh_token,
-        exp: params.nowSec + rotated.expires_in,
+        exp: boundedAccessExp,
         rexp,
       },
       maxAgeSeconds: remainingRefreshSeconds,
@@ -463,6 +488,29 @@ export async function handleAuthRefreshPost(
   );
 }
 
+async function revokeOnBackend(
+  client: ApiClient,
+  accessToken: string,
+  refreshToken: string,
+): Promise<"revoked" | "unauthenticated" | "unavailable"> {
+  try {
+    await unwrapApiResult(
+      client.POST("/api/v1/auth/logout", {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: { refresh_token: refreshToken },
+      }),
+    );
+    return "revoked";
+  } catch (error) {
+    if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
+      return "unauthenticated";
+    }
+    return "unavailable";
+  }
+}
+
 export async function handleAuthLogoutPost(
   request: Request,
   cookieValue: string | undefined,
@@ -480,36 +528,115 @@ export async function handleAuthLogoutPost(
     nowSeconds: nowSec,
   });
 
-  if (session) {
-    const client = createApiClient({
-      baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-      fetch: deps.fetch,
-    });
+  if (!session) {
+    return Response.json(
+      { ok: true },
+      {
+        status: 200,
+        headers: {
+          "Set-Cookie": clearCookieHeader,
+          "Cache-Control": "no-store",
+        },
+      },
+    );
+  }
 
-    if (isAccessTokenExpired(session, nowSec)) {
-      try {
-        const rotated = await unwrapApiResult(
-          client.POST("/api/v1/auth/refresh", {
-            body: { refresh_token: session.rt },
-          }),
-        );
-        await bestEffortRevokeTokens(client, rotated.access_token, rotated.refresh_token);
-      } catch {
-        await bestEffortRevokeTokens(client, session.at, session.rt);
-      }
-    } else {
-      await bestEffortRevokeTokens(client, session.at, session.rt);
+  const client = createApiClient({
+    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
+    fetch: deps.fetch,
+  });
+
+  if (!isAccessTokenExpired(session, nowSec)) {
+    const directOutcome = await revokeOnBackend(client, session.at, session.rt);
+    if (directOutcome === "revoked") {
+      return Response.json(
+        { ok: true },
+        {
+          status: 200,
+          headers: {
+            "Set-Cookie": clearCookieHeader,
+            "Cache-Control": "no-store",
+          },
+        },
+      );
+    }
+    if (directOutcome === "unavailable") {
+      return jsonError(
+        503,
+        "LOGOUT_FAILED",
+        "Unable to sign out right now because the authentication service could not be reached. Please try again.",
+        { "Cache-Control": "no-store" },
+      );
     }
   }
 
-  return Response.json(
-    { ok: true },
-    {
-      status: 200,
-      headers: {
-        "Set-Cookie": clearCookieHeader,
-        "Cache-Control": "no-store",
+  // Access token is expired or rejected with 401: refresh once so we can revoke the family.
+  try {
+    const rotated = await unwrapApiResult(
+      client.POST("/api/v1/auth/refresh", {
+        body: { refresh_token: session.rt },
+      }),
+    );
+
+    const rotatedOutcome = await revokeOnBackend(
+      client,
+      rotated.access_token,
+      rotated.refresh_token,
+    );
+    if (rotatedOutcome === "unavailable") {
+      const rexp = session.rexp ?? nowSec + DEFAULT_REFRESH_TTL_SECONDS;
+      const remainingRefreshSeconds = Math.max(0, rexp - nowSec);
+      const headers: HeadersInit = { "Cache-Control": "no-store" };
+      if (remainingRefreshSeconds > 0) {
+        headers["Set-Cookie"] = buildActiveCookieHeader({
+          session: {
+            at: rotated.access_token,
+            rt: rotated.refresh_token,
+            exp: Math.min(nowSec + rotated.expires_in, rexp),
+            rexp,
+          },
+          maxAgeSeconds: remainingRefreshSeconds,
+          keyring: deps.keyring,
+          isProd,
+        });
+      }
+      return jsonError(
+        503,
+        "LOGOUT_FAILED",
+        "Unable to sign out right now because the authentication service could not be reached. Please try again.",
+        headers,
+      );
+    }
+
+    return Response.json(
+      { ok: true },
+      {
+        status: 200,
+        headers: {
+          "Set-Cookie": clearCookieHeader,
+          "Cache-Control": "no-store",
+        },
       },
-    },
-  );
+    );
+  } catch (error) {
+    if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
+      // Refresh token is already expired, revoked, or invalid on backend.
+      return Response.json(
+        { ok: true },
+        {
+          status: 200,
+          headers: {
+            "Set-Cookie": clearCookieHeader,
+            "Cache-Control": "no-store",
+          },
+        },
+      );
+    }
+    return jsonError(
+      503,
+      "LOGOUT_FAILED",
+      "Unable to sign out right now because the authentication service could not be reached. Please try again.",
+      { "Cache-Control": "no-store" },
+    );
+  }
 }
