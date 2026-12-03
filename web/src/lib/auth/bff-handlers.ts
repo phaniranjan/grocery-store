@@ -1,15 +1,18 @@
 import { createApiClient, unwrapApiResult, type ApiClient } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
 import { validateSameOriginRequest } from "@/lib/auth/csrf";
-import { isAdminRole } from "@/lib/auth/roles";
+import { isAdminRole, type AuthenticatedUser } from "@/lib/auth/roles";
 import {
+  DEFAULT_REFRESH_TTL_SECONDS,
   buildSessionCookieOptions,
   getSessionCookieName,
+  isAccessTokenExpired,
   isProductionRuntime,
   sealSessionCookie,
   serializeSetCookieHeader,
   unsealSessionCookie,
   type SessionKeyring,
+  type StoredSession,
 } from "@/lib/auth/session";
 import { getServerApiBaseUrl } from "@/lib/env";
 
@@ -81,7 +84,117 @@ async function bestEffortRevokeTokens(
       body: { refresh_token: refreshToken },
     });
   } catch {
-    // Best-effort revocation; caller error response remains authoritative
+    // Best-effort revocation; caller response remains authoritative
+  }
+}
+
+function buildClearedCookieHeader(isProd: boolean): string {
+  return serializeSetCookieHeader(
+    getSessionCookieName(isProd),
+    "",
+    buildSessionCookieOptions({ maxAgeSeconds: 0, isProduction: isProd }),
+  );
+}
+
+function buildActiveCookieHeader(params: {
+  session: StoredSession;
+  maxAgeSeconds: number;
+  keyring?: SessionKeyring;
+  isProd: boolean;
+}): string {
+  const sealed = sealSessionCookie(params.session, { keyring: params.keyring });
+  return serializeSetCookieHeader(
+    getSessionCookieName(params.isProd),
+    sealed,
+    buildSessionCookieOptions({
+      maxAgeSeconds: params.maxAgeSeconds,
+      isProduction: params.isProd,
+    }),
+  );
+}
+
+async function rotateSessionAndFetchUser(params: {
+  client: ApiClient;
+  session: StoredSession;
+  nowSec: number;
+  keyring?: SessionKeyring;
+  isProd: boolean;
+}): Promise<
+  | { ok: true; user: AuthenticatedUser; cookieHeader: string }
+  | { ok: false; response: Response }
+> {
+  const clearCookieHeader = buildClearedCookieHeader(params.isProd);
+
+  try {
+    const rotated = await unwrapApiResult(
+      params.client.POST("/api/v1/auth/refresh", {
+        body: { refresh_token: params.session.rt },
+      }),
+    );
+
+    let me: AuthenticatedUser;
+    try {
+      me = await unwrapApiResult(
+        params.client.GET("/api/v1/auth/me", {
+          headers: {
+            Authorization: `Bearer ${rotated.access_token}`,
+          },
+        }),
+      );
+    } catch (meError) {
+      await bestEffortRevokeTokens(params.client, rotated.access_token, rotated.refresh_token);
+      throw meError;
+    }
+
+    if (!isAdminRole(me.role)) {
+      await bestEffortRevokeTokens(params.client, rotated.access_token, rotated.refresh_token);
+      return {
+        ok: false,
+        response: jsonError(
+          403,
+          "ADMIN_ROLE_REQUIRED",
+          "Store Manager or Admin role is required to access the Admin Portal.",
+          { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
+        ),
+      };
+    }
+
+    const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
+    const remainingRefreshSeconds = Math.max(rotated.expires_in, rexp - params.nowSec);
+    const cookieHeader = buildActiveCookieHeader({
+      session: {
+        at: rotated.access_token,
+        rt: rotated.refresh_token,
+        exp: params.nowSec + rotated.expires_in,
+        rexp,
+      },
+      maxAgeSeconds: remainingRefreshSeconds,
+      keyring: params.keyring,
+      isProd: params.isProd,
+    });
+
+    return { ok: true, user: me, cookieHeader };
+  } catch (error) {
+    if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
+      return {
+        ok: false,
+        response: jsonError(
+          401,
+          error.code || "SESSION_EXPIRED",
+          "Your session has expired or been revoked. Please sign in again.",
+          { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
+        ),
+      };
+    }
+    return {
+      ok: false,
+      response: jsonError(
+        503,
+        "AUTH_SERVICE_UNAVAILABLE",
+        "Unable to refresh session right now.",
+        { "Cache-Control": "no-store" },
+      ),
+    };
   }
 }
 
@@ -127,7 +240,7 @@ export async function handleAdminLoginPost(
       }),
     );
 
-    let me;
+    let me: AuthenticatedUser;
     try {
       me = await unwrapApiResult(
         client.GET("/api/v1/auth/me", {
@@ -151,21 +264,19 @@ export async function handleAdminLoginPost(
     }
 
     const nowSec = Math.floor((deps.nowMs ?? Date.now()) / 1000);
-    const sealed = sealSessionCookie(
-      {
+    const rexp = nowSec + DEFAULT_REFRESH_TTL_SECONDS;
+    const isProd = deps.isProduction ?? isProductionRuntime();
+    const cookieHeader = buildActiveCookieHeader({
+      session: {
         at: tokens.access_token,
         rt: tokens.refresh_token,
         exp: nowSec + tokens.expires_in,
+        rexp,
       },
-      { keyring: deps.keyring },
-    );
-    const isProd = deps.isProduction ?? isProductionRuntime();
-    const cookieName = getSessionCookieName(isProd);
-    const cookieHeader = serializeSetCookieHeader(
-      cookieName,
-      sealed,
-      buildSessionCookieOptions({ maxAgeSeconds: tokens.expires_in, isProduction: isProd }),
-    );
+      maxAgeSeconds: DEFAULT_REFRESH_TTL_SECONDS,
+      keyring: deps.keyring,
+      isProd,
+    });
 
     return Response.json(
       { user: me },
@@ -194,12 +305,7 @@ export async function handleAuthMeGet(
   deps: BffHandlerDeps = {},
 ): Promise<Response> {
   const isProd = deps.isProduction ?? isProductionRuntime();
-  const cookieName = getSessionCookieName(isProd);
-  const clearCookieHeader = serializeSetCookieHeader(
-    cookieName,
-    "",
-    buildSessionCookieOptions({ maxAgeSeconds: 0, isProduction: isProd }),
-  );
+  const clearCookieHeader = buildClearedCookieHeader(isProd);
 
   const nowSec = Math.floor((deps.nowMs ?? Date.now()) / 1000);
   const session = unsealSessionCookie(cookieValue, {
@@ -217,6 +323,29 @@ export async function handleAuthMeGet(
     baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
     fetch: deps.fetch,
   });
+
+  if (isAccessTokenExpired(session, nowSec)) {
+    const refreshed = await rotateSessionAndFetchUser({
+      client,
+      session,
+      nowSec,
+      keyring: deps.keyring,
+      isProd,
+    });
+    if (!refreshed.ok) {
+      return refreshed.response;
+    }
+    return Response.json(
+      { user: refreshed.user },
+      {
+        status: 200,
+        headers: {
+          "Set-Cookie": refreshed.cookieHeader,
+          "Cache-Control": "no-store",
+        },
+      },
+    );
+  }
 
   try {
     const me = await unwrapApiResult(
@@ -249,10 +378,26 @@ export async function handleAuthMeGet(
     );
   } catch (error) {
     if (error instanceof ApiClientError && error.status === 401) {
-      return jsonError(401, "UNAUTHENTICATED", "Session is no longer valid.", {
-        "Set-Cookie": clearCookieHeader,
-        "Cache-Control": "no-store",
+      const refreshed = await rotateSessionAndFetchUser({
+        client,
+        session,
+        nowSec,
+        keyring: deps.keyring,
+        isProd,
       });
+      if (!refreshed.ok) {
+        return refreshed.response;
+      }
+      return Response.json(
+        { user: refreshed.user },
+        {
+          status: 200,
+          headers: {
+            "Set-Cookie": refreshed.cookieHeader,
+            "Cache-Control": "no-store",
+          },
+        },
+      );
     }
     return jsonError(
       503,
@@ -261,4 +406,110 @@ export async function handleAuthMeGet(
       { "Cache-Control": "no-store" },
     );
   }
+}
+
+export async function handleAuthRefreshPost(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!validateSameOriginRequest(request)) {
+    return jsonError(403, "CSRF_ORIGIN_MISMATCH", "Cross-origin requests are not allowed.");
+  }
+
+  const isProd = deps.isProduction ?? isProductionRuntime();
+  const clearCookieHeader = buildClearedCookieHeader(isProd);
+  const nowSec = Math.floor((deps.nowMs ?? Date.now()) / 1000);
+  const session = unsealSessionCookie(cookieValue, {
+    keyring: deps.keyring,
+    nowSeconds: nowSec,
+  });
+
+  if (!session) {
+    return jsonError(
+      401,
+      "SESSION_EXPIRED",
+      "Your session has expired. Please sign in again.",
+      { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
+    );
+  }
+
+  const client = createApiClient({
+    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
+    fetch: deps.fetch,
+  });
+
+  const refreshed = await rotateSessionAndFetchUser({
+    client,
+    session,
+    nowSec,
+    keyring: deps.keyring,
+    isProd,
+  });
+
+  if (!refreshed.ok) {
+    return refreshed.response;
+  }
+
+  return Response.json(
+    { user: refreshed.user },
+    {
+      status: 200,
+      headers: {
+        "Set-Cookie": refreshed.cookieHeader,
+        "Cache-Control": "no-store",
+      },
+    },
+  );
+}
+
+export async function handleAuthLogoutPost(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!validateSameOriginRequest(request)) {
+    return jsonError(403, "CSRF_ORIGIN_MISMATCH", "Cross-origin requests are not allowed.");
+  }
+
+  const isProd = deps.isProduction ?? isProductionRuntime();
+  const clearCookieHeader = buildClearedCookieHeader(isProd);
+  const nowSec = Math.floor((deps.nowMs ?? Date.now()) / 1000);
+  const session = unsealSessionCookie(cookieValue, {
+    keyring: deps.keyring,
+    nowSeconds: nowSec,
+  });
+
+  if (session) {
+    const client = createApiClient({
+      baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
+      fetch: deps.fetch,
+    });
+
+    if (isAccessTokenExpired(session, nowSec)) {
+      try {
+        const rotated = await unwrapApiResult(
+          client.POST("/api/v1/auth/refresh", {
+            body: { refresh_token: session.rt },
+          }),
+        );
+        await bestEffortRevokeTokens(client, rotated.access_token, rotated.refresh_token);
+      } catch {
+        await bestEffortRevokeTokens(client, session.at, session.rt);
+      }
+    } else {
+      await bestEffortRevokeTokens(client, session.at, session.rt);
+    }
+  }
+
+  return Response.json(
+    { ok: true },
+    {
+      status: 200,
+      headers: {
+        "Set-Cookie": clearCookieHeader,
+        "Cache-Control": "no-store",
+      },
+    },
+  );
 }

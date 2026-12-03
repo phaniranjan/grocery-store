@@ -1,6 +1,23 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import {
+  buildSessionCookieOptions,
+  getSessionCookieName,
+  isProductionRuntime,
+  serializeSetCookieHeader,
+  type SessionCookieOptions,
+} from "@/lib/auth/cookie-config";
+
+export {
+  buildSessionCookieOptions,
+  getSessionCookieName,
+  isProductionRuntime,
+  serializeSetCookieHeader,
+  type SessionCookieOptions,
+};
 
 export const MAX_SESSION_COOKIE_BYTES = 3800;
+export const DEFAULT_REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
+const ACCESS_REFRESH_LEEWAY_SECONDS = 30;
 
 const DEV_SESSION_SECRET = "dev-insecure-web-session-secret-change-in-prod-32chars";
 const MIN_PROD_SECRET_LENGTH = 32;
@@ -12,6 +29,7 @@ export interface StoredSession {
   at: string;
   rt: string;
   exp: number;
+  rexp?: number;
 }
 
 export interface SessionKeyring {
@@ -19,56 +37,12 @@ export interface SessionKeyring {
   keys: Record<string, string>;
 }
 
-export interface SessionCookieOptions {
-  httpOnly: true;
-  secure: boolean;
-  sameSite: "lax";
-  path: "/";
-  maxAge: number;
-}
-
-export function isProductionRuntime(): boolean {
-  if (process.env.NODE_ENV === "production") {
-    return true;
-  }
-  const appEnv = process.env.APP_ENV?.trim() || process.env.NEXT_PUBLIC_APP_ENV?.trim();
-  return appEnv === "production";
-}
-
-export function getSessionCookieName(isProduction: boolean = isProductionRuntime()): string {
-  return isProduction ? "__Host-grocery_session" : "grocery_session";
-}
-
-export function buildSessionCookieOptions(params: {
-  maxAgeSeconds: number;
-  isProduction?: boolean;
-}): SessionCookieOptions {
-  const isProd = params.isProduction ?? isProductionRuntime();
-  return {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: "lax",
-    path: "/",
-    maxAge: Math.max(0, Math.floor(params.maxAgeSeconds)),
-  };
-}
-
-export function serializeSetCookieHeader(
-  name: string,
-  value: string,
-  options: SessionCookieOptions,
-): string {
-  const segments = [
-    `${name}=${value}`,
-    `Path=${options.path}`,
-    `Max-Age=${options.maxAge}`,
-    "HttpOnly",
-    "SameSite=Lax",
-  ];
-  if (options.secure) {
-    segments.push("Secure");
-  }
-  return segments.join("; ");
+export function isAccessTokenExpired(
+  session: Pick<StoredSession, "exp">,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+  leewaySeconds: number = ACCESS_REFRESH_LEEWAY_SECONDS,
+): boolean {
+  return session.exp <= nowSeconds + leewaySeconds;
 }
 
 export function resolveSessionKeyring(): SessionKeyring {
@@ -105,7 +79,9 @@ export function resolveSessionKeyring(): SessionKeyring {
         }
       }
     } catch {
-      throw new Error("WEB_SESSION_PREVIOUS_SECRETS must be valid JSON mapping versions to secrets.");
+      throw new Error(
+        "WEB_SESSION_PREVIOUS_SECRETS must be valid JSON mapping versions to secrets.",
+      );
     }
   }
 
@@ -194,7 +170,12 @@ export function unsealSessionCookie(
     }
 
     const nowSec = options.nowSeconds ?? Math.floor(Date.now() / 1000);
-    if (parsed.exp <= nowSec) {
+    const hardExpiry =
+      typeof parsed.rexp === "number" && Number.isFinite(parsed.rexp)
+        ? parsed.rexp
+        : parsed.exp;
+
+    if (hardExpiry <= nowSec) {
       return null;
     }
 
@@ -202,6 +183,9 @@ export function unsealSessionCookie(
       at: parsed.at,
       rt: parsed.rt,
       exp: parsed.exp,
+      ...(typeof parsed.rexp === "number" && Number.isFinite(parsed.rexp)
+        ? { rexp: parsed.rexp }
+        : {}),
     };
   } catch {
     return null;

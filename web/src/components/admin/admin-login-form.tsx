@@ -12,7 +12,14 @@ interface BffErrorPayload {
   };
 }
 
-export function AdminLoginForm() {
+export interface AdminLoginFormProps {
+  initialNotice?: {
+    tone: "info" | "warning";
+    message: string;
+  };
+}
+
+export function AdminLoginForm({ initialNotice }: AdminLoginFormProps) {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -68,6 +75,19 @@ export function AdminLoginForm() {
 
   return (
     <form onSubmit={handleSubmit} noValidate className="space-y-4">
+      {initialNotice ? (
+        <div
+          role="status"
+          className={
+            initialNotice.tone === "warning"
+              ? "rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-900"
+              : "rounded-lg border border-brand-600/20 bg-brand-50 px-3.5 py-2.5 text-sm text-brand-900"
+          }
+        >
+          {initialNotice.message}
+        </div>
+      ) : null}
+
       <Input
         id="admin-email"
         name="email"

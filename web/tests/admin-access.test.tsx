@@ -9,6 +9,11 @@ const getAdminSessionUserMock = vi.fn();
 
 vi.mock("next/navigation", () => ({
   redirect: (target: string) => redirectMock(target),
+  useRouter: () => ({
+    push: vi.fn(),
+    replace: vi.fn(),
+    refresh: vi.fn(),
+  }),
 }));
 
 vi.mock("@/lib/auth/server-session", () => ({
@@ -69,5 +74,18 @@ describe("AdminHomePage role and session enforcement", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("admin@grocerystore.ie")).toBeInTheDocument();
     expect(screen.getByText("ADMIN")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /sign out/i })).toBeInTheDocument();
+  });
+
+  it("renders session recovery component when access token expired during valid refresh window", async () => {
+    getAdminSessionUserMock.mockResolvedValueOnce({ status: "needs_refresh" });
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ user: { role: "ADMIN" } }), { status: 200 }),
+    );
+
+    const ui = await AdminHomePage();
+    render(ui);
+
+    expect(screen.getByText(/refreshing your admin session/i)).toBeInTheDocument();
   });
 });

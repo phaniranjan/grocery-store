@@ -4,6 +4,7 @@ import {
   MAX_SESSION_COOKIE_BYTES,
   buildSessionCookieOptions,
   getSessionCookieName,
+  isAccessTokenExpired,
   isProductionRuntime,
   resolveSessionKeyring,
   sealSessionCookie,
@@ -20,6 +21,7 @@ describe("encrypted HttpOnly session cookie", () => {
       at: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "a".repeat(160) + ".sig",
       rt: "opaque-refresh-token-" + "b".repeat(40),
       exp: nowSec + 900,
+      rexp: nowSec + 2_592_000,
     };
 
     const sealed = sealSessionCookie(session, {
@@ -36,12 +38,13 @@ describe("encrypted HttpOnly session cookie", () => {
     expect(unsealed).toEqual(session);
   });
 
-  it("rejects tampered tokens and enforces server-side expiry", () => {
+  it("rejects tampered tokens and enforces server-side refresh expiry while allowing access refresh window", () => {
     const nowSec = 1_800_000_000;
     const session: StoredSession = {
       at: "access-token",
       rt: "refresh-token",
       exp: nowSec + 60,
+      rexp: nowSec + 3600,
     };
     const keyring = { activeVersion: "v1", keys: { v1: TEST_SECRET } };
     const sealed = sealSessionCookie(session, { keyring });
@@ -51,8 +54,14 @@ describe("encrypted HttpOnly session cookie", () => {
     const tampered = `${parts[0]}.${parts[1]}.${parts[2]}.AAAA${parts[3]?.slice(4)}`;
     expect(unsealSessionCookie(tampered, { keyring, nowSeconds: nowSec })).toBeNull();
 
+    // Access token is expired at nowSec + 60, but refresh session remains active until nowSec + 3600
+    expect(isAccessTokenExpired(session, nowSec)).toBe(false);
+    expect(isAccessTokenExpired(session, nowSec + 35, 30)).toBe(true);
+    expect(unsealSessionCookie(sealed, { keyring, nowSeconds: nowSec + 120 })).toEqual(session);
+
+    // Hard refresh session expiry invalidates the sealed session completely
     expect(
-      unsealSessionCookie(sealed, { keyring, nowSeconds: nowSec + 60 }),
+      unsealSessionCookie(sealed, { keyring, nowSeconds: nowSec + 3600 }),
     ).toBeNull();
   });
 
@@ -60,7 +69,12 @@ describe("encrypted HttpOnly session cookie", () => {
     const nowSec = 1_800_000_000;
     const oldSecret = "old-rotation-secret-key-at-least-32-chars!";
     const newSecret = "new-rotation-secret-key-at-least-32-chars!";
-    const session: StoredSession = { at: "at-1", rt: "rt-1", exp: nowSec + 300 };
+    const session: StoredSession = {
+      at: "at-1",
+      rt: "rt-1",
+      exp: nowSec + 300,
+      rexp: nowSec + 3600,
+    };
 
     const sealedWithV1 = sealSessionCookie(session, {
       keyring: { activeVersion: "v1", keys: { v1: oldSecret } },
