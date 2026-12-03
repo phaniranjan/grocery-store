@@ -4,6 +4,75 @@
  */
 
 export interface paths {
+    "/api/v1/admin/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a product category or sub-category */
+        post: operations["create_category_api_v1_admin_categories_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/categories/{category_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an empty category */
+        delete: operations["delete_category_api_v1_admin_categories__category_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update a product category */
+        patch: operations["update_category_api_v1_admin_categories__category_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/products": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a product and its initial inventory item */
+        post: operations["create_product_api_v1_admin_products_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/products/{product_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update product metadata or active status */
+        patch: operations["update_product_api_v1_admin_products__product_id__patch"];
+        trace?: never;
+    };
     "/api/v1/auth/login": {
         parameters: {
             query?: never;
@@ -123,6 +192,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List active 2-level storefront category tree */
+        get: operations["list_categories_api_v1_categories_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/customers/me": {
         parameters: {
             query?: never;
@@ -176,6 +262,40 @@ export interface paths {
         head?: never;
         /** Update a saved delivery address */
         patch: operations["update_my_address_api_v1_customers_me_addresses__address_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/products": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search and filter active storefront products */
+        get: operations["list_products_api_v1_products_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get active product details, tax badge, and stock availability */
+        get: operations["get_product_api_v1_products__product_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/health/live": {
@@ -263,6 +383,106 @@ export interface components {
             /** Is Active */
             is_active: boolean;
             role: components["schemas"]["UserRole"];
+        };
+        /**
+         * CategoryCreateRequest
+         * @description Payload for creating a root department or child category.
+         */
+        CategoryCreateRequest: {
+            /** Image Url */
+            image_url?: string | null;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /** Parent Id */
+            parent_id?: string | null;
+            /** Slug */
+            slug?: string | null;
+            /**
+             * Sort Order
+             * @default 0
+             */
+            sort_order: number;
+        };
+        /**
+         * CategoryResponse
+         * @description Serialized category entity.
+         */
+        CategoryResponse: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Image Url */
+            image_url: string | null;
+            /** Is Active */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /** Parent Id */
+            parent_id: string | null;
+            /** Slug */
+            slug: string;
+            /** Sort Order */
+            sort_order: number;
+        };
+        /**
+         * CategoryTreeNodeResponse
+         * @description Two-level nested category node for storefront navigation.
+         */
+        CategoryTreeNodeResponse: {
+            /** Children */
+            children?: components["schemas"]["CategoryResponse"][];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Image Url */
+            image_url: string | null;
+            /** Is Active */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /** Parent Id */
+            parent_id: string | null;
+            /** Slug */
+            slug: string;
+            /** Sort Order */
+            sort_order: number;
+        };
+        /**
+         * CategoryUpdateRequest
+         * @description Partial update payload for an existing product category.
+         */
+        CategoryUpdateRequest: {
+            /** Image Url */
+            image_url?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Name */
+            name?: string | null;
+            /** Parent Id */
+            parent_id?: string | null;
+            /** Slug */
+            slug?: string | null;
+            /** Sort Order */
+            sort_order?: number | null;
         };
         /**
          * CreateCustomerAddressRequest
@@ -421,6 +641,205 @@ export interface components {
             message: string;
         };
         /**
+         * PricingUnit
+         * @description Supported grocery pricing units (fixed pre-packed unit or estimated weight per kg).
+         * @enum {string}
+         */
+        PricingUnit: "UNIT" | "KG";
+        /**
+         * ProductCreateRequest
+         * @description Admin payload for creating a grocery product alongside its initial stock record.
+         */
+        ProductCreateRequest: {
+            /** Allergens */
+            allergens?: string[];
+            /** Barcode */
+            barcode?: string | null;
+            /** Brand */
+            brand?: string | null;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /** Compare At Price */
+            compare_at_price?: number | string | null;
+            /**
+             * Deposit Amount Eur
+             * @default 0.00
+             */
+            deposit_amount_eur: number | string;
+            /** Description */
+            description?: string | null;
+            /** Dietary Tags */
+            dietary_tags?: string[];
+            /** Estimated Weight Grams */
+            estimated_weight_grams?: number | null;
+            /** Image Url */
+            image_url?: string | null;
+            /**
+             * Initial Stock Qty
+             * @default 0.000
+             */
+            initial_stock_qty: number | string;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Is Age Restricted
+             * @default false
+             */
+            is_age_restricted: boolean;
+            /**
+             * Low Stock Threshold
+             * @default 5.000
+             */
+            low_stock_threshold: number | string;
+            /** Name */
+            name: string;
+            /** @default UNIT */
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /** Sku */
+            sku: string;
+            /** Slug */
+            slug?: string | null;
+            /**
+             * Tax Category Id
+             * Format: uuid
+             */
+            tax_category_id: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /** Unit Price Incl Vat */
+            unit_price_incl_vat: number | string;
+        };
+        /**
+         * ProductListResponse
+         * @description Paginated storefront product listing response.
+         */
+        ProductListResponse: {
+            /** Items */
+            items: components["schemas"]["ProductResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * ProductResponse
+         * @description Serialized product detail with tax badge and live stock availability.
+         */
+        ProductResponse: {
+            /** Allergens */
+            allergens: string[];
+            /** Available Qty */
+            available_qty: string;
+            /** Barcode */
+            barcode: string | null;
+            /** Brand */
+            brand: string | null;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /** Compare At Price */
+            compare_at_price: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Deposit Amount Eur */
+            deposit_amount_eur: string;
+            /** Description */
+            description: string | null;
+            /** Dietary Tags */
+            dietary_tags: string[];
+            /** Estimated Weight Grams */
+            estimated_weight_grams: number | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Image Url */
+            image_url: string | null;
+            /** In Stock */
+            in_stock: boolean;
+            /** Is Active */
+            is_active: boolean;
+            /** Is Age Restricted */
+            is_age_restricted: boolean;
+            /** Low Stock */
+            low_stock: boolean;
+            /** Name */
+            name: string;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /** Sku */
+            sku: string;
+            /** Slug */
+            slug: string;
+            tax_category: components["schemas"]["TaxCategorySummaryResponse"];
+            /**
+             * Tax Category Id
+             * Format: uuid
+             */
+            tax_category_id: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /** Unit Price Incl Vat */
+            unit_price_incl_vat: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * ProductSortOrder
+         * @description Supported storefront product sort keys.
+         * @enum {string}
+         */
+        ProductSortOrder: "relevance" | "name_asc" | "price_asc" | "price_desc" | "newest";
+        /**
+         * ProductUpdateRequest
+         * @description Partial admin update payload for product metadata and active status.
+         */
+        ProductUpdateRequest: {
+            /** Allergens */
+            allergens?: string[] | null;
+            /** Barcode */
+            barcode?: string | null;
+            /** Brand */
+            brand?: string | null;
+            /** Category Id */
+            category_id?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Dietary Tags */
+            dietary_tags?: string[] | null;
+            /** Estimated Weight Grams */
+            estimated_weight_grams?: number | null;
+            /** Image Url */
+            image_url?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Is Age Restricted */
+            is_age_restricted?: boolean | null;
+            /** Name */
+            name?: string | null;
+            pricing_unit?: components["schemas"]["PricingUnit"] | null;
+            /** Slug */
+            slug?: string | null;
+            /** Unit Display Label */
+            unit_display_label?: string | null;
+        };
+        /**
          * RefreshRequest
          * @description Refresh token rotation payload.
          */
@@ -460,6 +879,23 @@ export interface components {
          * @enum {string}
          */
         SubstitutionPreference: "ALLOW_SIMILAR" | "REFUND";
+        /**
+         * TaxCategorySummaryResponse
+         * @description Compact configured Irish VAT badge attached to product responses.
+         */
+        TaxCategorySummaryResponse: {
+            /** Code */
+            code: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Rate */
+            rate: string;
+        };
         /**
          * UpdateCustomerAddressRequest
          * @description Partial update payload for an existing customer delivery address.
@@ -525,6 +961,171 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    create_category_api_v1_admin_categories_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CategoryCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CategoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_category_api_v1_admin_categories__category_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                category_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_category_api_v1_admin_categories__category_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                category_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CategoryUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CategoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_product_api_v1_admin_products_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_product_api_v1_admin_products__product_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     login_api_v1_auth_login_post: {
         parameters: {
             query?: never;
@@ -741,6 +1342,26 @@ export interface operations {
             };
         };
     };
+    list_categories_api_v1_categories_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CategoryTreeNodeResponse"][];
+                };
+            };
+        };
+    };
     get_my_profile_api_v1_customers_me_get: {
         parameters: {
             query?: never;
@@ -916,6 +1537,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CustomerAddressResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_products_api_v1_products_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                category_id?: string | null;
+                dietary?: string[] | null;
+                in_stock_only?: boolean;
+                sort?: components["schemas"]["ProductSortOrder"];
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_product_api_v1_products__product_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductResponse"];
                 };
             };
             /** @description Validation Error */

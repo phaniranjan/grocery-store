@@ -1,0 +1,440 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from types import TracebackType
+from uuid import UUID, uuid4
+
+import pytest
+from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainError
+from app.core.security import UserRole
+from app.modules.audit.models import AuditLogModel
+from app.modules.catalogue.models import CategoryModel, PricingUnit, ProductModel
+from app.modules.catalogue.schemas import (
+    CategoryCreateRequest,
+    CategoryUpdateRequest,
+    ProductCreateRequest,
+    ProductListQuery,
+    ProductSortOrder,
+    ProductUpdateRequest,
+)
+from app.modules.catalogue.service import CatalogueService
+from app.modules.inventory.models import InventoryItemModel
+from app.modules.pricing_vat.models import TaxCategoryModel
+from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
+
+
+class _FakeUoW:
+    def __init__(self) -> None:
+        self.session: object = object()
+        self.committed = False
+        self.rolled_back = False
+        self.rollback_count = 0
+
+    async def __aenter__(self) -> "_FakeUoW":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if not self.committed and not self.rolled_back:
+            await self.rollback()
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+        self.rollback_count += 1
+
+
+class _InMemoryCatalogueStore:
+    def __init__(self) -> None:
+        self.categories: dict[UUID, CategoryModel] = {}
+        self.tax_categories: dict[UUID, TaxCategoryModel] = {}
+        self.products: dict[UUID, ProductModel] = {}
+        self.inventory: dict[UUID, InventoryItemModel] = {}
+        self.audit_logs: list[AuditLogModel] = []
+
+
+class _FakeCatalogueRepo:
+    def __init__(self, store: _InMemoryCatalogueStore) -> None:
+        self._store = store
+
+    async def list_active_categories(self) -> list[CategoryModel]:
+        return sorted(
+            [c for c in self._store.categories.values() if c.is_active],
+            key=lambda c: (c.sort_order, c.name),
+        )
+
+    async def get_category_by_id(
+        self, category_id: UUID, *, for_update: bool = False
+    ) -> CategoryModel | None:
+        _ = for_update
+        return self._store.categories.get(category_id)
+
+    async def get_category_by_slug(self, slug: str) -> CategoryModel | None:
+        for cat in self._store.categories.values():
+            if cat.slug == slug:
+                return cat
+        return None
+
+    async def list_child_category_ids(self, parent_id: UUID) -> list[UUID]:
+        return [c.id for c in self._store.categories.values() if c.parent_id == parent_id]
+
+    async def has_child_categories(self, category_id: UUID) -> bool:
+        return any(c.parent_id == category_id for c in self._store.categories.values())
+
+    async def has_products_in_category(self, category_id: UUID) -> bool:
+        return any(p.category_id == category_id for p in self._store.products.values())
+
+    async def add_category(self, category: CategoryModel) -> CategoryModel:
+        self._store.categories[category.id] = category
+        return category
+
+    async def delete_category(self, category: CategoryModel) -> None:
+        self._store.categories.pop(category.id, None)
+
+    async def get_tax_category_by_id(self, tax_category_id: UUID) -> TaxCategoryModel | None:
+        return self._store.tax_categories.get(tax_category_id)
+
+    async def get_product_by_sku(self, sku: str) -> ProductModel | None:
+        for p in self._store.products.values():
+            if p.sku == sku:
+                return p
+        return None
+
+    async def get_product_by_slug(self, slug: str) -> ProductModel | None:
+        for p in self._store.products.values():
+            if p.slug == slug:
+                return p
+        return None
+
+    async def add_product(self, product: ProductModel) -> ProductModel:
+        self._store.products[product.id] = product
+        return product
+
+    async def add_inventory_item(self, item: InventoryItemModel) -> InventoryItemModel:
+        self._store.inventory[item.product_id] = item
+        return item
+
+    async def get_product_detail(
+        self,
+        product_id: UUID,
+        *,
+        include_inactive: bool = False,
+        for_update: bool = False,
+    ) -> tuple[ProductModel, TaxCategoryModel, InventoryItemModel] | None:
+        _ = for_update
+        product = self._store.products.get(product_id)
+        if product is None or (not include_inactive and not product.is_active):
+            return None
+        tax_cat = self._store.tax_categories[product.tax_category_id]
+        inv = self._store.inventory[product.id]
+        return product, tax_cat, inv
+
+    async def list_products(
+        self,
+        *,
+        q: str | None,
+        category_ids: list[UUID] | None,
+        dietary: list[str] | None,
+        in_stock_only: bool,
+        sort: ProductSortOrder,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]], int]:
+        rows: list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]] = []
+        for p in self._store.products.values():
+            if not p.is_active:
+                continue
+            if category_ids is not None and p.category_id not in category_ids:
+                continue
+            if dietary and not set(dietary).issubset(set(p.dietary_tags)):
+                continue
+            inv = self._store.inventory[p.id]
+            available = inv.on_hand_qty - inv.reserved_qty
+            if in_stock_only and available <= Decimal("0"):
+                continue
+            if q:
+                needle = q.strip().lower()
+                haystack = f"{p.name} {p.brand or ''} {p.description or ''}".lower()
+                if needle not in haystack:
+                    continue
+            tax_cat = self._store.tax_categories[p.tax_category_id]
+            rows.append((p, tax_cat, inv))
+
+        if sort == ProductSortOrder.PRICE_ASC:
+            rows.sort(key=lambda r: (r[0].unit_price_incl_vat, r[0].name))
+        elif sort == ProductSortOrder.PRICE_DESC:
+            rows.sort(key=lambda r: (-r[0].unit_price_incl_vat, r[0].name))
+        elif sort == ProductSortOrder.NEWEST:
+            rows.sort(key=lambda r: r[0].created_at, reverse=True)
+        else:
+            rows.sort(key=lambda r: r[0].name)
+
+        total = len(rows)
+        return rows[offset : offset + limit], total
+
+
+class _FakeAuditRepo:
+    def __init__(self, store: _InMemoryCatalogueStore) -> None:
+        self._store = store
+
+    async def add_entry(self, entry: AuditLogModel) -> AuditLogModel:
+        self._store.audit_logs.append(entry)
+        return entry
+
+
+def _seed_tax_category(store: _InMemoryCatalogueStore) -> TaxCategoryModel:
+    tax_cat = TaxCategoryModel(
+        id=uuid4(),
+        code="ZERO",
+        name="Zero Rated Food",
+        rate=Decimal("0.0000"),
+        is_active=True,
+    )
+    store.tax_categories[tax_cat.id] = tax_cat
+    return tax_cat
+
+
+def _build_service(
+    store: _InMemoryCatalogueStore,
+    uow_log: list[_FakeUoW],
+    now: datetime,
+) -> CatalogueService:
+    def uow_factory() -> _FakeUoW:
+        uow = _FakeUoW()
+        uow_log.append(uow)
+        return uow
+
+    return CatalogueService(
+        uow_factory=uow_factory,  # type: ignore[arg-type]
+        catalogue_repo_factory=lambda _s: _FakeCatalogueRepo(store),
+        audit_repo_factory=lambda _s: _FakeAuditRepo(store),
+        clock=lambda: now,
+    )
+
+
+@pytest.mark.unit
+async def test_category_two_level_tree_hierarchy_guards_and_delete_protection() -> None:
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    store = _InMemoryCatalogueStore()
+    uow_log: list[_FakeUoW] = []
+    service = _build_service(store, uow_log, now)
+    actor_id = uuid4()
+
+    dept = await service.create_category(
+        CategoryCreateRequest(name="Fruit & Veg", sort_order=1),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address="192.0.2.1",
+        request_id="req-cat-1",
+    )
+    assert dept.slug == "fruit-veg"
+
+    leaf = await service.create_category(
+        CategoryCreateRequest(name="Organic Berries", parent_id=dept.id, sort_order=2),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address="192.0.2.1",
+        request_id="req-cat-2",
+    )
+
+    other_dept = await service.create_category(
+        CategoryCreateRequest(name="Dairy & Eggs", sort_order=2),
+        actor_user_id=actor_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id=None,
+    )
+
+    # 3rd-level nesting is rejected
+    with pytest.raises(ValidationDomainError) as depth_exc:
+        await service.create_category(
+            CategoryCreateRequest(name="Strawberries", parent_id=leaf.id),
+            actor_user_id=actor_id,
+            actor_role=UserRole.ADMIN,
+            ip_address=None,
+            request_id=None,
+        )
+    assert depth_exc.value.code == "INVALID_CATEGORY_HIERARCHY"
+
+    # Self-parenting and reparenting a root that has children are rejected
+    with pytest.raises(ValidationDomainError):
+        await service.update_category(
+            dept.id,
+            CategoryUpdateRequest(parent_id=dept.id),
+            actor_user_id=actor_id,
+            actor_role=UserRole.ADMIN,
+            ip_address=None,
+            request_id=None,
+        )
+    with pytest.raises(ValidationDomainError):
+        await service.update_category(
+            dept.id,
+            CategoryUpdateRequest(parent_id=other_dept.id),
+            actor_user_id=actor_id,
+            actor_role=UserRole.ADMIN,
+            ip_address=None,
+            request_id=None,
+        )
+
+    # Cannot delete parent category while child category exists
+    with pytest.raises(ConflictError) as in_use_exc:
+        await service.delete_category(
+            dept.id,
+            actor_user_id=actor_id,
+            actor_role=UserRole.ADMIN,
+            ip_address=None,
+            request_id=None,
+        )
+    assert in_use_exc.value.code == "CATEGORY_IN_USE"
+
+    tree = await service.list_category_tree()
+    assert [node.name for node in tree] == ["Fruit & Veg", "Dairy & Eggs"]
+    assert [child.name for child in tree[0].children] == ["Organic Berries"]
+
+    # Deleting empty leaf succeeds and writes audit log
+    await service.delete_category(
+        leaf.id,
+        actor_user_id=actor_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id="req-cat-del",
+    )
+    assert leaf.id not in store.categories
+    assert store.audit_logs[-1].action == "CATEGORY_DELETED"
+
+
+@pytest.mark.unit
+async def test_product_creation_inventory_sync_validation_and_soft_deactivation() -> None:
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    store = _InMemoryCatalogueStore()
+    uow_log: list[_FakeUoW] = []
+    service = _build_service(store, uow_log, now)
+    tax_cat = _seed_tax_category(store)
+    actor_id = uuid4()
+
+    cat = await service.create_category(
+        CategoryCreateRequest(name="Dairy", sort_order=1),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+
+    # KG products require estimated_weight_grams > 0
+    with pytest.raises(ValidationError):
+        ProductCreateRequest(
+            category_id=cat.id,
+            tax_category_id=tax_cat.id,
+            sku="BEEF-001",
+            name="Irish Sirloin Steak",
+            pricing_unit=PricingUnit.KG,
+            unit_display_label="per kg",
+            unit_price_incl_vat=Decimal("18.50"),
+        )
+
+    created = await service.create_product(
+        ProductCreateRequest(
+            category_id=cat.id,
+            tax_category_id=tax_cat.id,
+            sku="MILK-1L",
+            name="Avonmore Whole Milk",
+            brand="Avonmore",
+            description="Fresh Irish whole milk 1L",
+            pricing_unit=PricingUnit.UNIT,
+            unit_display_label="1L",
+            unit_price_incl_vat=Decimal("1.49"),
+            deposit_amount_eur=Decimal("0.00"),
+            allergens=["milk"],
+            dietary_tags=["vegetarian"],
+            initial_stock_qty=Decimal("12.000"),
+            low_stock_threshold=Decimal("3.000"),
+        ),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address="192.0.2.5",
+        request_id="req-prod-1",
+    )
+
+    assert created.slug == "avonmore-whole-milk"
+    assert created.unit_price_incl_vat == Decimal("1.49")
+    assert created.available_qty == Decimal("12.000")
+    assert created.in_stock is True
+    assert created.tax_category.code == "ZERO"
+    assert store.inventory[created.id].on_hand_qty == Decimal("12.000")
+
+    # Deactivation hides product from public storefront while keeping DB record intact
+    deactivated = await service.update_product(
+        created.id,
+        ProductUpdateRequest(is_active=False),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id="req-prod-2",
+    )
+    assert deactivated.is_active is False
+
+    with pytest.raises(NotFoundError):
+        await service.get_public_product(created.id)
+
+    listed = await service.list_public_products(ProductListQuery())
+    assert listed.total == 0
+    assert created.id in store.products
+
+
+@pytest.mark.unit
+async def test_product_sku_race_rolls_back_transaction_explicitly() -> None:
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    store = _InMemoryCatalogueStore()
+    uow_log: list[_FakeUoW] = []
+    tax_cat = _seed_tax_category(store)
+    cat = CategoryModel(
+        id=uuid4(),
+        name="Bakery",
+        slug="bakery",
+        sort_order=1,
+        is_active=True,
+        created_at=now,
+    )
+    store.categories[cat.id] = cat
+
+    class _RacingRepo(_FakeCatalogueRepo):
+        async def add_product(self, product: ProductModel) -> ProductModel:
+            raise IntegrityError("INSERT INTO products ...", {}, Exception("uq_products_sku"))
+
+    def uow_factory() -> _FakeUoW:
+        uow = _FakeUoW()
+        uow_log.append(uow)
+        return uow
+
+    service = CatalogueService(
+        uow_factory=uow_factory,  # type: ignore[arg-type]
+        catalogue_repo_factory=lambda _s: _RacingRepo(store),
+        audit_repo_factory=lambda _s: _FakeAuditRepo(store),
+        clock=lambda: now,
+    )
+
+    with pytest.raises(ConflictError) as exc:
+        await service.create_product(
+            ProductCreateRequest(
+                category_id=cat.id,
+                tax_category_id=tax_cat.id,
+                sku="SOUR-01",
+                name="Sourdough Loaf",
+                pricing_unit=PricingUnit.UNIT,
+                unit_display_label="800g",
+                unit_price_incl_vat=Decimal("3.75"),
+            ),
+            actor_user_id=uuid4(),
+            actor_role=UserRole.ADMIN,
+            ip_address=None,
+            request_id=None,
+        )
+
+    assert exc.value.code == "PRODUCT_CONFLICT"
+    assert uow_log[-1].rollback_count == 1
