@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleAdminLoginPost, handleAuthMeGet } from "@/lib/auth/bff-handlers";
-import { buildSessionCookieOptions, getSessionCookieName, sealSessionCookie } from "@/lib/auth/session";
+import {
+  handleAdminLoginPost,
+  handleAuthLogoutPost,
+  handleAuthMeGet,
+  handleAuthRefreshPost,
+} from "@/lib/auth/bff-handlers";
+import {
+  buildSessionCookieOptions,
+  getSessionCookieName,
+  sealSessionCookie,
+  unsealSessionCookie,
+} from "@/lib/auth/session";
 
 const TEST_KEYRING = {
   activeVersion: "v1",
@@ -221,7 +231,7 @@ describe("BFF auth handlers", () => {
   it("handles GET /api/auth/me with sealed session cookie and clears invalid/expired cookies", async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     const cookieValue = sealSessionCookie(
-      { at: "valid-jwt", rt: "valid-rt", exp: nowSec + 600 },
+      { at: "valid-jwt", rt: "valid-rt", exp: nowSec + 600, rexp: nowSec + 3600 },
       { keyring: TEST_KEYRING },
     );
 
@@ -309,7 +319,7 @@ describe("BFF auth handlers", () => {
   it("clears session cookie and revokes tokens when handleAuthMeGet sees forbidden role", async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     const cookieValue = sealSessionCookie(
-      { at: "demoted-jwt", rt: "demoted-rt", exp: nowSec + 600 },
+      { at: "demoted-jwt", rt: "demoted-rt", exp: nowSec + 600, rexp: nowSec + 3600 },
       { keyring: TEST_KEYRING },
     );
 
@@ -340,5 +350,303 @@ describe("BFF auth handlers", () => {
     expect(res.status).toBe(403);
     expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rotates refresh token via POST /api/auth/refresh and updates sealed cookie", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldCookie = sealSessionCookie(
+      { at: "expired-at", rt: "old-rt", exp: nowSec - 10, rexp: nowSec + 3600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "rotated-at",
+            refresh_token: "rotated-rt",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "11111111-1111-1111-1111-111111111111",
+              email: "manager@grocerystore.ie",
+              role: "STORE_MANAGER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "manager@grocerystore.ie",
+            role: "STORE_MANAGER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const req = new Request("http://localhost:3000/api/auth/refresh", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+
+    const res = await handleAuthRefreshPost(req, oldCookie, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+
+    expect(res.status).toBe(200);
+    const setCookie = res.headers.get("Set-Cookie");
+    expect(setCookie).toBeTruthy();
+    const rawVal = setCookie?.split(";")[0]?.split("=")[1];
+    const unsealed = unsealSessionCookie(rawVal, {
+      keyring: TEST_KEYRING,
+      nowSeconds: nowSec,
+    });
+    expect(unsealed).toMatchObject({ at: "rotated-at", rt: "rotated-rt" });
+  });
+
+  it("clears cookie and returns 401 when refresh detects revoked/reused token family", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldCookie = sealSessionCookie(
+      { at: "expired-at", rt: "reused-rt", exp: nowSec - 10, rexp: nowSec + 3600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "REFRESH_TOKEN_REUSED",
+            message: "Refresh token replay detected.",
+            request_id: "r-reuse",
+          },
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const req = new Request("http://localhost:3000/api/auth/refresh", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+
+    const res = await handleAuthRefreshPost(req, oldCookie, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
+  });
+
+  it("transparently refreshes expired access token during handleAuthMeGet", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldCookie = sealSessionCookie(
+      { at: "expired-at", rt: "valid-rt", exp: nowSec - 5, rexp: nowSec + 3600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "fresh-at",
+            refresh_token: "fresh-rt",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "11111111-1111-1111-1111-111111111111",
+              email: "admin@grocerystore.ie",
+              role: "ADMIN",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "admin@grocerystore.ie",
+            role: "ADMIN",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const res = await handleAuthMeGet(oldCookie, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+
+    expect(res.status).toBe(200);
+    const setCookie = res.headers.get("Set-Cookie");
+    expect(setCookie).toBeTruthy();
+    const rawVal = setCookie?.split(";")[0]?.split("=")[1];
+    expect(unsealSessionCookie(rawVal, { keyring: TEST_KEYRING, nowSeconds: nowSec })).toMatchObject(
+      { at: "fresh-at", rt: "fresh-rt" },
+    );
+  });
+
+  it("revokes session via POST /api/auth/logout and clears session cookie", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cookieValue = sealSessionCookie(
+      { at: "active-at", rt: "active-rt", exp: nowSec + 600, rexp: nowSec + 3600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const req = new Request("http://localhost:3000/api/auth/logout", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+
+    const res = await handleAuthLogoutPost(req, cookieValue, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps refreshed cookie Max-Age to remaining refresh expiry when less than access TTL", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const remainingSeconds = 300; // 5 minutes (< 15 minute access TTL of 900s)
+    const oldCookie = sealSessionCookie(
+      { at: "expired-at", rt: "old-rt", exp: nowSec - 10, rexp: nowSec + remainingSeconds },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "rotated-at",
+            refresh_token: "rotated-rt",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "11111111-1111-1111-1111-111111111111",
+              email: "manager@grocerystore.ie",
+              role: "STORE_MANAGER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "manager@grocerystore.ie",
+            role: "STORE_MANAGER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const req = new Request("http://localhost:3000/api/auth/refresh", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+
+    const res = await handleAuthRefreshPost(req, oldCookie, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+
+    expect(res.status).toBe(200);
+    const setCookie = res.headers.get("Set-Cookie");
+    expect(setCookie).toContain(`Max-Age=${remainingSeconds}`);
+    expect(setCookie).not.toContain("Max-Age=900");
+    const rawVal = setCookie?.split(";")[0]?.split("=")[1];
+    const unsealed = unsealSessionCookie(rawVal, {
+      keyring: TEST_KEYRING,
+      nowSeconds: nowSec,
+    });
+    expect(unsealed).toMatchObject({
+      exp: nowSec + remainingSeconds,
+      rexp: nowSec + remainingSeconds,
+    });
+  });
+
+  it("returns 503 and preserves session cookie when backend logout fails with 5xx or network error", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cookieValue = sealSessionCookie(
+      { at: "active-at", rt: "active-rt", exp: nowSec + 600, rexp: nowSec + 3600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const req = new Request("http://localhost:3000/api/auth/logout", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+
+    const serverErrFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("Service Unavailable", { status: 503 }));
+    const res503 = await handleAuthLogoutPost(req, cookieValue, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: serverErrFetch,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+    expect(res503.status).toBe(503);
+    expect(res503.headers.get("Set-Cookie")).toBeNull();
+
+    const networkErrFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError("connect ECONNREFUSED"));
+    const resNet = await handleAuthLogoutPost(req, cookieValue, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: networkErrFetch,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    });
+    expect(resNet.status).toBe(503);
+    expect(resNet.headers.get("Set-Cookie")).toBeNull();
   });
 });

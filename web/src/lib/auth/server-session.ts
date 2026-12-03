@@ -2,11 +2,16 @@ import { cookies } from "next/headers";
 import { createApiClient, unwrapApiResult } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
 import { isAdminRole, type AuthenticatedUser } from "@/lib/auth/roles";
-import { getSessionCookieName, unsealSessionCookie } from "@/lib/auth/session";
+import {
+  getSessionCookieName,
+  isAccessTokenExpired,
+  unsealSessionCookie,
+} from "@/lib/auth/session";
 import { getServerApiBaseUrl } from "@/lib/env";
 
 export type AdminSessionResult =
   | { status: "authenticated"; user: AuthenticatedUser }
+  | { status: "needs_refresh" }
   | { status: "forbidden"; user: AuthenticatedUser }
   | { status: "unauthenticated" }
   | { status: "error"; message: string };
@@ -18,6 +23,12 @@ export async function getAdminSessionUser(): Promise<AdminSessionResult> {
 
   if (!session) {
     return { status: "unauthenticated" };
+  }
+
+  if (isAccessTokenExpired(session)) {
+    // Do not rotate single-use refresh tokens in a read-only Server Component;
+    // defer rotation to the client-triggered /api/auth/refresh BFF route.
+    return { status: "needs_refresh" };
   }
 
   const client = createApiClient({ baseUrl: getServerApiBaseUrl() });
@@ -38,7 +49,7 @@ export async function getAdminSessionUser(): Promise<AdminSessionResult> {
     return { status: "authenticated", user: me };
   } catch (error) {
     if (error instanceof ApiClientError && error.status === 401) {
-      return { status: "unauthenticated" };
+      return { status: "needs_refresh" };
     }
     return {
       status: "error",
