@@ -73,6 +73,76 @@ export interface paths {
         patch: operations["update_product_api_v1_admin_products__product_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/products/{product_id}/price": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update product price, DRS deposit, and VAT category */
+        put: operations["update_product_price_api_v1_admin_products__product_id__price_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get store commercial fees and configurable tax settings */
+        get: operations["get_store_settings_api_v1_admin_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update store commercial fees and tax confirmation settings */
+        patch: operations["update_store_settings_api_v1_admin_settings_patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/tax-categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List configured Irish VAT categories */
+        get: operations["list_tax_categories_api_v1_admin_tax_categories_get"];
+        put?: never;
+        /** Create a configurable VAT category */
+        post: operations["create_tax_category_api_v1_admin_tax_categories_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/tax-categories/{tax_category_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update a configurable VAT category */
+        patch: operations["update_tax_category_api_v1_admin_tax_categories__tax_category_id__patch"];
+        trace?: never;
+    };
     "/api/v1/auth/login": {
         parameters: {
             query?: never;
@@ -585,6 +655,12 @@ export interface components {
              */
             user_id: string;
         };
+        /**
+         * DeliveryVatMode
+         * @description Configurable Revenue Ireland VAT rule applied to home delivery charges.
+         * @enum {string}
+         */
+        DeliveryVatMode: "STANDARD_23" | "PROPORTIONAL" | "ZERO_OR_EXEMPT";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -728,6 +804,26 @@ export interface components {
             offset: number;
             /** Total */
             total: number;
+        };
+        /**
+         * ProductPriceUpdateRequest
+         * @description Store manager payload updating retail price, DRS deposit, and VAT category.
+         */
+        ProductPriceUpdateRequest: {
+            /** Compare At Price */
+            compare_at_price?: number | string | null;
+            /**
+             * Deposit Amount Eur
+             * @default 0.00
+             */
+            deposit_amount_eur: number | string;
+            /**
+             * Tax Category Id
+             * Format: uuid
+             */
+            tax_category_id: string;
+            /** Unit Price Incl Vat */
+            unit_price_incl_vat: number | string;
         };
         /**
          * ProductResponse
@@ -874,11 +970,100 @@ export interface components {
             phone: string;
         };
         /**
+         * StoreSettingsResponse
+         * @description Serialized singleton store commercial and tax settings.
+         */
+        StoreSettingsResponse: {
+            /** Allowed Eircode Prefixes */
+            allowed_eircode_prefixes: string[];
+            /** Collection Fee Eur */
+            collection_fee_eur: string;
+            /** Delivery Fee Eur */
+            delivery_fee_eur: string;
+            delivery_vat_mode: components["schemas"]["DeliveryVatMode"] | null;
+            /** Free Delivery Threshold Eur */
+            free_delivery_threshold_eur: string | null;
+            /** Id */
+            id: number;
+            /** Min Order Eur */
+            min_order_eur: string;
+            /** Store Name */
+            store_name: string;
+            /** Tax Config Confirmed */
+            tax_config_confirmed: boolean;
+            /** Tax Confirmed At */
+            tax_confirmed_at: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            vat_rounding_mode: components["schemas"]["VatRoundingMode"] | null;
+        };
+        /**
+         * StoreSettingsUpdateRequest
+         * @description Admin partial update payload for commercial fees and VAT configuration.
+         */
+        StoreSettingsUpdateRequest: {
+            /** Allowed Eircode Prefixes */
+            allowed_eircode_prefixes?: string[] | null;
+            /** Collection Fee Eur */
+            collection_fee_eur?: number | string | null;
+            /** Delivery Fee Eur */
+            delivery_fee_eur?: number | string | null;
+            delivery_vat_mode?: components["schemas"]["DeliveryVatMode"] | null;
+            /** Free Delivery Threshold Eur */
+            free_delivery_threshold_eur?: number | string | null;
+            /** Min Order Eur */
+            min_order_eur?: number | string | null;
+            /** Store Name */
+            store_name?: string | null;
+            /** Tax Config Confirmed */
+            tax_config_confirmed?: boolean | null;
+            vat_rounding_mode?: components["schemas"]["VatRoundingMode"] | null;
+        };
+        /**
          * SubstitutionPreference
          * @description Shopper default preference when an ordered item is out of stock.
          * @enum {string}
          */
         SubstitutionPreference: "ALLOW_SIMILAR" | "REFUND";
+        /**
+         * TaxCategoryCreateRequest
+         * @description Admin payload for creating a configurable VAT category.
+         */
+        TaxCategoryCreateRequest: {
+            /** Code */
+            code: string;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /** Rate */
+            rate: number | string;
+        };
+        /**
+         * TaxCategoryResponse
+         * @description Serialized VAT category configuration.
+         */
+        TaxCategoryResponse: {
+            /** Code */
+            code: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /** Rate */
+            rate: string;
+        };
         /**
          * TaxCategorySummaryResponse
          * @description Compact configured Irish VAT badge attached to product responses.
@@ -895,6 +1080,20 @@ export interface components {
             name: string;
             /** Rate */
             rate: string;
+        };
+        /**
+         * TaxCategoryUpdateRequest
+         * @description Admin partial update payload for an existing VAT category.
+         */
+        TaxCategoryUpdateRequest: {
+            /** Code */
+            code?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Name */
+            name?: string | null;
+            /** Rate */
+            rate?: number | string | null;
         };
         /**
          * UpdateCustomerAddressRequest
@@ -952,6 +1151,12 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /**
+         * VatRoundingMode
+         * @description Configurable VAT extraction rounding strategy.
+         * @enum {string}
+         */
+        VatRoundingMode: "LINE_LEVEL" | "BUCKET_LEVEL";
     };
     responses: never;
     parameters: never;
@@ -1113,6 +1318,193 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_product_price_api_v1_admin_products__product_id__price_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductPriceUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_store_settings_api_v1_admin_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoreSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_store_settings_api_v1_admin_settings_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoreSettingsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoreSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_tax_categories_api_v1_admin_tax_categories_get: {
+        parameters: {
+            query?: {
+                active_only?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxCategoryResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_tax_category_api_v1_admin_tax_categories_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaxCategoryCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxCategoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_tax_category_api_v1_admin_tax_categories__tax_category_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tax_category_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaxCategoryUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxCategoryResponse"];
                 };
             };
             /** @description Validation Error */
