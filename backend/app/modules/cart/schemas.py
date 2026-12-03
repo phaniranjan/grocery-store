@@ -177,6 +177,7 @@ class CartItemResponse(BaseModel):
     insufficient_stock: bool
     warnings: list[CartItemWarningResponse]
     line_subtotal_incl_vat: Decimal
+    discount_allocated: Decimal = Decimal("0.00")
     line_deposit_total: Decimal
     line_vat_amount: Decimal | None
     line_total_incl_vat: Decimal
@@ -201,6 +202,9 @@ class CartResponse(BaseModel):
     has_price_changes: bool
     has_stock_issues: bool
     subtotal_incl_vat: Decimal
+    discount_amount: Decimal = Decimal("0.00")
+    promo_warning_code: str | None = None
+    promo_warning: str | None = None
     deposit_total: Decimal
     vat_total: Decimal | None
     vat_buckets: list[CartVatBucketResponse]

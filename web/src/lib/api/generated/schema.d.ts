@@ -158,6 +158,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/promotions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List configured promotions for store administrators */
+        get: operations["list_promotions_api_v1_admin_promotions_get"];
+        put?: never;
+        /** Create a new promotional discount code */
+        post: operations["create_promotion_api_v1_admin_promotions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/promotions/{promotion_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update an existing promotional discount code */
+        patch: operations["update_promotion_api_v1_admin_promotions__promotion_id__patch"];
+        trace?: never;
+    };
     "/api/v1/admin/settings": {
         parameters: {
             query?: never;
@@ -400,6 +435,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cart/promo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate and apply a promotional discount code to the customer cart */
+        post: operations["apply_cart_promo_api_v1_cart_promo_post"];
+        /** Remove any applied promotional code from the customer cart */
+        delete: operations["remove_cart_promo_api_v1_cart_promo_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/categories": {
         parameters: {
             query?: never;
@@ -506,6 +559,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/promotions/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate a promotion code and preview largest-remainder discount allocation */
+        post: operations["validate_promotion_api_v1_promotions_validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health/live": {
         parameters: {
             query?: never;
@@ -550,6 +620,16 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AdminPromotionListResponse
+         * @description List envelope for admin promotion management.
+         */
+        AdminPromotionListResponse: {
+            /** Items */
+            items: components["schemas"]["PromotionResponse"][];
+            /** Total */
+            total: number;
+        };
         /**
          * AuthTokenResponse
          * @description Access + refresh token bundle returned on registration and login.
@@ -652,6 +732,11 @@ export interface components {
              * @description DRS deposit captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
              */
             deposit_snapshot_eur: string;
+            /**
+             * Discount Allocated
+             * @default 0.00
+             */
+            discount_allocated: string;
             /**
              * Id
              * Format: uuid
@@ -794,6 +879,14 @@ export interface components {
             notices: components["schemas"]["CartMergeNoticeResponse"][];
         };
         /**
+         * CartPromoApplyRequest
+         * @description Customer request to apply a promotional code to their shopping cart.
+         */
+        CartPromoApplyRequest: {
+            /** Code */
+            code: string;
+        };
+        /**
          * CartResponse
          * @description Hydrated persistent shopping cart with live prices, DRS deposits, and change warnings.
          */
@@ -811,6 +904,11 @@ export interface components {
             customer_id: string;
             /** Deposit Total */
             deposit_total: string;
+            /**
+             * Discount Amount
+             * @default 0.00
+             */
+            discount_amount: string;
             /** Estimated Total Incl Vat */
             estimated_total_incl_vat: string;
             /** Has Price Changes */
@@ -827,6 +925,10 @@ export interface components {
             items: components["schemas"]["CartItemResponse"][];
             /** Promo Code */
             promo_code: string | null;
+            /** Promo Warning */
+            promo_warning?: string | null;
+            /** Promo Warning Code */
+            promo_warning_code?: string | null;
             /** Subtotal Incl Vat */
             subtotal_incl_vat: string;
             /** Tax Config Confirmed */
@@ -1059,6 +1161,12 @@ export interface components {
          * @enum {string}
          */
         DeliveryVatMode: "STANDARD_23" | "PROPORTIONAL" | "ZERO_OR_EXEMPT";
+        /**
+         * DiscountType
+         * @description Supported promotional discount calculation modes.
+         * @enum {string}
+         */
+        DiscountType: "PERCENTAGE" | "FIXED_AMOUNT";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -1460,6 +1568,142 @@ export interface components {
             slug?: string | null;
             /** Unit Display Label */
             unit_display_label?: string | null;
+        };
+        /**
+         * PromoValidateRequest
+         * @description Request to validate a promotional code against explicit lines or current cart.
+         */
+        PromoValidateRequest: {
+            /** Code */
+            code: string;
+            /** Line Subtotals Incl Vat */
+            line_subtotals_incl_vat?: (number | string)[] | null;
+        };
+        /**
+         * PromoValidationResponse
+         * @description Validation preview showing eligibility and largest-remainder line discount allocations.
+         */
+        PromoValidationResponse: {
+            /** Code */
+            code: string;
+            /** Discount Amount */
+            discount_amount: string;
+            discount_type?: components["schemas"]["DiscountType"] | null;
+            /** Discount Value */
+            discount_value?: string | null;
+            /** Discounted Subtotal Incl Vat */
+            discounted_subtotal_incl_vat: string;
+            /** Line Allocations */
+            line_allocations: string[];
+            /** Merchandise Subtotal Incl Vat */
+            merchandise_subtotal_incl_vat: string;
+            /** Message */
+            message?: string | null;
+            /** Reason Code */
+            reason_code?: string | null;
+            /** Valid */
+            valid: boolean;
+        };
+        /**
+         * PromotionCreateRequest
+         * @description Admin request payload to create a promotional discount code.
+         */
+        PromotionCreateRequest: {
+            /** Code */
+            code: string;
+            discount_type: components["schemas"]["DiscountType"];
+            /** Discount Value */
+            discount_value: number | string;
+            /**
+             * Ends At
+             * Format: date-time
+             */
+            ends_at: string;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /** Max Discount Eur */
+            max_discount_eur?: number | string | null;
+            /** Max Total Uses */
+            max_total_uses?: number | null;
+            /**
+             * Max Uses Per Customer
+             * @default 1
+             */
+            max_uses_per_customer: number;
+            /**
+             * Min Order Eur
+             * @default 0.00
+             */
+            min_order_eur: number | string;
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+        };
+        /**
+         * PromotionResponse
+         * @description Promotion configuration representation returned to store admins.
+         */
+        PromotionResponse: {
+            /** Code */
+            code: string;
+            /** Current Uses */
+            current_uses: number;
+            discount_type: components["schemas"]["DiscountType"];
+            /** Discount Value */
+            discount_value: string;
+            /**
+             * Ends At
+             * Format: date-time
+             */
+            ends_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Max Discount Eur */
+            max_discount_eur: string | null;
+            /** Max Total Uses */
+            max_total_uses: number | null;
+            /** Max Uses Per Customer */
+            max_uses_per_customer: number;
+            /** Min Order Eur */
+            min_order_eur: string;
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+        };
+        /**
+         * PromotionUpdateRequest
+         * @description Admin request payload to partially update a promotion.
+         */
+        PromotionUpdateRequest: {
+            discount_type?: components["schemas"]["DiscountType"] | null;
+            /** Discount Value */
+            discount_value?: number | string | null;
+            /** Ends At */
+            ends_at?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Max Discount Eur */
+            max_discount_eur?: number | string | null;
+            /** Max Total Uses */
+            max_total_uses?: number | null;
+            /** Max Uses Per Customer */
+            max_uses_per_customer?: number | null;
+            /** Min Order Eur */
+            min_order_eur?: number | string | null;
+            /** Starts At */
+            starts_at?: string | null;
         };
         /**
          * RefreshRequest
@@ -2030,6 +2274,106 @@ export interface operations {
             };
         };
     };
+    list_promotions_api_v1_admin_promotions_get: {
+        parameters: {
+            query?: {
+                is_active?: boolean | null;
+                code?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPromotionListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_promotion_api_v1_admin_promotions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromotionCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromotionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_promotion_api_v1_admin_promotions__promotion_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                promotion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromotionUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromotionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_store_settings_api_v1_admin_settings_get: {
         parameters: {
             query?: never;
@@ -2570,6 +2914,59 @@ export interface operations {
             };
         };
     };
+    apply_cart_promo_api_v1_cart_promo_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CartPromoApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_cart_promo_api_v1_cart_promo_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+        };
+    };
     list_categories_api_v1_categories_get: {
         parameters: {
             query?: never;
@@ -2833,6 +3230,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    validate_promotion_api_v1_promotions_validate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromoValidateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromoValidationResponse"];
                 };
             };
             /** @description Validation Error */
