@@ -96,7 +96,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0002_rate_limit_events"
+            assert revision == "0003_cart_item_price_snapshots"
 
             extensions = set((await conn.scalars(text("SELECT extname FROM pg_extension"))).all())
             assert {"pgcrypto", "pg_trgm"}.issubset(extensions)
@@ -142,6 +142,9 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                 "ck_fulfilment_slots_reserved_count",
                 "ck_outbox_jobs_status",
                 "ck_idempotency_keys_status",
+                "ck_cart_items_unit_price_snapshot_eur",
+                "ck_cart_items_deposit_snapshot_eur",
+                "ck_cart_items_tax_rate_snapshot",
             }.issubset(constraints)
 
             triggers = set(
@@ -400,6 +403,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0002_rate_limit_events"
+            assert revision_reup == "0003_cart_item_price_snapshots"
     finally:
         await engine.dispose()

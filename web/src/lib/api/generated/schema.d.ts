@@ -330,6 +330,76 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get hydrated customer cart with live prices, VAT, DRS deposits, and warnings */
+        get: operations["get_cart_api_v1_cart_get"];
+        put?: never;
+        post?: never;
+        /** Clear all items from the customer cart */
+        delete: operations["clear_cart_api_v1_cart_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cart/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add or increment an item in the customer cart */
+        post: operations["add_cart_item_api_v1_cart_items_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cart/items/{product_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove an item from the customer cart */
+        delete: operations["remove_cart_item_api_v1_cart_items__product_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update quantity or substitution preference for an item in the cart */
+        patch: operations["update_cart_item_api_v1_cart_items__product_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/cart/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Merge local guest cart items into the authenticated customer cart */
+        post: operations["merge_guest_cart_api_v1_cart_merge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/categories": {
         parameters: {
             query?: never;
@@ -546,6 +616,241 @@ export interface components {
             items: components["schemas"]["InventoryItemResponse"][];
             /** Processed Count */
             processed_count: number;
+        };
+        /**
+         * CartItemAddRequest
+         * @description Payload to add or increment a product in the customer's shopping cart.
+         */
+        CartItemAddRequest: {
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Quantity */
+            quantity: number | string;
+            substitution_pref?: components["schemas"]["SubstitutionPreference"] | null;
+        };
+        /**
+         * CartItemResponse
+         * @description Hydrated cart line item combining persisted quantity/snapshots with live product state.
+         */
+        CartItemResponse: {
+            /**
+             * Available Qty
+             * @description Advisory available stock (on_hand - reserved); not reserved by cart.
+             */
+            available_qty: string;
+            /** Brand */
+            brand: string | null;
+            /** Deposit Amount Eur */
+            deposit_amount_eur: string;
+            /** Deposit Changed */
+            deposit_changed: boolean;
+            /**
+             * Deposit Snapshot Eur
+             * @description DRS deposit captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
+             */
+            deposit_snapshot_eur: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Image Url */
+            image_url: string | null;
+            /** In Stock */
+            in_stock: boolean;
+            /** Insufficient Stock */
+            insufficient_stock: boolean;
+            /** Is Active */
+            is_active: boolean;
+            /** Line Deposit Total */
+            line_deposit_total: string;
+            /** Line Subtotal Incl Vat */
+            line_subtotal_incl_vat: string;
+            /** Line Total Incl Vat */
+            line_total_incl_vat: string;
+            /** Line Vat Amount */
+            line_vat_amount: string | null;
+            /** Low Stock */
+            low_stock: boolean;
+            /** Name */
+            name: string;
+            /** Price Changed */
+            price_changed: boolean;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Quantity */
+            quantity: string;
+            /** Sku */
+            sku: string;
+            /** Slug */
+            slug: string;
+            substitution_pref: components["schemas"]["SubstitutionPreference"];
+            tax_category: components["schemas"]["TaxCategorySummaryResponse"];
+            /** Tax Rate Changed */
+            tax_rate_changed: boolean;
+            /**
+             * Tax Rate Snapshot
+             * @description VAT rate captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
+             */
+            tax_rate_snapshot: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /** Unit Price Delta Eur */
+            unit_price_delta_eur: string;
+            /** Unit Price Incl Vat */
+            unit_price_incl_vat: string;
+            /**
+             * Unit Price Snapshot Eur
+             * @description Unit price captured when added or when quantity changed; updating only substitution_pref preserves the prior snapshot.
+             */
+            unit_price_snapshot_eur: string;
+            /** Warnings */
+            warnings: components["schemas"]["CartItemWarningResponse"][];
+        };
+        /**
+         * CartItemUpdateRequest
+         * @description Payload to set explicit quantity and/or substitution preference for a cart item.
+         */
+        CartItemUpdateRequest: {
+            /** Quantity */
+            quantity?: number | string | null;
+            substitution_pref?: components["schemas"]["SubstitutionPreference"] | null;
+        };
+        /**
+         * CartItemWarningCode
+         * @description Shopper-facing change and availability warnings surfaced during cart hydration.
+         * @enum {string}
+         */
+        CartItemWarningCode: "PRICE_CHANGED" | "DEPOSIT_CHANGED" | "TAX_RATE_CHANGED" | "INSUFFICIENT_STOCK" | "OUT_OF_STOCK" | "PRODUCT_INACTIVE";
+        /**
+         * CartItemWarningResponse
+         * @description Structured warning attached to a hydrated cart item.
+         */
+        CartItemWarningResponse: {
+            code: components["schemas"]["CartItemWarningCode"];
+            /** Message */
+            message: string;
+        };
+        /**
+         * CartMergeItemRequest
+         * @description Single guest cart item sent during login cart merge.
+         */
+        CartMergeItemRequest: {
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Quantity */
+            quantity: number | string;
+            substitution_pref?: components["schemas"]["SubstitutionPreference"] | null;
+        };
+        /**
+         * CartMergeNoticeCode
+         * @description Outcomes reported per distinct product during guest cart merge.
+         * @enum {string}
+         */
+        CartMergeNoticeCode: "MERGED" | "CAPPED_TO_STOCK" | "OUT_OF_STOCK_SKIPPED" | "PRODUCT_UNAVAILABLE_SKIPPED";
+        /**
+         * CartMergeNoticeResponse
+         * @description Per-product merge outcome returned alongside the hydrated merged cart.
+         */
+        CartMergeNoticeResponse: {
+            /** Applied Quantity */
+            applied_quantity: string;
+            code: components["schemas"]["CartMergeNoticeCode"];
+            /** Message */
+            message: string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Requested Quantity */
+            requested_quantity: string;
+        };
+        /**
+         * CartMergeRequest
+         * @description Payload containing locally held guest cart items to merge into persisted cart.
+         */
+        CartMergeRequest: {
+            /** Items */
+            items?: components["schemas"]["CartMergeItemRequest"][];
+        };
+        /**
+         * CartMergeResponse
+         * @description Result of merging guest cart items into the authenticated customer's persisted cart.
+         */
+        CartMergeResponse: {
+            cart: components["schemas"]["CartResponse"];
+            /** Notices */
+            notices: components["schemas"]["CartMergeNoticeResponse"][];
+        };
+        /**
+         * CartResponse
+         * @description Hydrated persistent shopping cart with live prices, DRS deposits, and change warnings.
+         */
+        CartResponse: {
+            /**
+             * Availability Advisory
+             * @description Cart availability checks are advisory and do not reserve stock; checkout revalidates and reserves inventory under global lock ordering.
+             * @default true
+             */
+            availability_advisory: boolean;
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Estimated Total Incl Vat */
+            estimated_total_incl_vat: string;
+            /** Has Price Changes */
+            has_price_changes: boolean;
+            /** Has Stock Issues */
+            has_stock_issues: boolean;
+            /** Has Warnings */
+            has_warnings: boolean;
+            /** Id */
+            id: string | null;
+            /** Item Count */
+            item_count: number;
+            /** Items */
+            items: components["schemas"]["CartItemResponse"][];
+            /** Promo Code */
+            promo_code: string | null;
+            /** Subtotal Incl Vat */
+            subtotal_incl_vat: string;
+            /** Tax Config Confirmed */
+            tax_config_confirmed: boolean;
+            /** Updated At */
+            updated_at: string | null;
+            /** Vat Buckets */
+            vat_buckets: components["schemas"]["CartVatBucketResponse"][];
+            /** Vat Total */
+            vat_total: string | null;
+        };
+        /**
+         * CartVatBucketResponse
+         * @description Extracted VAT breakdown grouped by tax rate when store tax rules are confirmed.
+         */
+        CartVatBucketResponse: {
+            /** Merchandise Gross Incl Vat */
+            merchandise_gross_incl_vat: string;
+            /** Merchandise Net Excl Vat */
+            merchandise_net_excl_vat: string;
+            /** Merchandise Vat Amount */
+            merchandise_vat_amount: string;
+            /** Vat Rate */
+            vat_rate: string;
         };
         /**
          * CategoryCreateRequest
@@ -2080,6 +2385,178 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AuthTokenResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cart_api_v1_cart_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+        };
+    };
+    clear_cart_api_v1_cart_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+        };
+    };
+    add_cart_item_api_v1_cart_items_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CartItemAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_cart_item_api_v1_cart_items__product_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_cart_item_api_v1_cart_items__product_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CartItemUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    merge_guest_cart_api_v1_cart_merge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CartMergeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CartMergeResponse"];
                 };
             };
             /** @description Validation Error */
