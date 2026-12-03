@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0002_rate_limit_events"]
+    assert heads == ["0003_cart_item_price_snapshots"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -50,4 +50,5 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "CREATE EXTENSION IF NOT EXISTS pgcrypto" in sql_output
     assert "CREATE TABLE audit_logs" in sql_output
     assert "CREATE TABLE rate_limit_events" in sql_output
+    assert "unit_price_snapshot_eur" in sql_output
     assert "CREATE TRIGGER trg_audit_logs_immutable" in sql_output

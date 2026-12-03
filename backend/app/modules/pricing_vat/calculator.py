@@ -166,12 +166,17 @@ def _allocate_weighted_eur(weights: Sequence[Decimal], target_eur: Decimal) -> l
     return [from_stripe_cents(cents) for cents in base_cents]
 
 
-def _validate_line_quantity(
+def validate_line_quantity(
     ordered_qty: Decimal,
     pricing_unit: PricingUnit,
     deposit_amount_eur: Decimal,
-) -> None:
+) -> Decimal:
     """Enforce UNIT/KG scale and precision rules without silently rounding invalid values."""
+    if not ordered_qty.is_finite():
+        raise ValidationDomainError(
+            "Ordered quantity must be a finite Decimal.",
+            code="INVALID_QUANTITY",
+        )
     if ordered_qty <= Decimal("0"):
         raise ValidationDomainError(
             "Ordered quantity must be greater than zero.",
@@ -192,6 +197,10 @@ def _validate_line_quantity(
             "Per-unit DRS deposits are only permitted on UNIT-priced products.",
             code="INVALID_DRS_QUANTITY",
         )
+    return ordered_qty.quantize(_KG_QTY_SCALE)
+
+
+_validate_line_quantity = validate_line_quantity
 
 
 def calculate_basket_pricing(
