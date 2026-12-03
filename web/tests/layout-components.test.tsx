@@ -13,6 +13,8 @@ describe("shared layout and UI primitives", () => {
       "href",
       "/catalogue",
     );
+    expect(screen.getByRole("link", { name: /cart/i })).toHaveAttribute("href", "/cart");
+    expect(screen.getByRole("link", { name: /sign in/i })).toHaveAttribute("href", "/account");
     expect(screen.getByRole("link", { name: /staff portal/i })).toHaveAttribute(
       "href",
       "/admin/login",

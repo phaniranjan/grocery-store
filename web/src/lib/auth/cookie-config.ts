@@ -20,6 +20,12 @@ export function getSessionCookieName(
   return isProduction ? "__Host-grocery_session" : "grocery_session";
 }
 
+export function getCustomerSessionCookieName(
+  isProduction: boolean = isProductionRuntime(),
+): string {
+  return isProduction ? "__Host-grocery_customer_session" : "grocery_customer_session";
+}
+
 export function buildSessionCookieOptions(params: {
   maxAgeSeconds: number;
   isProduction?: boolean;

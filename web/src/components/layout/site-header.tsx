@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CartHeaderBadge } from "@/components/storefront/cart-header-badge";
 import { Badge } from "@/components/ui/badge";
 
 export interface SiteHeaderProps {
@@ -76,6 +77,7 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
               >
                 Browse Catalogue
               </Link>
+              <CartHeaderBadge />
               <Link
                 href="/admin/login"
                 className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"

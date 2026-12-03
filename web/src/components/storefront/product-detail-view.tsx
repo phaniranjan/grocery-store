@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { AddToCartControl } from "@/components/storefront/add-to-cart-control";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import {
@@ -162,6 +163,8 @@ export function ProductDetailView({
             </p>
           ) : null}
 
+          <AddToCartControl product={product} variant="detail" />
+
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <Link
               href="/catalogue"
@@ -170,7 +173,7 @@ export function ProductDetailView({
               Back to Catalogue
             </Link>
             <span className="text-xs text-stone-500">
-              Basket &amp; slot checkout arrive in Week 3.
+              Slot reservation and Stripe checkout follow in subsequent cycles.
             </span>
           </div>
         </Card>
