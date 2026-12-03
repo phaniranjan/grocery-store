@@ -122,6 +122,21 @@ class _MemorySlotRepo:
         self._state.slots[slot.id] = slot
         return slot
 
+    async def add_slots_skip_conflicts(
+        self,
+        slots: Sequence[FulfilmentSlotModel],
+    ) -> list[FulfilmentSlotModel]:
+        inserted: list[FulfilmentSlotModel] = []
+        existing = {(s.slot_type, s.starts_at) for s in self._state.slots.values()}
+        for slot in slots:
+            key = (slot.slot_type, slot.starts_at)
+            if key in existing:
+                continue
+            await self.add_slot(slot)
+            existing.add(key)
+            inserted.append(slot)
+        return inserted
+
     async def get_store_settings(self) -> StoreSettingsModel | None:
         return self._state.store_settings
 

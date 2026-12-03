@@ -1,8 +1,10 @@
+import contextlib
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 from types import TracebackType
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 from app.core.exceptions import (
@@ -15,7 +17,9 @@ from app.core.security import UserRole
 from app.modules.audit.models import AuditLogModel
 from app.modules.pricing_vat.models import StoreSettingsModel
 from app.modules.slots.calculator import (
+    _EuropeDublinFallbackTz,
     compute_slot_window_utc,
+    dublin_local_to_utc,
     evaluate_serviceability_and_fees,
 )
 from app.modules.slots.models import FulfilmentSlotModel, FulfilmentType
@@ -140,6 +144,21 @@ class _MemorySlotRepo:
         self._state.slots[slot.id] = slot
         return slot
 
+    async def add_slots_skip_conflicts(
+        self,
+        slots: Sequence[FulfilmentSlotModel],
+    ) -> list[FulfilmentSlotModel]:
+        inserted: list[FulfilmentSlotModel] = []
+        existing = {(s.slot_type, s.starts_at) for s in self._state.slots.values()}
+        for slot in slots:
+            key = (slot.slot_type, slot.starts_at)
+            if key in existing:
+                continue
+            await self.add_slot(slot)
+            existing.add(key)
+            inserted.append(slot)
+        return inserted
+
     async def get_store_settings(self) -> StoreSettingsModel | None:
         return self._state.store_settings
 
@@ -170,6 +189,47 @@ def test_compute_slot_window_utc_handles_dublin_winter_and_summer_dst() -> None:
     assert summer_start == datetime(2026, 7, 15, 8, 0, tzinfo=UTC)
     assert summer_end == datetime(2026, 7, 15, 10, 0, tzinfo=UTC)
     assert summer_cutoff == datetime(2026, 7, 15, 7, 0, tzinfo=UTC)
+
+
+@pytest.mark.unit
+def test_dublin_dst_fallback_and_transition_validation() -> None:
+    fallback_tz = _EuropeDublinFallbackTz()
+    tz_candidates: list[tzinfo] = [fallback_tz]
+    with contextlib.suppress(ZoneInfoNotFoundError):
+        tz_candidates.append(ZoneInfo("Europe/Dublin"))
+
+    for tz in tz_candidates:
+        # Spring forward Sunday 2026-03-29: 01:00 -> 02:00 IST
+        assert dublin_local_to_utc(date(2026, 3, 29), time(0, 30), tz=tz) == datetime(
+            2026, 3, 29, 0, 30, tzinfo=UTC
+        )
+        assert dublin_local_to_utc(date(2026, 3, 29), time(2, 0), tz=tz) == datetime(
+            2026, 3, 29, 1, 0, tzinfo=UTC
+        )
+        for bad_spring in (time(1, 0), time(1, 30), time(1, 59)):
+            with pytest.raises(ValidationDomainError, match="spring transition"):
+                dublin_local_to_utc(date(2026, 3, 29), bad_spring, tz=tz)
+
+        # Autumn fall back Sunday 2026-10-25: 02:00 IST -> 01:00 GMT
+        assert dublin_local_to_utc(date(2026, 10, 25), time(0, 30), tz=tz) == datetime(
+            2026, 10, 24, 23, 30, tzinfo=UTC
+        )
+        assert dublin_local_to_utc(date(2026, 10, 25), time(2, 0), tz=tz) == datetime(
+            2026, 10, 25, 2, 0, tzinfo=UTC
+        )
+        for bad_autumn in (time(1, 0), time(1, 30), time(1, 59)):
+            with pytest.raises(ValidationDomainError, match="autumn transition"):
+                dublin_local_to_utc(date(2026, 10, 25), bad_autumn, tz=tz)
+
+        # Verify fold=0 vs fold=1 and fromutc() on autumn overlap
+        utc_first_0130 = datetime(2026, 10, 25, 0, 30, tzinfo=UTC).astimezone(tz)
+        utc_second_0130 = datetime(2026, 10, 25, 1, 30, tzinfo=UTC).astimezone(tz)
+        assert (utc_first_0130.hour, utc_first_0130.minute, utc_first_0130.fold) == (1, 30, 0)
+        assert (utc_second_0130.hour, utc_second_0130.minute, utc_second_0130.fold) == (1, 30, 1)
+        assert utc_first_0130.utcoffset() == timedelta(hours=1)
+        assert utc_second_0130.utcoffset() == timedelta(0)
+        assert utc_first_0130.tzname() == "IST"
+        assert utc_second_0130.tzname() == "GMT"
 
 
 @pytest.mark.unit

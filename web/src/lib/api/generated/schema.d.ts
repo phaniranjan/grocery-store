@@ -1268,7 +1268,10 @@ export interface components {
         DiscountType: "PERCENTAGE" | "FIXED_AMOUNT";
         /**
          * FulfilmentQuoteResponse
-         * @description Eircode serviceability check and fee quote for delivery or store collection.
+         * @description Eircode geographic serviceability check and delivery/collection fee quote.
+         *
+         *     `serviceable` reflects only geographic/fulfilment-mode coverage; checkout still enforces
+         *     `meets_min_order` separately (`merchandise_subtotal_incl_vat >= store_settings.min_order_eur`).
          */
         FulfilmentQuoteResponse: {
             /** Fee Incl Vat */
@@ -1282,7 +1285,10 @@ export interface components {
             free_delivery_threshold_eur?: string | null;
             /** Matched Prefix */
             matched_prefix?: string | null;
-            /** Meets Min Order */
+            /**
+             * Meets Min Order
+             * @description Whether `merchandise_subtotal_incl_vat` meets `min_order_eur`. Required separately at checkout even when `serviceable` is true.
+             */
             meets_min_order: boolean;
             /** Merchandise Subtotal Incl Vat */
             merchandise_subtotal_incl_vat: string;
@@ -1294,7 +1300,10 @@ export interface components {
             normalized_eircode?: string | null;
             /** Reason Code */
             reason_code?: string | null;
-            /** Serviceable */
+            /**
+             * Serviceable
+             * @description Geographic serviceability for the selected fulfilment mode (COLLECTION is always serviceable). Independent of minimum-order eligibility (`meets_min_order`).
+             */
             serviceable: boolean;
             slot_type: components["schemas"]["FulfilmentType"];
         };

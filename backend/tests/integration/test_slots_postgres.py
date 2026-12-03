@@ -209,6 +209,39 @@ async def test_slots_generation_serviceability_and_concurrent_booking_in_postgre
                     {"sid": contended_slot_id},
                 )
 
+        # Concurrent generate_slots(skip_existing=True) cleanly skips colliding slots
+        gen_race_barrier = asyncio.Barrier(2)
+        gen_race_date = tomorrow + timedelta(days=10)
+        gen_race_payload = {
+            "start_date": gen_race_date.isoformat(),
+            "days": 2,
+            "skip_existing": True,
+            "templates": [
+                {
+                    "slot_type": "DELIVERY",
+                    "start_time": "16:00:00",
+                    "end_time": "18:00:00",
+                    "cutoff_minutes_before": 60,
+                    "max_orders": 4,
+                }
+            ],
+        }
+
+        async def _generate_race() -> dict[str, int]:
+            await gen_race_barrier.wait()
+            resp = await client.post(
+                "/api/v1/admin/slots/generate",
+                json=gen_race_payload,
+                headers=mgr_headers,
+            )
+            assert resp.status_code == 201
+            data = resp.json()
+            return {"created": data["created_count"], "skipped": data["skipped_count"]}
+
+        gen_results = await asyncio.gather(_generate_race(), _generate_race())
+        assert sum(r["created"] for r in gen_results) == 2
+        assert sum(r["skipped"] for r in gen_results) == 2
+
         # Audit log integrity check
         async with engine.connect() as conn:
             created_audits = (
@@ -219,4 +252,4 @@ async def test_slots_generation_serviceability_and_concurrent_booking_in_postgre
                     )
                 )
             ).scalar_one()
-            assert created_audits == 5
+            assert created_audits == 7

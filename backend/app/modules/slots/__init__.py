@@ -1,6 +1,7 @@
 from app.modules.slots.calculator import (
     STORE_TIMEZONE,
     FulfilmentQuoteResult,
+    _EuropeDublinFallbackTz,
     assert_slot_bookable,
     compute_slot_window_utc,
     evaluate_serviceability_and_fees,
@@ -20,6 +21,7 @@ __all__ = [
     "FulfilmentSlotModel",
     "FulfilmentType",
     "SlotService",
+    "_EuropeDublinFallbackTz",
     "assert_slot_bookable",
     "compute_slot_window_utc",
     "evaluate_serviceability_and_fees",

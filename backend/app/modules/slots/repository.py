@@ -4,6 +4,7 @@ from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy import and_, select, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.audit.models import AuditLogModel
@@ -50,6 +51,11 @@ class SlotRepository(Protocol):
     ) -> set[tuple[str, datetime]]: ...
 
     async def add_slot(self, slot: FulfilmentSlotModel) -> FulfilmentSlotModel: ...
+
+    async def add_slots_skip_conflicts(
+        self,
+        slots: Sequence[FulfilmentSlotModel],
+    ) -> list[FulfilmentSlotModel]: ...
 
     async def get_store_settings(self) -> StoreSettingsModel | None: ...
 
@@ -143,6 +149,35 @@ class SqlAlchemySlotRepository:
     async def add_slot(self, slot: FulfilmentSlotModel) -> FulfilmentSlotModel:
         self._session.add(slot)
         return slot
+
+    async def add_slots_skip_conflicts(
+        self,
+        slots: Sequence[FulfilmentSlotModel],
+    ) -> list[FulfilmentSlotModel]:
+        if not slots:
+            return []
+        values = [
+            {
+                "id": slot.id,
+                "slot_type": slot.slot_type,
+                "slot_date": slot.slot_date,
+                "starts_at": slot.starts_at,
+                "ends_at": slot.ends_at,
+                "cutoff_at": slot.cutoff_at,
+                "max_orders": slot.max_orders,
+                "reserved_count": slot.reserved_count,
+                "is_blocked": slot.is_blocked,
+            }
+            for slot in slots
+        ]
+        stmt = (
+            pg_insert(FulfilmentSlotModel)
+            .values(values)
+            .on_conflict_do_nothing(index_elements=["slot_type", "starts_at"])
+            .returning(FulfilmentSlotModel.id)
+        )
+        inserted_ids = set((await self._session.scalars(stmt)).all())
+        return [slot for slot in slots if slot.id in inserted_ids]
 
     async def get_store_settings(self) -> StoreSettingsModel | None:
         stmt = select(StoreSettingsModel).where(and_(StoreSettingsModel.id == 1))

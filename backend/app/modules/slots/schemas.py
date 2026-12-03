@@ -45,10 +45,19 @@ class SlotResponse(BaseModel):
 
 
 class FulfilmentQuoteResponse(BaseModel):
-    """Eircode serviceability check and fee quote for delivery or store collection."""
+    """Eircode geographic serviceability check and delivery/collection fee quote.
+
+    `serviceable` reflects only geographic/fulfilment-mode coverage; checkout still enforces
+    `meets_min_order` separately (`merchandise_subtotal_incl_vat >= store_settings.min_order_eur`).
+    """
 
     slot_type: FulfilmentType
-    serviceable: bool
+    serviceable: bool = Field(
+        description=(
+            "Geographic serviceability for the selected fulfilment mode (COLLECTION is always "
+            "serviceable). Independent of minimum-order eligibility (`meets_min_order`)."
+        )
+    )
     reason_code: str | None = None
     message: str | None = None
     normalized_eircode: str | None = None
@@ -56,7 +65,12 @@ class FulfilmentQuoteResponse(BaseModel):
     merchandise_subtotal_incl_vat: Decimal
     fee_incl_vat: Decimal
     min_order_eur: Decimal
-    meets_min_order: bool
+    meets_min_order: bool = Field(
+        description=(
+            "Whether `merchandise_subtotal_incl_vat` meets `min_order_eur`. Required separately "
+            "at checkout even when `serviceable` is true."
+        )
+    )
     free_delivery_threshold_eur: Decimal | None = None
     free_delivery_applied: bool = False
 

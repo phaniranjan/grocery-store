@@ -336,50 +336,71 @@ class SlotService:
 
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
-            existing_keys = await repo.get_existing_type_starts(list(candidates.keys()))
-            if existing_keys and not payload.skip_existing:
-                raise ConflictError(
-                    "One or more generated slots conflict with existing slots.",
-                    code="SLOT_CONFLICT",
+            ordered_candidates = [
+                slot
+                for _key, slot in sorted(
+                    candidates.items(),
+                    key=lambda item: (item[0][1], item[0][0]),
                 )
+            ]
 
-            created_slots: list[FulfilmentSlotModel] = []
-            skipped_existing = duplicate_in_payload
-            for key, slot in sorted(
-                candidates.items(),
-                key=lambda item: (item[0][1], item[0][0]),
-            ):
-                if key in existing_keys:
-                    skipped_existing += 1
-                    continue
-                await repo.add_slot(slot)
-                await repo.add_audit_log(
-                    AuditLogModel(
-                        actor_user_id=actor_user_id,
-                        actor_role=actor_role.value,
-                        action="SLOT_CREATED",
-                        entity_type="fulfilment_slot",
-                        entity_id=slot.id,
-                        before_state=None,
-                        after_state=_slot_audit_snapshot(slot),
-                        ip_address=normalize_ip_for_inet(ip_address),
-                        request_id=request_id,
+            if payload.skip_existing:
+                created_slots = await repo.add_slots_skip_conflicts(ordered_candidates)
+                skipped_existing = duplicate_in_payload + (
+                    len(ordered_candidates) - len(created_slots)
+                )
+                for slot in created_slots:
+                    await repo.add_audit_log(
+                        AuditLogModel(
+                            actor_user_id=actor_user_id,
+                            actor_role=actor_role.value,
+                            action="SLOT_CREATED",
+                            entity_type="fulfilment_slot",
+                            entity_id=slot.id,
+                            before_state=None,
+                            after_state=_slot_audit_snapshot(slot),
+                            ip_address=normalize_ip_for_inet(ip_address),
+                            request_id=request_id,
+                        )
                     )
-                )
-                created_slots.append(slot)
-
-            if created_slots:
-                try:
+                if created_slots:
                     await uow.commit()
-                except IntegrityError as exc:
-                    await uow.rollback()
-                    error_text = str(exc).lower()
-                    if "uq_slots_type_starts" in error_text or "duplicate key" in error_text:
-                        raise ConflictError(
-                            "One or more generated slots conflict with existing slots.",
-                            code="SLOT_CONFLICT",
-                        ) from exc
-                    raise
+            else:
+                existing_keys = await repo.get_existing_type_starts(list(candidates.keys()))
+                if existing_keys:
+                    raise ConflictError(
+                        "One or more generated slots conflict with existing slots.",
+                        code="SLOT_CONFLICT",
+                    )
+                created_slots = ordered_candidates
+                skipped_existing = duplicate_in_payload
+                for slot in created_slots:
+                    await repo.add_slot(slot)
+                    await repo.add_audit_log(
+                        AuditLogModel(
+                            actor_user_id=actor_user_id,
+                            actor_role=actor_role.value,
+                            action="SLOT_CREATED",
+                            entity_type="fulfilment_slot",
+                            entity_id=slot.id,
+                            before_state=None,
+                            after_state=_slot_audit_snapshot(slot),
+                            ip_address=normalize_ip_for_inet(ip_address),
+                            request_id=request_id,
+                        )
+                    )
+                if created_slots:
+                    try:
+                        await uow.commit()
+                    except IntegrityError as exc:
+                        await uow.rollback()
+                        error_text = str(exc).lower()
+                        if "uq_slots_type_starts" in error_text or "duplicate key" in error_text:
+                            raise ConflictError(
+                                "One or more generated slots conflict with existing slots.",
+                                code="SLOT_CONFLICT",
+                            ) from exc
+                        raise
 
             return SlotGenerateResponse(
                 created_count=len(created_slots),

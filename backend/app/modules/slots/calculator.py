@@ -18,32 +18,46 @@ def _last_sunday(year: int, month: int) -> date:
 
 
 class _EuropeDublinFallbackTz(tzinfo):
-    """Pure-stdlib Europe/Dublin DST (GMT/IST) fallback when tzdata is absent on Windows."""
+    """Pure-stdlib Europe/Dublin DST (GMT/IST) fallback matching ZoneInfo transitions."""
 
-    def _is_ist_local(self, dt: datetime | None) -> bool:
+    @staticmethod
+    def _transition_bounds(year: int) -> tuple[datetime, datetime, datetime, datetime]:
+        spring_utc = datetime.combine(_last_sunday(year, 3), time(1, 0))
+        spring_ist = spring_utc + timedelta(hours=1)
+        autumn_utc = datetime.combine(_last_sunday(year, 10), time(1, 0))
+        autumn_ist = autumn_utc + timedelta(hours=1)
+        return spring_utc, spring_ist, autumn_utc, autumn_ist
+
+    def _offset_hours(self, dt: datetime | None) -> int:
         if dt is None:
-            return False
-        start_local = datetime.combine(_last_sunday(dt.year, 3), time(1, 0))
-        end_local = datetime.combine(_last_sunday(dt.year, 10), time(1, 0))
+            return 0
+        spring_utc, spring_ist, autumn_utc, autumn_ist = self._transition_bounds(dt.year)
         naive = dt.replace(tzinfo=None)
-        return start_local <= naive < end_local
+        if spring_utc <= naive < spring_ist:
+            return 1 if dt.fold else 0
+        if autumn_utc <= naive < autumn_ist:
+            return 0 if dt.fold else 1
+        if spring_ist <= naive < autumn_utc:
+            return 1
+        return 0
 
     def utcoffset(self, dt: datetime | None) -> timedelta:
-        return timedelta(hours=1) if self._is_ist_local(dt) else timedelta(0)
+        return timedelta(hours=self._offset_hours(dt))
 
     def dst(self, dt: datetime | None) -> timedelta:
-        return timedelta(hours=1) if self._is_ist_local(dt) else timedelta(0)
+        return timedelta(hours=self._offset_hours(dt))
 
     def tzname(self, dt: datetime | None) -> str:
-        return "IST" if self._is_ist_local(dt) else "GMT"
+        return "IST" if self._offset_hours(dt) else "GMT"
 
     def fromutc(self, dt: datetime) -> datetime:
-        start_utc = datetime.combine(_last_sunday(dt.year, 3), time(1, 0))
-        end_utc = datetime.combine(_last_sunday(dt.year, 10), time(1, 0))
+        spring_utc, _spring_ist, autumn_utc, autumn_ist = self._transition_bounds(dt.year)
         utc_naive = dt.replace(tzinfo=None)
-        if start_utc <= utc_naive < end_utc:
-            return dt + timedelta(hours=1)
-        return dt
+        if spring_utc <= utc_naive < autumn_utc:
+            return (dt + timedelta(hours=1)).replace(fold=0)
+        if autumn_utc <= utc_naive < autumn_ist:
+            return dt.replace(fold=1)
+        return dt.replace(fold=0)
 
 
 try:
@@ -59,10 +73,40 @@ def ensure_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-def dublin_local_to_utc(slot_date: date, local_time: time) -> datetime:
-    """Convert a local Europe/Dublin calendar date + wall time to UTC."""
+def dublin_local_to_utc(
+    slot_date: date,
+    local_time: time,
+    *,
+    tz: tzinfo = STORE_TIMEZONE,
+) -> datetime:
+    """Convert a local Europe/Dublin calendar date + wall time to UTC.
+
+    Nonexistent spring-forward transition wall times (01:00-01:59 on the last Sunday of March)
+    and ambiguous autumn fall-back transition wall times (01:00-01:59 on the last Sunday of
+    October) are rejected with `ValidationDomainError(code="INVALID_SLOT_DST_TIME")` rather
+    than silently producing shifted or zero/two-hour slot windows.
+    """
     naive = datetime.combine(slot_date, local_time)
-    return naive.replace(tzinfo=STORE_TIMEZONE).astimezone(UTC)
+    utc_fold0 = naive.replace(tzinfo=tz, fold=0).astimezone(UTC)
+    roundtrip = utc_fold0.astimezone(tz)
+    if roundtrip.replace(tzinfo=None) != naive:
+        raise ValidationDomainError(
+            (
+                f"Local time {naive.isoformat()} does not exist in Europe/Dublin "
+                "due to DST spring transition."
+            ),
+            code="INVALID_SLOT_DST_TIME",
+        )
+    utc_fold1 = naive.replace(tzinfo=tz, fold=1).astimezone(UTC)
+    if utc_fold0 != utc_fold1:
+        raise ValidationDomainError(
+            (
+                f"Local time {naive.isoformat()} is ambiguous in Europe/Dublin "
+                "due to DST autumn transition."
+            ),
+            code="INVALID_SLOT_DST_TIME",
+        )
+    return utc_fold0
 
 
 def compute_slot_window_utc(
