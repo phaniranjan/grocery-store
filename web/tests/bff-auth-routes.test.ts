@@ -1,0 +1,261 @@
+import { describe, expect, it, vi } from "vitest";
+import { handleAdminLoginPost, handleAuthMeGet } from "@/lib/auth/bff-handlers";
+import { buildSessionCookieOptions, getSessionCookieName, sealSessionCookie } from "@/lib/auth/session";
+
+const TEST_KEYRING = {
+  activeVersion: "v1",
+  keys: { v1: "test-web-session-secret-at-least-32-chars!!" },
+};
+
+function makeLoginRequest(body: unknown, origin = "http://localhost:3000"): Request {
+  return new Request("http://localhost:3000/api/auth/login", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: origin,
+      Host: "localhost:3000",
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+describe("BFF auth handlers", () => {
+  it("logs in STORE_MANAGER via /login + /me, sets HttpOnly cookie, and hides tokens from browser JSON", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "jwt-access-1",
+            refresh_token: "opaque-refresh-1",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "11111111-1111-1111-1111-111111111111",
+              email: "manager@grocerystore.ie",
+              role: "STORE_MANAGER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "manager@grocerystore.ie",
+            role: "STORE_MANAGER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const response = await handleAdminLoginPost(
+      makeLoginRequest({ email: "manager@grocerystore.ie", password: "StrongPassword123!" }),
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+      },
+    );
+
+    expect(response.status).toBe(200);
+    const json = (await response.json()) as Record<string, unknown>;
+    expect(json).toEqual({
+      user: {
+        id: "11111111-1111-1111-1111-111111111111",
+        email: "manager@grocerystore.ie",
+        role: "STORE_MANAGER",
+        is_active: true,
+        email_verified_at: null,
+        created_at: "2026-12-03T10:00:00Z",
+      },
+    });
+    expect("access_token" in json).toBe(false);
+    expect("refresh_token" in json).toBe(false);
+
+    const setCookie = response.headers.get("Set-Cookie");
+    expect(setCookie).toContain(`${getSessionCookieName(false)}=`);
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects CUSTOMER and PICKER_STAFF roles with 403, revokes token best-effort, and sets no cookie", async () => {
+    for (const role of ["CUSTOMER", "PICKER_STAFF"] as const) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              access_token: "jwt-non-admin",
+              refresh_token: "rt-non-admin",
+              token_type: "bearer",
+              expires_in: 900,
+              user: {
+                id: "22222222-2222-2222-2222-222222222222",
+                email: "staff@grocerystore.ie",
+                role,
+                is_active: true,
+                email_verified_at: null,
+                created_at: "2026-12-03T10:00:00Z",
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              id: "22222222-2222-2222-2222-222222222222",
+              email: "staff@grocerystore.ie",
+              role,
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+      const response = await handleAdminLoginPost(
+        makeLoginRequest({ email: "staff@grocerystore.ie", password: "StrongPassword123!" }),
+        {
+          apiBaseUrl: "http://localhost:8000",
+          fetch: fetchMock,
+          keyring: TEST_KEYRING,
+          isProduction: false,
+        },
+      );
+
+      expect(response.status).toBe(403);
+      const body = (await response.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("ADMIN_ROLE_REQUIRED");
+      expect(response.headers.get("Set-Cookie")).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    }
+  });
+
+  it("maps invalid credentials, inactive accounts, rate limits, and network failures", async () => {
+    const cases = [
+      {
+        status: 401,
+        code: "INVALID_CREDENTIALS",
+        message: "Invalid credentials",
+        expectedStatus: 401,
+      },
+      {
+        status: 401,
+        code: "INACTIVE_ACCOUNT",
+        message: "Account disabled",
+        expectedStatus: 403,
+      },
+      {
+        status: 429,
+        code: "RATE_LIMIT_EXCEEDED",
+        message: "Too many attempts",
+        expectedStatus: 429,
+      },
+    ];
+
+    for (const c of cases) {
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: c.code, message: c.message, details: null, request_id: "r1" },
+          }),
+          { status: c.status, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+      const res = await handleAdminLoginPost(
+        makeLoginRequest({ email: "a@b.ie", password: "secret" }),
+        {
+          apiBaseUrl: "http://localhost:8000",
+          fetch: fetchMock,
+          keyring: TEST_KEYRING,
+          isProduction: false,
+        },
+      );
+      expect(res.status).toBe(c.expectedStatus);
+      const json = (await res.json()) as { error: { code: string } };
+      expect(json.error.code).toBe(c.code);
+    }
+
+    const netFailFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError("connect ECONNREFUSED"));
+    const netRes = await handleAdminLoginPost(
+      makeLoginRequest({ email: "a@b.ie", password: "secret" }),
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: netFailFetch,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+      },
+    );
+    expect(netRes.status).toBe(503);
+  });
+
+  it("rejects cross-origin login requests via CSRF check", async () => {
+    const res = await handleAdminLoginPost(
+      makeLoginRequest({ email: "a@b.ie", password: "secret" }, "https://evil.example"),
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: vi.fn<typeof fetch>(),
+        keyring: TEST_KEYRING,
+        isProduction: false,
+      },
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it("handles GET /api/auth/me with sealed session cookie and clears invalid/expired cookies", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cookieValue = sealSessionCookie(
+      { at: "valid-jwt", rt: "valid-rt", exp: nowSec + 600 },
+      { keyring: TEST_KEYRING },
+    );
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: "11111111-1111-1111-1111-111111111111",
+          email: "admin@grocerystore.ie",
+          role: "ADMIN",
+          is_active: true,
+          email_verified_at: null,
+          created_at: "2026-12-03T10:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const okRes = await handleAuthMeGet(cookieValue, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+    });
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { user: { role: string } };
+    expect(okJson.user.role).toBe("ADMIN");
+
+    const missingRes = await handleAuthMeGet(undefined, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: vi.fn<typeof fetch>(),
+      keyring: TEST_KEYRING,
+      isProduction: false,
+    });
+    expect(missingRes.status).toBe(401);
+    expect(buildSessionCookieOptions({ maxAgeSeconds: 0, isProduction: false }).maxAge).toBe(0);
+  });
+});

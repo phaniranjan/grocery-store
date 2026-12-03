@@ -1,32 +1,69 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
-export interface AdminLoginFormProps {
-  apiBaseUrl: string;
+interface BffErrorPayload {
+  error?: {
+    code?: string;
+    message?: string;
+  };
 }
 
-export function AdminLoginForm({ apiBaseUrl }: AdminLoginFormProps) {
+export function AdminLoginForm() {
+  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(null);
-    setStatusMessage(null);
 
-    if (!email.trim() || !password.trim()) {
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) {
       setFormError("Please enter both your work email and password.");
       return;
     }
 
-    setStatusMessage(
-      `Placeholder form ready for ${apiBaseUrl}/api/v1/auth/login. Live backend auth integration is scheduled for Cycle 1.5.2.`,
-    );
+    setIsSubmitting(true);
+    try {
+      const response = await fetch("/api/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email: trimmedEmail,
+          password,
+        }),
+      });
+
+      if (!response.ok) {
+        let message = "Sign-in failed. Please verify your credentials and try again.";
+        try {
+          const payload = (await response.json()) as BffErrorPayload;
+          if (payload.error?.message) {
+            message = payload.error.message;
+          }
+        } catch {
+          // Keep default error message for non-JSON error responses
+        }
+        setFormError(message);
+        return;
+      }
+
+      router.push("/admin");
+      router.refresh();
+    } catch {
+      setFormError("Unable to sign in right now. Please check your connection and try again.");
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   return (
@@ -40,6 +77,7 @@ export function AdminLoginForm({ apiBaseUrl }: AdminLoginFormProps) {
         placeholder="manager@grocerystore.ie"
         value={email}
         onChange={(event) => setEmail(event.target.value)}
+        disabled={isSubmitting}
         required
       />
 
@@ -52,6 +90,7 @@ export function AdminLoginForm({ apiBaseUrl }: AdminLoginFormProps) {
         placeholder="Enter your password"
         value={password}
         onChange={(event) => setPassword(event.target.value)}
+        disabled={isSubmitting}
         required
       />
 
@@ -64,18 +103,8 @@ export function AdminLoginForm({ apiBaseUrl }: AdminLoginFormProps) {
         </div>
       ) : null}
 
-      {statusMessage ? (
-        <div
-          role="status"
-          aria-live="polite"
-          className="rounded-lg border border-brand-600/20 bg-brand-50 px-3.5 py-2.5 text-sm text-brand-900"
-        >
-          {statusMessage}
-        </div>
-      ) : null}
-
-      <Button type="submit" className="w-full">
-        Sign in to Admin Portal
+      <Button type="submit" className="w-full" disabled={isSubmitting}>
+        {isSubmitting ? "Signing in..." : "Sign in to Admin Portal"}
       </Button>
     </form>
   );
