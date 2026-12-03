@@ -15,7 +15,12 @@ from app.core.money import (
     quantize_eur,
     to_stripe_cents,
 )
+from app.modules.catalogue.models import PricingUnit
 from app.modules.pricing_vat.models import DeliveryVatMode, StoreSettingsModel, VatRoundingMode
+
+_MAX_ORDERED_QTY = Decimal("9999999.999")
+_KG_QTY_SCALE = Decimal("0.001")
+_UNIT_QTY_SCALE = Decimal("1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +33,7 @@ class PricableLineInput:
     deposit_amount_eur: Decimal
     tax_category_code: str
     vat_rate: Decimal
+    pricing_unit: PricingUnit = PricingUnit.UNIT
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +166,34 @@ def _allocate_weighted_eur(weights: Sequence[Decimal], target_eur: Decimal) -> l
     return [from_stripe_cents(cents) for cents in base_cents]
 
 
+def _validate_line_quantity(
+    ordered_qty: Decimal,
+    pricing_unit: PricingUnit,
+    deposit_amount_eur: Decimal,
+) -> None:
+    """Enforce UNIT/KG scale and precision rules without silently rounding invalid values."""
+    if ordered_qty <= Decimal("0"):
+        raise ValidationDomainError(
+            "Ordered quantity must be greater than zero.",
+            code="INVALID_QUANTITY",
+        )
+    if ordered_qty > _MAX_ORDERED_QTY or ordered_qty != ordered_qty.quantize(_KG_QTY_SCALE):
+        raise ValidationDomainError(
+            "Ordered quantity exceeds Numeric(10, 3) precision or scale limits.",
+            code="INVALID_QUANTITY",
+        )
+    if pricing_unit == PricingUnit.UNIT and ordered_qty != ordered_qty.quantize(_UNIT_QTY_SCALE):
+        raise ValidationDomainError(
+            "UNIT-priced products require whole-number quantities.",
+            code="INVALID_QUANTITY",
+        )
+    if deposit_amount_eur > ZERO_EUR and pricing_unit != PricingUnit.UNIT:
+        raise ValidationDomainError(
+            "Per-unit DRS deposits are only permitted on UNIT-priced products.",
+            code="INVALID_DRS_QUANTITY",
+        )
+
+
 def calculate_basket_pricing(
     lines: Sequence[PricableLineInput],
     *,
@@ -201,16 +235,16 @@ def calculate_basket_pricing(
                 "Line pricing inputs must be finite Decimals.",
                 code="INVALID_MONETARY_AMOUNT",
             )
-        if line.ordered_qty <= Decimal("0"):
-            raise ValidationDomainError(
-                "Ordered quantity must be greater than zero.",
-                code="INVALID_QUANTITY",
-            )
         if line.unit_price_incl_vat < ZERO_EUR or line.deposit_amount_eur < ZERO_EUR:
             raise ValidationDomainError(
                 "Unit price and DRS deposit must be non-negative.",
                 code="INVALID_MONETARY_AMOUNT",
             )
+        _validate_line_quantity(
+            line.ordered_qty,
+            line.pricing_unit,
+            line.deposit_amount_eur,
+        )
         if line.vat_rate < Decimal("0") or line.vat_rate > Decimal("1"):
             raise ValidationDomainError(
                 "VAT rate must be between 0 and 1.",

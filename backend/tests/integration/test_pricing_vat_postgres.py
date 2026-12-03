@@ -210,6 +210,40 @@ async def test_pricing_vat_drs_and_configurable_tax_settings_postgres(
         assert quote.vat_total == Decimal("1.86")
         assert quote.total_amount == Decimal("10.59")
 
+        # Updating vat_rounding_mode invalidates confirmation and blocks pricing until reconfirmed
+        change_rounding = await client.patch(
+            "/api/v1/admin/settings",
+            json={"vat_rounding_mode": "LINE_LEVEL"},
+            headers=admin_headers,
+        )
+        assert change_rounding.status_code == 200
+        assert change_rounding.json()["vat_rounding_mode"] == "LINE_LEVEL"
+        assert change_rounding.json()["tax_config_confirmed"] is False
+        assert change_rounding.json()["tax_confirmed_at"] is None
+
+        with pytest.raises(TaxConfigurationUnconfirmedError):
+            await pricing_service.quote_basket(
+                [
+                    PricableLineInput(
+                        product_id=product_id,
+                        ordered_qty=Decimal("2"),
+                        unit_price_incl_vat=Decimal("1.50"),
+                        deposit_amount_eur=Decimal("0.15"),
+                        tax_category_code="STANDARD_23",
+                        vat_rate=Decimal("0.2300"),
+                    )
+                ]
+            )
+
+        reconfirm = await client.patch(
+            "/api/v1/admin/settings",
+            json={"tax_config_confirmed": True},
+            headers=admin_headers,
+        )
+        assert reconfirm.status_code == 200
+        assert reconfirm.json()["tax_config_confirmed"] is True
+        assert reconfirm.json()["tax_confirmed_at"] is not None
+
         async with engine.connect() as conn:
             audit_rows = (
                 await conn.execute(

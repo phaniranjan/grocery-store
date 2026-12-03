@@ -12,7 +12,7 @@ from app.core.exceptions import (
 )
 from app.core.security import UserRole
 from app.modules.audit.models import AuditLogModel
-from app.modules.catalogue.models import ProductModel
+from app.modules.catalogue.models import PricingUnit, ProductModel
 from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.calculator import (
     PricableLineInput,
@@ -669,4 +669,214 @@ async def test_service_tax_category_product_price_and_store_settings_lifecycle()
             actor_role=UserRole.STORE_MANAGER,
             ip_address=None,
             request_id="req-9",
+        )
+
+
+@pytest.mark.unit
+def test_calculate_basket_pricing_validates_unit_kg_and_drs_quantity_scale() -> None:
+    # Valid UNIT integer with trailing .000 (as read from Numeric(10, 3)) computes exact DRS
+    unit_ok = calculate_basket_pricing(
+        [
+            PricableLineInput(
+                product_id=uuid4(),
+                ordered_qty=Decimal("2.000"),
+                unit_price_incl_vat=Decimal("1.50"),
+                deposit_amount_eur=Decimal("0.15"),
+                tax_category_code="STANDARD_23",
+                vat_rate=Decimal("0.2300"),
+                pricing_unit=PricingUnit.UNIT,
+            )
+        ],
+        vat_rounding_mode=VatRoundingMode.LINE_LEVEL,
+        delivery_vat_mode=DeliveryVatMode.ZERO_OR_EXEMPT,
+    )
+    assert unit_ok.deposit_total == Decimal("0.30")
+    assert unit_ok.subtotal_incl_vat == Decimal("3.00")
+
+    # Valid KG fractional weight up to 3 decimal places (grams) without DRS deposit
+    kg_ok = calculate_basket_pricing(
+        [
+            PricableLineInput(
+                product_id=uuid4(),
+                ordered_qty=Decimal("1.255"),
+                unit_price_incl_vat=Decimal("10.00"),
+                deposit_amount_eur=Decimal("0.00"),
+                tax_category_code="ZERO",
+                vat_rate=Decimal("0.0000"),
+                pricing_unit=PricingUnit.KG,
+            )
+        ],
+        vat_rounding_mode=VatRoundingMode.LINE_LEVEL,
+        delivery_vat_mode=DeliveryVatMode.ZERO_OR_EXEMPT,
+    )
+    assert kg_ok.subtotal_incl_vat == Decimal("12.55")
+    assert kg_ok.deposit_total == Decimal("0.00")
+
+    # Invalid fractional quantities on UNIT / DRS items must not be silently rounded
+    for bad_qty in (Decimal("1.005"), Decimal("1.50"), Decimal("0.25")):
+        with pytest.raises(ValidationDomainError, match="whole-number"):
+            calculate_basket_pricing(
+                [
+                    PricableLineInput(
+                        product_id=uuid4(),
+                        ordered_qty=bad_qty,
+                        unit_price_incl_vat=Decimal("1.50"),
+                        deposit_amount_eur=Decimal("0.15"),
+                        tax_category_code="STANDARD_23",
+                        vat_rate=Decimal("0.2300"),
+                        pricing_unit=PricingUnit.UNIT,
+                    )
+                ],
+                vat_rounding_mode=VatRoundingMode.LINE_LEVEL,
+                delivery_vat_mode=DeliveryVatMode.ZERO_OR_EXEMPT,
+            )
+
+    # Positive DRS deposit is forbidden on KG-priced items
+    with pytest.raises(ValidationDomainError, match="DRS"):
+        calculate_basket_pricing(
+            [
+                PricableLineInput(
+                    product_id=uuid4(),
+                    ordered_qty=Decimal("1.005"),
+                    unit_price_incl_vat=Decimal("1.50"),
+                    deposit_amount_eur=Decimal("0.15"),
+                    tax_category_code="STANDARD_23",
+                    vat_rate=Decimal("0.2300"),
+                    pricing_unit=PricingUnit.KG,
+                )
+            ],
+            vat_rounding_mode=VatRoundingMode.LINE_LEVEL,
+            delivery_vat_mode=DeliveryVatMode.ZERO_OR_EXEMPT,
+        )
+
+    # KG quantities exceeding 3 decimal places or Numeric(10, 3) precision are rejected
+    for bad_kg_qty in (Decimal("1.0005"), Decimal("0.1234"), Decimal("10000000.000")):
+        with pytest.raises(ValidationDomainError, match="Numeric\\(10, 3\\)"):
+            calculate_basket_pricing(
+                [
+                    PricableLineInput(
+                        product_id=uuid4(),
+                        ordered_qty=bad_kg_qty,
+                        unit_price_incl_vat=Decimal("10.00"),
+                        deposit_amount_eur=Decimal("0.00"),
+                        tax_category_code="ZERO",
+                        vat_rate=Decimal("0.0000"),
+                        pricing_unit=PricingUnit.KG,
+                    )
+                ],
+                vat_rounding_mode=VatRoundingMode.LINE_LEVEL,
+                delivery_vat_mode=DeliveryVatMode.ZERO_OR_EXEMPT,
+            )
+
+
+@pytest.mark.unit
+async def test_changing_confirmed_tax_setting_invalidates_confirmation_until_reconfirmed() -> None:
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 3, 13, 0, tzinfo=UTC)
+    current_time = t0
+    state = _MemoryState(now=t0)
+    _, std, product = _seed_tax_and_product(state)
+    service = PricingVatService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        pricing_repo_factory=lambda _session: _MemoryPricingRepo(state),
+        audit_repo_factory=lambda _session: _MemoryAuditRepo(state),
+        clock=lambda: current_time,
+    )
+    admin_id = uuid4()
+
+    confirmed = await service.update_store_settings(
+        StoreSettingsUpdateRequest(
+            delivery_vat_mode=DeliveryVatMode.STANDARD_23,
+            vat_rounding_mode=VatRoundingMode.BUCKET_LEVEL,
+            tax_config_confirmed=True,
+        ),
+        actor_user_id=admin_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id="req-c1",
+    )
+    assert confirmed.tax_config_confirmed is True
+    assert confirmed.tax_confirmed_at == t0
+
+    # Non-tax updates keep existing confirmation & timestamp intact
+    current_time = t1
+    fee_only = await service.update_store_settings(
+        StoreSettingsUpdateRequest(delivery_fee_eur=Decimal("3.99")),
+        actor_user_id=admin_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id="req-c2",
+    )
+    assert fee_only.tax_config_confirmed is True
+    assert fee_only.tax_confirmed_at == t0
+
+    # Simultaneous change + tax_config_confirmed=True is rejected
+    with pytest.raises(ValidationDomainError, match="reconfirming"):
+        await service.update_store_settings(
+            StoreSettingsUpdateRequest(
+                delivery_vat_mode=DeliveryVatMode.PROPORTIONAL,
+                tax_config_confirmed=True,
+            ),
+            actor_user_id=admin_id,
+            actor_role=UserRole.ADMIN,
+            ip_address=None,
+            request_id="req-c3",
+        )
+
+    # Changing delivery_vat_mode invalidates confirmation and blocks pricing
+    changed_delivery_mode = await service.update_store_settings(
+        StoreSettingsUpdateRequest(delivery_vat_mode=DeliveryVatMode.PROPORTIONAL),
+        actor_user_id=admin_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id="req-c4",
+    )
+    assert changed_delivery_mode.tax_config_confirmed is False
+    assert changed_delivery_mode.tax_confirmed_at is None
+    with pytest.raises(TaxConfigurationUnconfirmedError):
+        await service.quote_basket(
+            [
+                PricableLineInput(
+                    product_id=product.id,
+                    ordered_qty=Decimal("1"),
+                    unit_price_incl_vat=product.unit_price_incl_vat,
+                    deposit_amount_eur=product.deposit_amount_eur,
+                    tax_category_code=std.code,
+                    vat_rate=std.rate,
+                )
+            ]
+        )
+
+    # Reconfirming unlocks pricing again, then changing vat_rounding_mode invalidates again
+    reconfirmed = await service.update_store_settings(
+        StoreSettingsUpdateRequest(tax_config_confirmed=True),
+        actor_user_id=admin_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id="req-c5",
+    )
+    assert reconfirmed.tax_config_confirmed is True
+    assert reconfirmed.tax_confirmed_at == t1
+
+    changed_rounding = await service.update_store_settings(
+        StoreSettingsUpdateRequest(vat_rounding_mode=VatRoundingMode.LINE_LEVEL),
+        actor_user_id=admin_id,
+        actor_role=UserRole.ADMIN,
+        ip_address=None,
+        request_id="req-c6",
+    )
+    assert changed_rounding.tax_config_confirmed is False
+    assert changed_rounding.tax_confirmed_at is None
+    with pytest.raises(TaxConfigurationUnconfirmedError):
+        await service.quote_basket(
+            [
+                PricableLineInput(
+                    product_id=product.id,
+                    ordered_qty=Decimal("1"),
+                    unit_price_incl_vat=product.unit_price_incl_vat,
+                    deposit_amount_eur=product.deposit_amount_eur,
+                    tax_category_code=std.code,
+                    vat_rate=std.rate,
+                )
+            ]
         )

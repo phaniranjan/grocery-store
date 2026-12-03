@@ -403,11 +403,26 @@ class PricingVatService:
                     else settings.vat_rounding_mode
                 )
             )
-            resulting_confirmed = (
-                payload.tax_config_confirmed
-                if payload.tax_config_confirmed is not None
-                else settings.tax_config_confirmed
+            tax_settings_changed = (
+                resulting_delivery_vat_mode != settings.delivery_vat_mode
+                or resulting_vat_rounding_mode != settings.vat_rounding_mode
             )
+            was_confirmed = settings.tax_config_confirmed
+
+            if was_confirmed and tax_settings_changed:
+                if payload.tax_config_confirmed is True:
+                    raise ValidationDomainError(
+                        "Changing a confirmed tax setting invalidates prior confirmation; "
+                        "save the updated tax setting before reconfirming.",
+                        code="TAX_RECONFIRMATION_REQUIRED",
+                    )
+                resulting_confirmed = False
+            else:
+                resulting_confirmed = (
+                    payload.tax_config_confirmed
+                    if payload.tax_config_confirmed is not None
+                    else settings.tax_config_confirmed
+                )
 
             if resulting_confirmed and (
                 resulting_delivery_vat_mode is None or resulting_vat_rounding_mode is None
@@ -449,14 +464,10 @@ class PricingVatService:
             if payload.allowed_eircode_prefixes is not None:
                 settings.allowed_eircode_prefixes = list(payload.allowed_eircode_prefixes)
 
-            was_confirmed = settings.tax_config_confirmed
             settings.tax_config_confirmed = resulting_confirmed
             if not resulting_confirmed:
                 settings.tax_confirmed_at = None
-            elif not was_confirmed or (
-                "delivery_vat_mode" in payload.model_fields_set
-                or "vat_rounding_mode" in payload.model_fields_set
-            ):
+            elif not was_confirmed:
                 settings.tax_confirmed_at = now
             settings.updated_at = now
 

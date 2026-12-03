@@ -389,3 +389,35 @@ async def test_pricing_vat_and_settings_rbac_matrix_and_validation() -> None:
         assert confirmed_json["delivery_vat_mode"] == "PROPORTIONAL"
         assert confirmed_json["vat_rounding_mode"] == "BUCKET_LEVEL"
         assert confirmed_json["allowed_eircode_prefixes"] == ["D01", "D02"]
+
+        # Changing a confirmed tax setting while attempting simultaneous confirmation is rejected
+        same_req_change = await client.patch(
+            "/api/v1/admin/settings",
+            json={
+                "delivery_vat_mode": DeliveryVatMode.ZERO_OR_EXEMPT.value,
+                "tax_config_confirmed": True,
+            },
+            headers=adm_headers,
+        )
+        assert same_req_change.status_code == 422
+        assert same_req_change.json()["error"]["code"] == "TAX_RECONFIRMATION_REQUIRED"
+
+        # Changing delivery_vat_mode invalidates prior confirmation until explicitly reconfirmed
+        invalidate_resp = await client.patch(
+            "/api/v1/admin/settings",
+            json={"delivery_vat_mode": DeliveryVatMode.ZERO_OR_EXEMPT.value},
+            headers=adm_headers,
+        )
+        assert invalidate_resp.status_code == 200
+        assert invalidate_resp.json()["delivery_vat_mode"] == "ZERO_OR_EXEMPT"
+        assert invalidate_resp.json()["tax_config_confirmed"] is False
+        assert invalidate_resp.json()["tax_confirmed_at"] is None
+
+        reconfirm_resp = await client.patch(
+            "/api/v1/admin/settings",
+            json={"tax_config_confirmed": True},
+            headers=adm_headers,
+        )
+        assert reconfirm_resp.status_code == 200
+        assert reconfirm_resp.json()["tax_config_confirmed"] is True
+        assert reconfirm_resp.json()["tax_confirmed_at"] is not None
