@@ -403,6 +403,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0002_rate_limit_events"
+            assert revision_reup == "0003_cart_item_price_snapshots"
     finally:
         await engine.dispose()
