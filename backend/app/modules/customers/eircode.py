@@ -1,6 +1,6 @@
 import re
 
-_EIRCODE_REGEX = re.compile(r"^[AC-FHKNPRTV-Y0-9]{3}\s?[0-9AC-FHKNPRTV-Y]{4}$")
+_EIRCODE_REGEX = re.compile(r"^(?:[AC-FHKNPRTV-Y][0-9]{2}|D6W)\s?[0-9AC-FHKNPRTV-Y]{4}$")
 
 
 def normalize_and_validate_eircode(value: str) -> str:

@@ -160,6 +160,17 @@ async def test_customer_addresses_default_uniqueness_and_gdpr_anonymization_in_p
         assert blocked_resp.status_code == 409
         assert blocked_resp.json()["error"]["code"] == "ACTIVE_ORDERS_EXIST"
 
+        # Verify CONFIRMED status also blocks GDPR deletion before reaching DELIVERED
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE orders SET status = 'CONFIRMED' WHERE id = :oid"),
+                {"oid": active_order_id},
+            )
+
+        confirmed_blocked_resp = await client.delete("/api/v1/customers/me", headers=headers)
+        assert confirmed_blocked_resp.status_code == 409
+        assert confirmed_blocked_resp.json()["error"]["code"] == "ACTIVE_ORDERS_EXIST"
+
         # Once active order reaches terminal DELIVERED state, GDPR deletion succeeds
         async with engine.begin() as conn:
             await conn.execute(

@@ -248,6 +248,11 @@ def test_eircode_normalization_and_validation_accepts_valid_codes(
         "D02 X28",
         "D02 X2859",
         "B02 X285",  # 'B' invalid in Eircode routing key
+        "202 X285",  # numeric first character invalid in routing key
+        "DAB X285",  # letters in positions 2-3 invalid in routing key
+        "D0A X285",  # letter in position 3 invalid outside D6W
+        "A6W X285",  # 'W' in position 3 only valid for D6W
+        "D5W X285",  # 'W' in position 3 only valid for D6W
         "D02 Z285",  # 'Z' invalid in Eircode unique identifier
         "SW1A 1AA",
     ],
