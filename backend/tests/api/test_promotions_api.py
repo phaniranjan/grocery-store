@@ -481,6 +481,19 @@ async def test_customer_promo_validate_and_cart_promo_endpoints() -> None:
         assert below_min.status_code == 422
         assert below_min.json()["error"]["code"] == "PROMO_MIN_ORDER_NOT_MET"
 
+        # Caller-provided subtotals are ignored; server cart stays authoritative
+        spoofed_validate = await client.post(
+            "/api/v1/promotions/validate",
+            json={"code": "pennysplit", "line_subtotals_incl_vat": ["999.00"]},
+            headers=cust_headers,
+        )
+        assert spoofed_validate.status_code == 200
+        spoofed_json = spoofed_validate.json()
+        assert spoofed_json["valid"] is False
+        assert spoofed_json["reason_code"] == "PROMO_MIN_ORDER_NOT_MET"
+        assert spoofed_json["redemption_advisory"] is True
+        assert spoofed_json["merchandise_subtotal_incl_vat"] == "20.00"
+
         # Add 3rd product -> 30.00 merchandise + 0.50 DRS
         add_third = await client.post(
             "/api/v1/cart/items",
@@ -497,6 +510,7 @@ async def test_customer_promo_validate_and_cart_promo_endpoints() -> None:
         assert preview_resp.status_code == 200
         preview = preview_resp.json()
         assert preview["valid"] is True
+        assert preview["redemption_advisory"] is True
         assert preview["discount_amount"] == "1.00"
         assert preview["line_allocations"] == ["0.34", "0.33", "0.33"]
 

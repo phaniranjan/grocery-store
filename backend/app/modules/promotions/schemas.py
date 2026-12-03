@@ -216,36 +216,31 @@ class CartPromoApplyRequest(BaseModel):
 
 
 class PromoValidateRequest(BaseModel):
-    """Request to validate a promotional code against explicit lines or current cart."""
+    """Request to validate a promotional code against the customer's authoritative cart."""
 
     code: str
-    line_subtotals_incl_vat: list[Decimal] | None = None
 
     @field_validator("code", mode="before")
     @classmethod
     def _validate_code(cls, value: object) -> str:
         return _normalize_validated_code(value)
 
-    @field_validator("line_subtotals_incl_vat", mode="before")
-    @classmethod
-    def _validate_line_subtotals(cls, value: object) -> list[Decimal] | None:
-        if value is None:
-            return None
-        if not isinstance(value, list):
-            raise ValueError("line_subtotals_incl_vat must be a list of decimal amounts.")
-        return [
-            _parse_money(item, field_name="line_subtotals_incl_vat[]", allow_zero=True)
-            for item in value
-        ]
-
 
 class PromoValidationResponse(BaseModel):
-    """Validation preview showing eligibility and largest-remainder line discount allocations."""
+    """Advisory validation preview computed from server-side cart merchandise lines."""
 
     valid: bool
     code: str
     reason_code: str | None = None
     message: str | None = None
+    redemption_advisory: bool = Field(
+        default=True,
+        description=(
+            "Promotion validation and cart attachment are advisory and do not reserve or "
+            "consume a redemption; checkout must lock the promotion row FOR UPDATE, "
+            "revalidate global/per-customer limits, and record the redemption atomically."
+        ),
+    )
     discount_type: DiscountType | None = None
     discount_value: Decimal | None = None
     merchandise_subtotal_incl_vat: Decimal

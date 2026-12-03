@@ -923,8 +923,11 @@ export interface components {
             item_count: number;
             /** Items */
             items: components["schemas"]["CartItemResponse"][];
-            /** Promo Code */
-            promo_code: string | null;
+            /**
+             * Promo Code
+             * @description Attached promotion code evaluated advisory-style against the current cart; does not reserve a redemption. Checkout locks the promotion row FOR UPDATE and revalidates.
+             */
+            promo_code?: string | null;
             /** Promo Warning */
             promo_warning?: string | null;
             /** Promo Warning Code */
@@ -1571,17 +1574,15 @@ export interface components {
         };
         /**
          * PromoValidateRequest
-         * @description Request to validate a promotional code against explicit lines or current cart.
+         * @description Request to validate a promotional code against the customer's authoritative cart.
          */
         PromoValidateRequest: {
             /** Code */
             code: string;
-            /** Line Subtotals Incl Vat */
-            line_subtotals_incl_vat?: (number | string)[] | null;
         };
         /**
          * PromoValidationResponse
-         * @description Validation preview showing eligibility and largest-remainder line discount allocations.
+         * @description Advisory validation preview computed from server-side cart merchandise lines.
          */
         PromoValidationResponse: {
             /** Code */
@@ -1601,6 +1602,12 @@ export interface components {
             message?: string | null;
             /** Reason Code */
             reason_code?: string | null;
+            /**
+             * Redemption Advisory
+             * @description Promotion validation and cart attachment are advisory and do not reserve or consume a redemption; checkout must lock the promotion row FOR UPDATE, revalidate global/per-customer limits, and record the redemption atomically.
+             * @default true
+             */
+            redemption_advisory: boolean;
             /** Valid */
             valid: boolean;
         };

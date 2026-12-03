@@ -84,9 +84,10 @@ def _max_sellable_qty(available_qty: Decimal, pricing_unit: PricingUnit) -> Deci
 class CartService:
     """Domain service managing persistent customer carts, live pricing, and advisory stock checks.
 
-    Stock availability checks at cart time are intentionally non-locking and advisory (carts never
-    reserve inventory or lock `inventory_items` rows); authoritative stock revalidation and
-    reservation occur at checkout under global lock ordering.
+    Stock availability and promotional eligibility checks at cart time are intentionally non-locking
+    and advisory (carts never reserve inventory or consume promotion redemptions); authoritative
+    stock reservation and promotion locking (`SELECT ... FOR UPDATE` on `promotions`) occur at
+    checkout under global lock ordering.
 
     Adding, incrementing, or changing item quantity refreshes stored price/deposit/tax snapshots
     to current live values (acknowledging current pricing), whereas changing only
@@ -874,7 +875,13 @@ class CartService:
             return CartMergeResponse(cart=cart_response, notices=notices)
 
     async def apply_promo(self, user_id: UUID, code: str) -> CartResponse:
-        """Validate and attach a promotional discount code to the customer's cart."""
+        """Validate and attach a promotional discount code to the customer's cart.
+
+        Promotion eligibility and usage-limit checks at cart time are advisory only and do not
+        reserve a redemption or increment `promotions.current_uses`. Checkout must lock the
+        `promotions` row with `SELECT ... FOR UPDATE`, revalidate global and per-customer limits,
+        and consume/record the redemption atomically within the order-creation transaction.
+        """
         now = self._clock()
         async with self._uow_factory() as uow:
             repo = self._cart_repo_factory(uow.session)

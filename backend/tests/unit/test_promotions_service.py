@@ -492,7 +492,7 @@ def test_promotion_schemas_reject_float_and_invalid_bounds() -> None:
 async def test_promotion_admin_crud_and_validation_rules() -> None:
     now = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
     state = _MemoryState(now)
-    user_id, _cola_id, _bread_id = _seed_catalogue(state)
+    user_id, cola_id, bread_id = _seed_catalogue(state)
     service = PromotionService(
         uow_factory=_FakeUoW,  # type: ignore[arg-type]
         repo_factory=lambda _s: _MemoryPromoRepo(state),
@@ -536,32 +536,58 @@ async def test_promotion_admin_crud_and_validation_rules() -> None:
             request_id=None,
         )
 
-    # Validation passes on 30.00 basket (10% = 3.00 -> [1.00, 1.00, 1.00])
-    ok = await service.validate_promotion_for_user(
-        user_id,
-        PromoValidateRequest(
-            code="winter10",
-            line_subtotals_incl_vat=[Decimal("10.00"), Decimal("10.00"), Decimal("10.00")],
-        ),
+    # Cart-backed validation checks against persisted customer cart only
+    cart_service = CartService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        cart_repo_factory=lambda _s: _MemoryCartRepo(state),
+        promo_repo_factory=lambda _s: _MemoryPromoRepo(state),
+        clock=lambda: state.now,
     )
-    assert ok.valid is True
-    assert ok.discount_amount == Decimal("3.00")
-    assert ok.line_allocations == [Decimal("1.00"), Decimal("1.00"), Decimal("1.00")]
 
-    # Minimum order check
+    # Empty basket rejected
+    empty_check = await service.validate_promotion_for_user(
+        user_id,
+        PromoValidateRequest(code="WINTER10"),
+    )
+    assert empty_check.valid is False
+    assert empty_check.reason_code == "PROMO_EMPTY_BASKET"
+    assert empty_check.redemption_advisory is True
+
+    # Minimum order check against persisted cart (1x Cola = 10.00 < 20.00)
+    await cart_service.add_item(
+        user_id, CartItemAddRequest(product_id=cola_id, quantity=Decimal("1"))
+    )
     below_min = await service.validate_promotion_for_user(
         user_id,
-        PromoValidateRequest(code="WINTER10", line_subtotals_incl_vat=[Decimal("19.99")]),
+        PromoValidateRequest(code="WINTER10"),
     )
     assert below_min.valid is False
     assert below_min.reason_code == "PROMO_MIN_ORDER_NOT_MET"
+    assert below_min.merchandise_subtotal_incl_vat == Decimal("10.00")
+
+    # Add 2nd Cola (20.00) + Bread (10.00) -> 30.00 subtotal (10% = 3.00 -> [2.00, 1.00])
+    await cart_service.add_item(
+        user_id, CartItemAddRequest(product_id=cola_id, quantity=Decimal("1"))
+    )
+    await cart_service.add_item(
+        user_id, CartItemAddRequest(product_id=bread_id, quantity=Decimal("1"))
+    )
+    ok = await service.validate_promotion_for_user(
+        user_id,
+        PromoValidateRequest(code="winter10"),
+    )
+    assert ok.valid is True
+    assert ok.redemption_advisory is True
+    assert ok.discount_amount == Decimal("3.00")
+    assert ok.line_allocations == [Decimal("2.00"), Decimal("1.00")]
+    assert state.promos_by_id[created.id].current_uses == 0
 
     # Per-customer limit check
     customer_id = state.profiles_by_user[user_id].id
     state.redemptions[(created.id, customer_id)] = 1
     cust_limit = await service.validate_promotion_for_user(
         user_id,
-        PromoValidateRequest(code="WINTER10", line_subtotals_incl_vat=[Decimal("30.00")]),
+        PromoValidateRequest(code="WINTER10"),
     )
     assert cust_limit.valid is False
     assert cust_limit.reason_code == "PROMO_CUSTOMER_LIMIT_REACHED"
@@ -571,7 +597,7 @@ async def test_promotion_admin_crud_and_validation_rules() -> None:
     state.promos_by_id[created.id].current_uses = 2
     global_limit = await service.validate_promotion_for_user(
         user_id,
-        PromoValidateRequest(code="WINTER10", line_subtotals_incl_vat=[Decimal("30.00")]),
+        PromoValidateRequest(code="WINTER10"),
     )
     assert global_limit.valid is False
     assert global_limit.reason_code == "PROMO_USAGE_LIMIT_REACHED"
@@ -651,6 +677,8 @@ async def test_cart_promo_apply_remove_and_drs_min_order_exclusion() -> None:
     assert applied.deposit_total == Decimal("1.80")
     assert applied.estimated_total_incl_vat == Decimal("20.80")
     assert [item.discount_allocated for item in applied.items] == [Decimal("0.50"), Decimal("0.50")]
+    # Applying to cart is advisory and never consumes or increments current_uses pre-checkout
+    assert state.promos_by_id[promo_id].current_uses == 0
 
     # Removing Bread drops merchandise below 15.00 -> cart stays 200 with promo_warning
     degraded = await cart_service.remove_item(user_id, bread_id)

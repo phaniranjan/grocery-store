@@ -246,6 +246,13 @@ class PromotionService:
         user_id: UUID,
         payload: PromoValidateRequest,
     ) -> PromoValidationResponse:
+        """Evaluate promo eligibility strictly from the customer's persisted cart rows.
+
+        Cart/validation checks are advisory and do not reserve a redemption or increment
+        `promotions.current_uses`. Checkout must lock the `promotions` row with
+        `SELECT ... FOR UPDATE`, revalidate global and per-customer limits, insert
+        `promotion_redemptions`, and increment `current_uses` atomically with order creation.
+        """
         async with self._uow_factory() as uow:
             promo_repo = self._repo_factory(uow.session)
             profile = await promo_repo.get_customer_profile_by_user_id(user_id)
@@ -254,19 +261,16 @@ class PromotionService:
                     "Customer profile not found.", code="CUSTOMER_PROFILE_NOT_FOUND"
                 )
 
-            if payload.line_subtotals_incl_vat is not None:
-                line_grosses = list(payload.line_subtotals_incl_vat)
+            cart_repo = self._cart_repo_factory(uow.session)
+            cart = await cart_repo.get_cart_by_customer_id(profile.id, for_update=False)
+            if cart is None:
+                line_grosses: list[Decimal] = []
             else:
-                cart_repo = self._cart_repo_factory(uow.session)
-                cart = await cart_repo.get_cart_by_customer_id(profile.id, for_update=False)
-                if cart is None:
-                    line_grosses = []
-                else:
-                    rows = await cart_repo.list_cart_items_hydrated(cart.id, for_update=False)
-                    line_grosses = [
-                        quantize_eur(quantize_eur(product.unit_price_incl_vat) * cart_item.quantity)
-                        for cart_item, product, _, _, _ in rows
-                    ]
+                rows = await cart_repo.list_cart_items_hydrated(cart.id, for_update=False)
+                line_grosses = [
+                    quantize_eur(quantize_eur(product.unit_price_incl_vat) * cart_item.quantity)
+                    for cart_item, product, _, _, _ in rows
+                ]
 
             promo = await promo_repo.get_promotion_by_code(payload.code)
             redemptions = (
@@ -286,6 +290,7 @@ class PromotionService:
                 code=evaluation.code,
                 reason_code=evaluation.reason_code,
                 message=evaluation.message,
+                redemption_advisory=True,
                 discount_type=evaluation.discount_type,
                 discount_value=evaluation.discount_value,
                 merchandise_subtotal_incl_vat=evaluation.merchandise_subtotal_incl_vat,

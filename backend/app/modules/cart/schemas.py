@@ -188,7 +188,13 @@ class CartResponse(BaseModel):
 
     id: UUID | None
     customer_id: UUID
-    promo_code: str | None
+    promo_code: str | None = Field(
+        default=None,
+        description=(
+            "Attached promotion code evaluated advisory-style against the current cart; does not "
+            "reserve a redemption. Checkout locks the promotion row FOR UPDATE and revalidates."
+        ),
+    )
     items: list[CartItemResponse]
     item_count: int
     availability_advisory: bool = Field(
