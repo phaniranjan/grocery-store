@@ -9,7 +9,7 @@ from app.core.security import PasswordHasher, decode_access_token, hash_token_sh
 from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 from app.modules.auth.schemas import LoginRequest, RefreshRequest, RegisterRequest
 from app.modules.auth.service import AuthService
-from app.modules.customers.models import CustomerProfileModel
+from app.modules.customers.models import CustomerAddressModel, CustomerProfileModel
 
 
 class _FakeUnitOfWork:
@@ -52,7 +52,13 @@ class _FakeAuthRepo:
     async def get_user_by_email(self, email: str) -> UserModel | None:
         return self._store.users_by_email.get(email)
 
-    async def get_user_by_id(self, user_id: UUID) -> UserModel | None:
+    async def get_user_by_id(
+        self,
+        user_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> UserModel | None:
+        _ = for_update
         return self._store.users_by_id.get(user_id)
 
     async def add_user(self, user: UserModel) -> UserModel:
@@ -120,8 +126,48 @@ class _FakeCustomerRepo:
         self._store.profiles_by_user_id[profile.user_id] = profile
         return profile
 
-    async def get_by_user_id(self, user_id: UUID) -> CustomerProfileModel | None:
+    async def get_by_user_id(
+        self,
+        user_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> CustomerProfileModel | None:
+        _ = for_update
         return self._store.profiles_by_user_id.get(user_id)
+
+    async def list_addresses(self, customer_id: UUID) -> list[CustomerAddressModel]:
+        _ = customer_id
+        return []
+
+    async def get_address_by_id(
+        self,
+        address_id: UUID,
+        *,
+        customer_id: UUID,
+        for_update: bool = False,
+    ) -> CustomerAddressModel | None:
+        _ = (address_id, customer_id, for_update)
+        return None
+
+    async def add_address(self, address: CustomerAddressModel) -> CustomerAddressModel:
+        return address
+
+    async def delete_address(self, address: CustomerAddressModel) -> None:
+        _ = address
+
+    async def clear_default_address(self, customer_id: UUID) -> None:
+        _ = customer_id
+
+    async def delete_all_addresses(self, customer_id: UUID) -> int:
+        _ = customer_id
+        return 0
+
+    async def has_active_orders(self, customer_id: UUID) -> bool:
+        _ = customer_id
+        return False
+
+    async def delete_user_device_tokens(self, user_id: UUID) -> None:
+        _ = user_id
 
 
 def _build_service(

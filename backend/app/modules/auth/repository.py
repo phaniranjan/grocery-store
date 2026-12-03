@@ -13,7 +13,12 @@ class AuthRepository(Protocol):
 
     async def get_user_by_email(self, email: str) -> UserModel | None: ...
 
-    async def get_user_by_id(self, user_id: UUID) -> UserModel | None: ...
+    async def get_user_by_id(
+        self,
+        user_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> UserModel | None: ...
 
     async def add_user(self, user: UserModel) -> UserModel: ...
 
@@ -63,8 +68,15 @@ class SqlAlchemyAuthRepository:
         stmt = select(UserModel).where(UserModel.email == email)
         return (await self._session.scalars(stmt)).first()
 
-    async def get_user_by_id(self, user_id: UUID) -> UserModel | None:
+    async def get_user_by_id(
+        self,
+        user_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> UserModel | None:
         stmt = select(UserModel).where(UserModel.id == user_id)
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await self._session.scalars(stmt)).first()
 
     async def add_user(self, user: UserModel) -> UserModel:
