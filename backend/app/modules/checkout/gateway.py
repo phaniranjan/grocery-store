@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
@@ -36,6 +37,7 @@ class StripePaymentIntentSnapshot:
     client_secret: str | None = None
     order_id_metadata: str | None = None
     amount_received_cents: int | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,19 @@ class StripeRefundResult:
     stripe_refund_id: str
     status: str
     amount_cents: int
+
+
+@dataclass(frozen=True)
+class StripeRefundSnapshot:
+    """Authoritative Refund list record retrieved from Stripe during reconciliation."""
+
+    stripe_refund_id: str
+    payment_intent_id: str | None
+    status: str
+    amount_cents: int
+    currency: str
+    created_at: datetime | None = None
+    idempotency_key_metadata: str | None = None
 
 
 class PaymentInitiationGateway(Protocol):
@@ -86,6 +101,24 @@ class StripeOperationsGateway(PaymentInitiationGateway, Protocol):
         reason: str,
         idempotency_key: str,
     ) -> StripeRefundResult: ...
+
+
+class StripeReconciliationGateway(Protocol):
+    """Read-only Stripe list port for daily payment and refund reconciliation."""
+
+    async def list_payment_intents(
+        self,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[StripePaymentIntentSnapshot]: ...
+
+    async def list_refunds(
+        self,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[StripeRefundSnapshot]: ...
 
 
 def map_stripe_intent_status(stripe_status: str) -> PaymentStatus:
@@ -148,6 +181,12 @@ def _snapshot_from_pi_payload(payload: dict[str, Any]) -> StripePaymentIntentSna
         else None
     )
     client_secret = payload.get("client_secret")
+    raw_created = payload.get("created")
+    created_at = (
+        datetime.fromtimestamp(raw_created, tz=UTC)
+        if isinstance(raw_created, int) and not isinstance(raw_created, bool) and raw_created >= 0
+        else None
+    )
     return StripePaymentIntentSnapshot(
         payment_intent_id=pi_id,
         status=pi_status,
@@ -156,6 +195,53 @@ def _snapshot_from_pi_payload(payload: dict[str, Any]) -> StripePaymentIntentSna
         client_secret=client_secret if isinstance(client_secret, str) else None,
         order_id_metadata=order_id_meta,
         amount_received_cents=amount_received_cents,
+        created_at=created_at,
+    )
+
+
+def _snapshot_from_refund_payload(payload: dict[str, Any]) -> StripeRefundSnapshot:
+    refund_id = payload.get("id")
+    status_val = payload.get("status")
+    amount = payload.get("amount")
+    currency = payload.get("currency")
+    if (
+        not isinstance(refund_id, str)
+        or not refund_id
+        or not isinstance(status_val, str)
+        or not isinstance(amount, int)
+        or isinstance(amount, bool)
+        or not isinstance(currency, str)
+    ):
+        raise ExternalServiceUnavailableError(
+            "Stripe returned an incomplete Refund payload.",
+            code="PAYMENT_STATUS_UNCERTAIN",
+        )
+    raw_pi = payload.get("payment_intent")
+    pi_id = (
+        raw_pi
+        if isinstance(raw_pi, str)
+        else (str(raw_pi["id"]) if isinstance(raw_pi, dict) and raw_pi.get("id") else None)
+    )
+    raw_created = payload.get("created")
+    created_at = (
+        datetime.fromtimestamp(raw_created, tz=UTC)
+        if isinstance(raw_created, int) and not isinstance(raw_created, bool) and raw_created >= 0
+        else None
+    )
+    metadata = payload.get("metadata")
+    idem_meta = (
+        metadata.get("idempotency_key")
+        if isinstance(metadata, dict) and isinstance(metadata.get("idempotency_key"), str)
+        else None
+    )
+    return StripeRefundSnapshot(
+        stripe_refund_id=refund_id,
+        payment_intent_id=pi_id,
+        status=status_val,
+        amount_cents=amount,
+        currency=currency.upper(),
+        created_at=created_at,
+        idempotency_key_metadata=idem_meta,
     )
 
 
@@ -169,11 +255,13 @@ class StripeHttpPaymentGateway:
         base_url: str = "https://api.stripe.com",
         timeout_seconds: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._secret_key = secret_key
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
         self._transport = transport
+        self._http_client = http_client
 
     def _build_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -189,6 +277,7 @@ class StripeHttpPaymentGateway:
         path: str,
         *,
         data: dict[str, str] | None = None,
+        params: dict[str, str] | None = None,
         idempotency_key: str | None = None,
     ) -> httpx.Response:
         if not self._secret_key:
@@ -200,8 +289,16 @@ class StripeHttpPaymentGateway:
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         try:
+            if self._http_client is not None:
+                return await self._http_client.request(
+                    method,
+                    f"{self._base_url}{path}",
+                    data=data,
+                    params=params,
+                    headers={"Authorization": f"Bearer {self._secret_key}", **headers},
+                )
             async with self._build_client() as client:
-                return await client.request(method, path, data=data, headers=headers)
+                return await client.request(method, path, data=data, params=params, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
             raise ExternalServiceUnavailableError(
                 "Unable to confirm payment status with Stripe.",
@@ -421,6 +518,83 @@ class StripeHttpPaymentGateway:
             code="PAYMENT_STATUS_UNCERTAIN",
         )
 
+    async def _list_paginated(
+        self,
+        path: str,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        starting_after: str | None = None
+        gte_ts = str(int(created_gte.timestamp()))
+        lt_ts = str(int(created_lt.timestamp()))
+
+        while True:
+            params: dict[str, str] = {
+                "created[gte]": gte_ts,
+                "created[lt]": lt_ts,
+                "limit": "100",
+            }
+            if starting_after is not None:
+                params["starting_after"] = starting_after
+            response = await self._request("GET", path, params=params)
+            if response.status_code != 200:
+                raise ExternalServiceUnavailableError(
+                    f"Stripe list request {path} failed with HTTP {response.status_code}.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise ExternalServiceUnavailableError(
+                    f"Invalid JSON returned from Stripe {path}.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                ) from exc
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise ExternalServiceUnavailableError(
+                    f"Unexpected Stripe list response structure from {path}.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            page = [item for item in body["data"] if isinstance(item, dict)]
+            results.extend(page)
+            if not body.get("has_more") or not page:
+                break
+            last_id = page[-1].get("id")
+            if not isinstance(last_id, str) or not last_id:
+                break
+            starting_after = last_id
+
+        return results
+
+    async def list_payment_intents(
+        self,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[StripePaymentIntentSnapshot]:
+        """List Stripe PaymentIntents created in [created_gte, created_lt)."""
+        raw_items = await self._list_paginated(
+            "/v1/payment_intents",
+            created_gte=created_gte,
+            created_lt=created_lt,
+        )
+        return [_snapshot_from_pi_payload(item) for item in raw_items]
+
+    async def list_refunds(
+        self,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[StripeRefundSnapshot]:
+        """List Stripe Refunds created in [created_gte, created_lt)."""
+        raw_items = await self._list_paginated(
+            "/v1/refunds",
+            created_gte=created_gte,
+            created_lt=created_lt,
+        )
+        return [_snapshot_from_refund_payload(item) for item in raw_items]
+
 
 class DeferredPaymentGateway:
     """Local/test deterministic gateway placeholder when STRIPE_SECRET_KEY is unset.
@@ -519,3 +693,23 @@ class DeferredPaymentGateway:
             status="succeeded",
             amount_cents=amount_cents,
         )
+
+    async def list_payment_intents(
+        self,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[StripePaymentIntentSnapshot]:
+        _ = (created_gte, created_lt)
+        self._require_non_prod_env()
+        return []
+
+    async def list_refunds(
+        self,
+        *,
+        created_gte: datetime,
+        created_lt: datetime,
+    ) -> list[StripeRefundSnapshot]:
+        _ = (created_gte, created_lt)
+        self._require_non_prod_env()
+        return []

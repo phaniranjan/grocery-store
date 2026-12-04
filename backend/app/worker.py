@@ -12,7 +12,10 @@ from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.uow import SqlAlchemyUnitOfWork
-from app.modules.checkout.dependencies import build_payment_gateway
+from app.modules.checkout.dependencies import (
+    build_payment_gateway,
+    build_reconciliation_gateway,
+)
 from app.modules.notifications.dispatchers import (
     EmailDispatcher,
     FcmPushDispatcher,
@@ -22,6 +25,7 @@ from app.modules.notifications.dispatchers import (
     SesEmailDispatcher,
 )
 from app.modules.notifications.service import OutboxProcessorService
+from app.modules.payments.reconciliation_service import StripeReconciliationService
 from app.modules.payments.service import PaymentLifecycleService
 
 logger = logging.getLogger(__name__)
@@ -93,6 +97,7 @@ class OutboxWorker:
             await self._processor.schedule_periodic_stale_payment_recovery(
                 interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
             )
+            await self._processor.schedule_daily_stripe_reconciliation()
         await self._processor.process_next_batch(
             worker_id=self.worker_id,
             batch_size=self._settings.outbox_batch_size,
@@ -117,6 +122,7 @@ class OutboxWorker:
                 await self._processor.schedule_periodic_stale_payment_recovery(
                     interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
                 )
+                await self._processor.schedule_daily_stripe_reconciliation()
                 last_schedule = now_mono
 
             result = await self._processor.process_next_batch(
@@ -149,12 +155,18 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
         webhook_secret=resolved.stripe_webhook_secret,
         webhook_tolerance_seconds=resolved.stripe_webhook_tolerance_seconds,
     )
+    reconciliation_service = StripeReconciliationService(
+        uow_factory=uow_factory,
+        gateway=build_reconciliation_gateway(resolved),
+        alert_email=resolved.reconciliation_alert_email,
+    )
     processor = OutboxProcessorService(
         uow_factory=uow_factory,
         email_dispatcher=build_email_dispatcher(resolved),
         push_dispatcher=build_push_dispatcher(resolved),
         outbox_encryption_key=resolved.outbox_encryption_key,
         stale_payment_recovery_fn=payment_lifecycle.recover_stale_payments,
+        stripe_reconciliation_fn=reconciliation_service.reconcile_from_outbox_payload,
     )
     worker = OutboxWorker(processor=processor, settings=resolved)
 

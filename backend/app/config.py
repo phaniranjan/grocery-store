@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     outbox_execution_timeout_seconds: float = 30.0
     outbox_reap_interval_seconds: float = 60.0
     outbox_stale_recovery_interval_seconds: int = 60
+    outbox_reconcile_interval_seconds: int = 86400
+    reconciliation_alert_email: str = ""
     ses_enabled: bool = False
     ses_region: str = "eu-west-1"
     ses_from_email: str = ""

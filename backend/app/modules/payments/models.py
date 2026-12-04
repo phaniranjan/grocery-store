@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -9,12 +10,15 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -207,4 +211,66 @@ class WebhookEventModel(Base):
     )
     processed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None
+    )
+
+
+class ReconciliationRunStatus(StrEnum):
+    """Lifecycle states for daily Stripe reconciliation runs."""
+
+    RUNNING = "RUNNING"
+    MATCHED = "MATCHED"
+    MISMATCH_FOUND = "MISMATCH_FOUND"
+    FAILED = "FAILED"
+
+
+class ReconciliationRunModel(Base):
+    """Persisted Stripe vs. ledger reconciliation run mapped to reconciliation_runs."""
+
+    __tablename__ = "reconciliation_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "period_start",
+            "period_end",
+            name="uq_reconciliation_runs_period_window",
+        ),
+        CheckConstraint(
+            "status IN ('RUNNING', 'MATCHED', 'MISMATCH_FOUND', 'FAILED')",
+            name="status",
+        ),
+        Index("ix_reconciliation_runs_period_start", "period_start"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    stripe_net_eur: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    ledger_net_eur: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    discrepancy_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    discrepancies_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    locked_by: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )

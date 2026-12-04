@@ -97,3 +97,34 @@ class AdminManualRefundResponse(BaseModel):
     remaining_refundable_amount: Decimal
     initiated_by_user_id: UUID | None
     created_at: datetime
+
+
+class ReconciliationRunResponse(BaseModel):
+    """Persisted Stripe vs. ledger reconciliation run details."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    period_start: datetime
+    period_end: datetime
+    stripe_net_eur: Decimal
+    ledger_net_eur: Decimal
+    discrepancy_count: int
+    discrepancies: list[dict[str, object]]
+    summary: dict[str, object]
+    status: str
+    started_at: datetime | None
+    completed_at: datetime | None
+    error_message: str | None
+    created_at: datetime
+
+
+class ReconciliationRunListResponse(BaseModel):
+    """Paginated list of Stripe reconciliation runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ReconciliationRunResponse]
+    total: int
+    limit: int
+    offset: int
