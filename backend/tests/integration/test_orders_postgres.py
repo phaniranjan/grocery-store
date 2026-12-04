@@ -115,20 +115,29 @@ async def _seed_postgres_world(session: Any, now: datetime) -> dict[str, UUID]:
     await session.execute(
         text(
             "INSERT INTO store_settings "
-            "(id, vat_rounding_mode, delivery_vat_mode, tax_config_confirmed) VALUES "
-            "(1, 'BUCKET', 'STANDARD_23', TRUE)"
+            "(id, store_name, min_order_eur, delivery_fee_eur, collection_fee_eur, "
+            "delivery_vat_mode, vat_rounding_mode, tax_config_confirmed, allowed_eircode_prefixes) "
+            "VALUES (1, 'Dublin Grocer', 15.00, 4.99, 0.00, 'STANDARD_23', 'BUCKET_LEVEL', "
+            "TRUE, ARRAY['D02']) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            "store_name = 'Dublin Grocer', min_order_eur = 15.00, delivery_fee_eur = 4.99, "
+            "collection_fee_eur = 0.00, delivery_vat_mode = 'STANDARD_23', "
+            "vat_rounding_mode = 'BUCKET_LEVEL', tax_config_confirmed = TRUE, "
+            "allowed_eircode_prefixes = ARRAY['D02']"
         )
     )
     await session.execute(
         text("INSERT INTO categories (id, name, slug) VALUES (:cid, 'Dairy', 'dairy')"),
         {"cid": cat_id},
     )
+    std_tax_id = uuid4()
     await session.execute(
         text(
-            "INSERT INTO tax_categories (id, code, name, rate) "
-            "VALUES (:tid, 'ZERO', 'Zero', 0.0000)"
+            "INSERT INTO tax_categories (id, code, name, rate) VALUES "
+            "(:tid, 'ZERO', 'Zero', 0.0000), "
+            "(:stid, 'STANDARD_23', 'Standard 23%', 0.2300)"
         ),
-        {"tid": tax_id},
+        {"tid": tax_id, "stid": std_tax_id},
     )
     for pid, sku, name, slug, price in [
         (prod_a_id, "PG-MILK", "Milk 2L", "pg-milk", Decimal("5.00")),
@@ -160,14 +169,6 @@ async def _seed_postgres_world(session: Any, now: datetime) -> dict[str, UUID]:
             ),
             {"pid": pid},
         )
-    await session.execute(
-        text(
-            "INSERT INTO delivery_zones "
-            "(id, eircode_prefix, zone_name, delivery_fee_eur, min_order_eur, is_active) "
-            "VALUES (:zid, 'D02', 'Dublin 2', 4.99, 15.00, TRUE)"
-        ),
-        {"zid": uuid4()},
-    )
     await session.execute(
         text(
             "INSERT INTO fulfilment_slots "
