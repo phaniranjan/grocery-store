@@ -10,6 +10,7 @@ from app.modules.orders.models import (
     PickStatus,
     StockReservationModel,
     StockReservationStatus,
+    SubstitutionRecordModel,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "PickStatus",
     "StockReservationModel",
     "StockReservationStatus",
+    "SubstitutionRecordModel",
 ]

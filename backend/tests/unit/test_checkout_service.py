@@ -490,6 +490,50 @@ class _MemoryCheckoutRepo:
         candidates.sort(key=lambda pair: pair[0])
         return [item for _, item in candidates[:limit]]
 
+    async def claim_pending_refund_candidates(
+        self,
+        *,
+        stale_before: datetime,
+        now: datetime,
+        lease_owner: str,
+        lease_expires_at: datetime,
+        limit: int,
+    ) -> list[tuple[UUID, UUID, str, Decimal, str]]:
+        candidates: list[tuple[datetime, RefundModel, str]] = []
+        for refund in self._state.refunds:
+            if refund.status != "PENDING" or refund.created_at > stale_before:
+                continue
+            if refund.lease_expires_at is not None and refund.lease_expires_at > now:
+                continue
+            payment = self._state.payments.get(refund.order_id)
+            if payment is None:
+                continue
+            candidates.append((refund.created_at, refund, payment.stripe_payment_intent_id))
+        candidates.sort(key=lambda pair: (pair[0], pair[1].id))
+        claimed: list[tuple[UUID, UUID, str, Decimal, str]] = []
+        for _, refund, pi_id in candidates[:limit]:
+            refund.locked_by = lease_owner
+            refund.lease_expires_at = lease_expires_at
+            claimed.append((refund.id, refund.order_id, pi_id, refund.amount, refund.reason))
+        return claimed
+
+    async def release_pending_refund_lease(
+        self,
+        *,
+        refund_id: UUID,
+        lease_owner: str,
+    ) -> bool:
+        for refund in self._state.refunds:
+            if (
+                refund.id == refund_id
+                and refund.status == "PENDING"
+                and refund.locked_by == lease_owner
+            ):
+                refund.locked_by = None
+                refund.lease_expires_at = None
+                return True
+        return False
+
 
 class _ControllableGateway:
     def __init__(self, *, fail_uncertain: bool = False) -> None:

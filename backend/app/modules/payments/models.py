@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Numeric,
     String,
     UniqueConstraint,
@@ -116,6 +117,11 @@ class RefundModel(Base):
             "status IN ('PENDING', 'SUCCEEDED', 'FAILED')",
             name="status",
         ),
+        Index(
+            "ix_refunds_pending_lease",
+            "lease_expires_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -147,6 +153,10 @@ class RefundModel(Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=True,
         default=None,
+    )
+    locked_by: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

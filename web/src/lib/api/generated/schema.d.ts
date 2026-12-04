@@ -107,6 +107,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List orders for picking and store administration */
+        get: operations["list_admin_orders_api_v1_admin_orders_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/orders/{order_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get full operational order detail for picking and store staff */
+        get: operations["get_admin_order_detail_api_v1_admin_orders__order_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/orders/{order_id}/items/{item_id}/pick": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark an order item as PICKED or OUT_OF_STOCK during PICKING */
+        post: operations["pick_admin_order_item_api_v1_admin_orders__order_id__items__item_id__pick_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/orders/{order_id}/items/{item_id}/substitute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Substitute an unavailable ALLOW_SIMILAR order item during PICKING */
+        post: operations["substitute_admin_order_item_api_v1_admin_orders__order_id__items__item_id__substitute_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/orders/{order_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Transition order status through picking, packing, or store cancellation */
+        patch: operations["transition_admin_order_status_api_v1_admin_orders__order_id__status_patch"];
+        trace?: never;
+    };
     "/api/v1/admin/products": {
         parameters: {
             query?: never;
@@ -611,6 +696,57 @@ export interface paths {
         patch: operations["update_my_address_api_v1_customers_me_addresses__address_id__patch"];
         trace?: never;
     };
+    "/api/v1/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List authenticated customer's orders */
+        get: operations["list_customer_orders_api_v1_orders_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orders/{order_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get full order detail for authenticated customer */
+        get: operations["get_customer_order_detail_api_v1_orders__order_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orders/{order_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Self-cancel a CONFIRMED customer order before slot cutoff and initiate full refund */
+        post: operations["cancel_customer_order_api_v1_orders__order_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/products": {
         parameters: {
             query?: never;
@@ -757,6 +893,15 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AdminOrderStatusTransitionRequest
+         * @description Admin/picker request to transition an order status up to PACKED or CANCELLED.
+         */
+        AdminOrderStatusTransitionRequest: {
+            /** Reason */
+            reason?: string | null;
+            to_status: components["schemas"]["OrderStatus"];
+        };
         /**
          * AdminPromotionListResponse
          * @description List envelope for admin promotion management.
@@ -1395,6 +1540,27 @@ export interface components {
             vat_rate: string;
         };
         /**
+         * CollectionFulfilmentSnapshotResponse
+         * @description Click & Collect staging code and fulfilment state for an order.
+         */
+        CollectionFulfilmentSnapshotResponse: {
+            /** Collected At */
+            collected_at: string | null;
+            /** Pickup Code */
+            pickup_code: string;
+            /** Ready At */
+            ready_at: string | null;
+            status: components["schemas"]["CollectionFulfilmentStatus"];
+            /** Verified By User Id */
+            verified_by_user_id: string | null;
+        };
+        /**
+         * CollectionFulfilmentStatus
+         * @description Click & Collect execution statuses mapped to collection_fulfilments.status.
+         * @enum {string}
+         */
+        CollectionFulfilmentStatus: "STAGING" | "READY" | "COLLECTED";
+        /**
          * CreateCustomerAddressRequest
          * @description Payload to add a new saved delivery address for the authenticated customer.
          */
@@ -1457,6 +1623,14 @@ export interface components {
             line_2: string | null;
         };
         /**
+         * CustomerOrderCancelRequest
+         * @description Optional cancellation reason submitted when a customer cancels an order before cutoff.
+         */
+        CustomerOrderCancelRequest: {
+            /** Reason */
+            reason?: string | null;
+        };
+        /**
          * CustomerProfileResponse
          * @description Customer profile payload returned for the authenticated customer.
          */
@@ -1495,6 +1669,43 @@ export interface components {
              */
             user_id: string;
         };
+        /**
+         * DeliveryFulfilmentSnapshotResponse
+         * @description Immutable delivery destination and fulfilment state for an order.
+         */
+        DeliveryFulfilmentSnapshotResponse: {
+            /** City */
+            city: string;
+            /** County */
+            county: string;
+            /** Delivered At */
+            delivered_at: string | null;
+            /** Delivery Notes */
+            delivery_notes: string | null;
+            /** Dispatched At */
+            dispatched_at: string | null;
+            /** Driver Name */
+            driver_name: string | null;
+            /** Eircode */
+            eircode: string;
+            /** Line 1 */
+            line_1: string;
+            /** Line 2 */
+            line_2: string | null;
+            /** Phone */
+            phone: string;
+            /** Pii Masked At */
+            pii_masked_at: string | null;
+            /** Recipient Name */
+            recipient_name: string;
+            status: components["schemas"]["DeliveryFulfilmentStatus"];
+        };
+        /**
+         * DeliveryFulfilmentStatus
+         * @description Home delivery execution statuses mapped to delivery_fulfilments.status.
+         * @enum {string}
+         */
+        DeliveryFulfilmentStatus: "PENDING" | "OUT_FOR_DELIVERY" | "DELIVERED" | "FAILED";
         /**
          * DeliveryVatMode
          * @description Configurable Revenue Ireland VAT rule applied to home delivery charges.
@@ -1709,11 +1920,367 @@ export interface components {
             refresh_token?: string | null;
         };
         /**
+         * OrderDetailResponse
+         * @description Full order aggregate detail including line items, fulfilment, history, and payment.
+         */
+        OrderDetailResponse: {
+            collection_fulfilment?: components["schemas"]["CollectionFulfilmentSnapshotResponse"] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Customer Notes */
+            customer_notes: string | null;
+            /** Delivery Fee Incl Vat */
+            delivery_fee_incl_vat: string;
+            /** Delivery Fee Vat */
+            delivery_fee_vat: string;
+            delivery_fulfilment?: components["schemas"]["DeliveryFulfilmentSnapshotResponse"] | null;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Discount Amount */
+            discount_amount: string;
+            fulfilment_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Item Count */
+            item_count: number;
+            /** Items */
+            items: components["schemas"]["OrderItemResponse"][];
+            /** Order Number */
+            order_number: string;
+            payment?: components["schemas"]["OrderPaymentSummaryResponse"] | null;
+            /** Promotion Id */
+            promotion_id: string | null;
+            slot: components["schemas"]["OrderSlotSummaryResponse"] | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+            status: components["schemas"]["OrderStatus"];
+            /** Status History */
+            status_history: components["schemas"]["OrderStatusHistoryResponse"][];
+            /** Subtotal Incl Vat */
+            subtotal_incl_vat: string;
+            /** Total Amount */
+            total_amount: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Vat Total */
+            vat_total: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * OrderItemPickAction
+         * @description Picker actions supported when resolving a PENDING order line item.
+         * @enum {string}
+         */
+        OrderItemPickAction: "PICKED" | "OUT_OF_STOCK";
+        /**
+         * OrderItemPickRequest
+         * @description Picker item resolution request marking a line PICKED or OUT_OF_STOCK.
+         */
+        OrderItemPickRequest: {
+            action: components["schemas"]["OrderItemPickAction"];
+            /** Actual Weight Grams */
+            actual_weight_grams?: number | null;
+            /** Picked Qty */
+            picked_qty?: number | string | null;
+        };
+        /**
+         * OrderItemResponse
+         * @description Order line item with immutable checkout snapshot and picking/substitution state.
+         */
+        OrderItemResponse: {
+            /** Actual Weight Grams */
+            actual_weight_grams: number | null;
+            /** Deposit Amount */
+            deposit_amount: string;
+            /** Discount Allocated */
+            discount_allocated: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Line Total */
+            line_total: string;
+            /** Ordered Qty */
+            ordered_qty: string;
+            pick_status: components["schemas"]["PickStatus"];
+            /** Picked Qty */
+            picked_qty: string | null;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name Snapshot */
+            product_name_snapshot: string;
+            /** Sku Snapshot */
+            sku_snapshot: string;
+            substitution?: components["schemas"]["OrderSubstitutionResponse"] | null;
+            substitution_pref: components["schemas"]["SubstitutionPreference"];
+            /** Tax Category Code Snapshot */
+            tax_category_code_snapshot: string;
+            /** Unit Price Incl Vat */
+            unit_price_incl_vat: string;
+            /** Vat Amount */
+            vat_amount: string;
+            /** Vat Rate */
+            vat_rate: string;
+        };
+        /**
+         * OrderItemSubstituteRequest
+         * @description Picker request substituting an unavailable ALLOW_SIMILAR line with another product.
+         */
+        OrderItemSubstituteRequest: {
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Substitute Product Id
+             * Format: uuid
+             */
+            substitute_product_id: string;
+            /** Substitute Qty */
+            substitute_qty?: number | string | null;
+        };
+        /**
+         * OrderListResponse
+         * @description Paginated listing of order summaries.
+         */
+        OrderListResponse: {
+            /** Items */
+            items: components["schemas"]["OrderSummaryResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * OrderPaymentSummaryResponse
+         * @description Payment authorization, capture, and cumulative refund state for an order.
+         */
+        OrderPaymentSummaryResponse: {
+            /** Amount Authorized */
+            amount_authorized: string;
+            /** Amount Captured */
+            amount_captured: string;
+            /** Amount Refunded */
+            amount_refunded: string;
+            /** Currency */
+            currency: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Refunds */
+            refunds: components["schemas"]["OrderRefundResponse"][];
+            status: components["schemas"]["PaymentStatus"];
+            /** Stripe Payment Intent Id */
+            stripe_payment_intent_id: string;
+        };
+        /**
+         * OrderRefundResponse
+         * @description Refund record associated with an order payment.
+         */
+        OrderRefundResponse: {
+            /** Amount */
+            amount: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Initiated By User Id */
+            initiated_by_user_id: string | null;
+            /** Reason */
+            reason: string;
+            status: components["schemas"]["RefundStatus"];
+            /** Stripe Refund Id */
+            stripe_refund_id: string | null;
+        };
+        /**
+         * OrderSlotSummaryResponse
+         * @description Booked delivery or collection time window summary attached to an order.
+         */
+        OrderSlotSummaryResponse: {
+            /**
+             * Cutoff At
+             * Format: date-time
+             */
+            cutoff_at: string;
+            /**
+             * Ends At
+             * Format: date-time
+             */
+            ends_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Slot Date
+             * Format: date
+             */
+            slot_date: string;
+            slot_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+        };
+        /**
          * OrderStatus
          * @description Order aggregate finite-state-machine statuses mapped to orders.status.
          * @enum {string}
          */
         OrderStatus: "PENDING_PAYMENT" | "CONFIRMED" | "PICKING" | "PACKED" | "OUT_FOR_DELIVERY" | "DELIVERED" | "READY_FOR_COLLECTION" | "COLLECTED" | "CANCELLED" | "PARTIALLY_REFUNDED";
+        /**
+         * OrderStatusHistoryResponse
+         * @description Append-only state transition record for an order.
+         */
+        OrderStatusHistoryResponse: {
+            /** Changed By User Id */
+            changed_by_user_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            from_status: components["schemas"]["OrderStatus"] | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Reason */
+            reason: string | null;
+            to_status: components["schemas"]["OrderStatus"];
+        };
+        /**
+         * OrderSubstitutionResponse
+         * @description Recorded item substitution details including store-absorbed or refunded price delta.
+         */
+        OrderSubstitutionResponse: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Order Item Id
+             * Format: uuid
+             */
+            order_item_id: string;
+            /**
+             * Original Product Id
+             * Format: uuid
+             */
+            original_product_id: string;
+            /** Original Unit Price */
+            original_unit_price: string;
+            /**
+             * Picker User Id
+             * Format: uuid
+             */
+            picker_user_id: string;
+            /** Refund Delta Eur */
+            refund_delta_eur: string;
+            /** Substitute Name Snapshot */
+            substitute_name_snapshot: string;
+            /**
+             * Substitute Product Id
+             * Format: uuid
+             */
+            substitute_product_id: string;
+            /** Substitute Unit Price */
+            substitute_unit_price: string;
+        };
+        /**
+         * OrderSummaryResponse
+         * @description Compact order representation used in customer and admin list endpoints.
+         */
+        OrderSummaryResponse: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Delivery Fee Incl Vat */
+            delivery_fee_incl_vat: string;
+            /** Delivery Fee Vat */
+            delivery_fee_vat: string;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Discount Amount */
+            discount_amount: string;
+            fulfilment_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Item Count */
+            item_count: number;
+            /** Order Number */
+            order_number: string;
+            slot: components["schemas"]["OrderSlotSummaryResponse"] | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+            status: components["schemas"]["OrderStatus"];
+            /** Subtotal Incl Vat */
+            subtotal_incl_vat: string;
+            /** Total Amount */
+            total_amount: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Vat Total */
+            vat_total: string;
+            /** Version */
+            version: number;
+        };
         /**
          * PasswordResetConfirmRequest
          * @description Single-use password-reset confirmation payload.
@@ -1749,6 +2316,12 @@ export interface components {
          * @enum {string}
          */
         PaymentStatus: "REQUIRES_PAYMENT" | "AUTHORIZED" | "SUCCEEDED" | "FAILED" | "CANCELLED" | "PARTIALLY_REFUNDED" | "REFUNDED";
+        /**
+         * PickStatus
+         * @description Picker fulfilment state for individual order line items.
+         * @enum {string}
+         */
+        PickStatus: "PENDING" | "PICKED" | "SUBSTITUTED" | "OUT_OF_STOCK";
         /**
          * PricingUnit
          * @description Supported grocery pricing units (fixed pre-packed unit or estimated weight per kg).
@@ -2127,6 +2700,12 @@ export interface components {
             /** Refresh Token */
             refresh_token: string;
         };
+        /**
+         * RefundStatus
+         * @description Refund lifecycle statuses mapped to refunds.status.
+         * @enum {string}
+         */
+        RefundStatus: "PENDING" | "SUCCEEDED" | "FAILED";
         /**
          * RegisterRequest
          * @description Customer registration payload.
@@ -2742,6 +3321,179 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InventoryMovementListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_orders_api_v1_admin_orders_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["OrderStatus"] | null;
+                slot_id?: string | null;
+                fulfilment_type?: components["schemas"]["FulfilmentType"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_order_detail_api_v1_admin_orders__order_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pick_admin_order_item_api_v1_admin_orders__order_id__items__item_id__pick_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrderItemPickRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    substitute_admin_order_item_api_v1_admin_orders__order_id__items__item_id__substitute_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrderItemSubstituteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    transition_admin_order_status_api_v1_admin_orders__order_id__status_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminOrderStatusTransitionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
                 };
             };
             /** @description Validation Error */
@@ -3948,6 +4700,104 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CustomerAddressResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_customer_orders_api_v1_orders_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_customer_order_detail_api_v1_orders__order_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_customer_order_api_v1_orders__order_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CustomerOrderCancelRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
                 };
             };
             /** @description Validation Error */
