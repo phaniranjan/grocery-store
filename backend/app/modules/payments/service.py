@@ -40,7 +40,9 @@ from app.modules.payments.schemas import (
     StripeWebhookAckResponse,
 )
 from app.modules.payments.transitions import (
+    classify_stripe_refund_result,
     confirm_pending_order_payment,
+    recompute_payment_refund_totals,
     release_pending_order_holds,
 )
 from app.modules.payments.webhook_signature import verify_stripe_signature
@@ -1227,6 +1229,15 @@ class PaymentLifecycleService:
             reason=reason,
             idempotency_key=idempotency_key,
         )
+        classification = classify_stripe_refund_result(
+            refund_result,
+            expected_amount_eur=refund_amount_eur,
+        )
+        if classification == "FAILED":
+            raise PaymentRejectedError(
+                f"Stripe refund returned terminal status '{refund_result.status}'.",
+                code="REFUND_REJECTED",
+            )
 
         now = self._now_fn()
         transitioned = False
@@ -1249,6 +1260,24 @@ class PaymentLifecycleService:
                     target_refund = entry
                     break
 
+            if classification == "AMOUNT_MISMATCH":
+                if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
+                    target_refund.locked_by = None
+                    target_refund.lease_expires_at = None
+                await uow.commit()
+                raise ExternalServiceUnavailableError(
+                    "Stripe refund amount did not match expected pending amount.",
+                    code="REFUND_AMOUNT_MISMATCH",
+                )
+
+            if classification == "PENDING":
+                if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
+                    target_refund.stripe_refund_id = refund_result.stripe_refund_id
+                    target_refund.locked_by = None
+                    target_refund.lease_expires_at = None
+                await uow.commit()
+                return False
+
             if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
                 target_refund.stripe_refund_id = refund_result.stripe_refund_id
                 target_refund.status = RefundStatus.SUCCEEDED.value
@@ -1257,22 +1286,7 @@ class PaymentLifecycleService:
                 transitioned = True
 
                 if payment is not None:
-                    succeeded_sum = sum(
-                        (r.amount for r in refunds if r.status == RefundStatus.SUCCEEDED.value),
-                        start=ZERO_EUR,
-                    )
-                    payment.amount_refunded = min(
-                        quantize_eur(payment.amount_captured),
-                        quantize_eur(succeeded_sum),
-                    )
-                    if (
-                        payment.amount_captured > ZERO_EUR
-                        and payment.amount_refunded >= payment.amount_captured
-                    ):
-                        payment.status = PaymentStatus.REFUNDED.value
-                    elif payment.amount_refunded > ZERO_EUR:
-                        payment.status = PaymentStatus.PARTIALLY_REFUNDED.value
-                    payment.updated_at = now
+                    recompute_payment_refund_totals(payment, refunds, now=now)
 
                 if order is not None:
                     await repo.add_order_status_history(
@@ -1325,6 +1339,32 @@ class PaymentLifecycleService:
                                     "customer_id": str(order.customer_id),
                                     "refund_amount": f"{refund_amount_eur:.2f}",
                                     "stripe_refund_id": refund_result.stripe_refund_id,
+                                },
+                                next_retry_at=now,
+                                status="PENDING",
+                                attempts=0,
+                                max_attempts=5,
+                                created_at=now,
+                            )
+                        )
+                    elif target_refund.initiated_by_user_id is not None and reason not in (
+                        "CUSTOMER_SELF_CANCEL",
+                        "STORE_CANCEL",
+                        "PICKING_ADJUSTMENT",
+                    ):
+                        await repo.enqueue_outbox_job_idempotent(
+                            OutboxJobModel(
+                                id=uuid4(),
+                                job_type="SEND_EMAIL",
+                                dedupe_key=f"manual_refund:{target_refund.id}",
+                                payload={
+                                    "event": "ORDER_MANUAL_REFUND",
+                                    "order_id": str(order.id),
+                                    "order_number": order.order_number,
+                                    "customer_id": str(order.customer_id),
+                                    "refund_amount": f"{refund_amount_eur:.2f}",
+                                    "stripe_refund_id": refund_result.stripe_refund_id,
+                                    "reason": target_refund.reason,
                                 },
                                 next_retry_at=now,
                                 status="PENDING",

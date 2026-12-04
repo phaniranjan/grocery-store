@@ -1,11 +1,13 @@
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from app.core.exceptions import ConflictError, ValidationDomainError
-from app.core.money import ZERO_EUR, quantize_eur
+from app.core.money import ZERO_EUR, quantize_eur, to_stripe_cents
 from app.modules.audit.models import AuditLogModel
+from app.modules.checkout.gateway import StripeRefundResult
 from app.modules.checkout.models import CHECKOUT_CONFIRM_ENDPOINT, IdempotencyStatus
 from app.modules.checkout.repository import CheckoutRepository
 from app.modules.checkout.schemas import CheckoutConfirmResponse
@@ -18,11 +20,64 @@ from app.modules.orders.models import (
     StockReservationModel,
     StockReservationStatus,
 )
-from app.modules.payments.models import PaymentModel, PaymentStatus
+from app.modules.payments.models import PaymentModel, PaymentStatus, RefundModel, RefundStatus
 from app.modules.payments.repository import PaymentWebhookRepository
 from app.modules.slots.models import FulfilmentType
 
 _QTY_SCALE = Decimal("0.001")
+
+
+def compute_committed_refunds(refunds: Sequence[RefundModel]) -> Decimal:
+    """Return total EUR across PENDING and SUCCEEDED refunds for cap enforcement."""
+    return quantize_eur(
+        sum(
+            (
+                r.amount
+                for r in refunds
+                if r.status in (RefundStatus.PENDING.value, RefundStatus.SUCCEEDED.value)
+            ),
+            start=ZERO_EUR,
+        )
+    )
+
+
+def classify_stripe_refund_result(
+    result: StripeRefundResult,
+    *,
+    expected_amount_eur: Decimal,
+) -> Literal["SUCCEEDED", "PENDING", "FAILED", "AMOUNT_MISMATCH"]:
+    """Validate returned Stripe refund minor-unit amount and normalize provider status."""
+    expected_cents = to_stripe_cents(expected_amount_eur)
+    if result.amount_cents != expected_cents:
+        return "AMOUNT_MISMATCH"
+    normalized = result.status.strip().lower()
+    if normalized == "succeeded":
+        return "SUCCEEDED"
+    if normalized in ("failed", "canceled"):
+        return "FAILED"
+    return "PENDING"
+
+
+def recompute_payment_refund_totals(
+    payment: PaymentModel,
+    refunds: Sequence[RefundModel],
+    *,
+    now: datetime,
+) -> None:
+    """Recompute cumulative amount_refunded and PARTIALLY_REFUNDED/REFUNDED status."""
+    succeeded_sum = sum(
+        (r.amount for r in refunds if r.status == RefundStatus.SUCCEEDED.value),
+        start=ZERO_EUR,
+    )
+    payment.amount_refunded = min(
+        quantize_eur(payment.amount_captured),
+        quantize_eur(succeeded_sum),
+    )
+    if payment.amount_captured > ZERO_EUR and payment.amount_refunded >= payment.amount_captured:
+        payment.status = PaymentStatus.REFUNDED.value
+    elif payment.amount_refunded > ZERO_EUR:
+        payment.status = PaymentStatus.PARTIALLY_REFUNDED.value
+    payment.updated_at = now
 
 
 async def build_confirm_response_for_order(

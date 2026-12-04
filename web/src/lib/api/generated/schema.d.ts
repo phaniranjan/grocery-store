@@ -277,6 +277,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/orders/{order_id}/refunds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Issue full or partial Stripe refund for an order (STORE_MANAGER+) */
+        post: operations["issue_admin_manual_refund_api_v1_admin_orders__order_id__refunds_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/orders/{order_id}/status": {
         parameters: {
             query?: never;
@@ -1029,6 +1046,61 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AdminManualRefundRequest
+         * @description Request payload for issuing a manual full or partial Stripe refund.
+         */
+        AdminManualRefundRequest: {
+            /**
+             * Amount
+             * @description Optional EUR amount to refund (defaults to full remaining refundable balance).
+             */
+            amount?: number | string | null;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * AdminManualRefundResponse
+         * @description Result returned after executing or replaying an admin manual refund.
+         */
+        AdminManualRefundResponse: {
+            /** Amount */
+            amount: string;
+            /** Amount Captured */
+            amount_captured: string;
+            /** Amount Refunded */
+            amount_refunded: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Initiated By User Id */
+            initiated_by_user_id: string | null;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /**
+             * Payment Id
+             * Format: uuid
+             */
+            payment_id: string;
+            payment_status: components["schemas"]["PaymentStatus"];
+            /** Reason */
+            reason: string;
+            /**
+             * Refund Id
+             * Format: uuid
+             */
+            refund_id: string;
+            /** Remaining Refundable Amount */
+            remaining_refundable_amount: string;
+            status: components["schemas"]["RefundStatus"];
+            /** Stripe Refund Id */
+            stripe_refund_id: string | null;
+        };
         /**
          * AdminOrderStatusTransitionRequest
          * @description Admin/picker request to transition an order status up to PACKED or CANCELLED.
@@ -4065,6 +4137,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    issue_admin_manual_refund_api_v1_admin_orders__order_id__refunds_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminManualRefundRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminManualRefundResponse"];
                 };
             };
             /** @description Validation Error */
