@@ -29,6 +29,7 @@ from app.modules.inventory.models import (
 from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import (
     CollectionFulfilmentStatus,
+    DeliveryAttemptOutcome,
     DeliveryFulfilmentStatus,
     OrderModel,
     OrderStatus,
@@ -43,6 +44,7 @@ from app.modules.orders.schemas import (
     AdminOrderStatusTransitionRequest,
     CollectionFulfilmentSnapshotResponse,
     CustomerOrderCancelRequest,
+    DeliveryAttemptResponse,
     DeliveryFulfilmentSnapshotResponse,
     OrderDetailResponse,
     OrderItemPickAction,
@@ -1430,6 +1432,7 @@ async def hydrate_order_detail(
     if order.fulfilment_type == FulfilmentType.DELIVERY.value:
         delivery = await repo.get_delivery_fulfilment_by_order(order.id)
         if delivery is not None:
+            attempts = await repo.list_delivery_attempts_for_order(order.id)
             delivery_resp = DeliveryFulfilmentSnapshotResponse(
                 recipient_name=delivery.recipient_name,
                 phone=delivery.phone,
@@ -1444,6 +1447,21 @@ async def hydrate_order_detail(
                 pii_masked_at=delivery.pii_masked_at,
                 dispatched_at=delivery.dispatched_at,
                 delivered_at=delivery.delivered_at,
+                attempts=[
+                    DeliveryAttemptResponse(
+                        id=attempt.id,
+                        order_id=attempt.order_id,
+                        attempt_number=attempt.attempt_number,
+                        driver_name=attempt.driver_name,
+                        outcome=DeliveryAttemptOutcome(attempt.outcome),
+                        failure_reason=attempt.failure_reason,
+                        dispatched_by_user_id=attempt.dispatched_by_user_id,
+                        completed_by_user_id=attempt.completed_by_user_id,
+                        dispatched_at=attempt.dispatched_at,
+                        completed_at=attempt.completed_at,
+                    )
+                    for attempt in attempts
+                ],
             )
     else:
         collection = await repo.get_collection_fulfilment_by_order(order.id)

@@ -10,6 +10,7 @@ from app.modules.delivery.schemas import (
 )
 from app.modules.delivery.service import DeliveryService
 from app.modules.orders.models import (
+    DeliveryAttemptOutcome,
     DeliveryFulfilmentModel,
     DeliveryFulfilmentStatus,
     OrderModel,
@@ -208,7 +209,23 @@ async def test_dispatch_delivered_failed_and_redelivery_lifecycle() -> None:
     assert delivered.delivery_fulfilment is not None
     assert delivered.delivery_fulfilment.status == DeliveryFulfilmentStatus.DELIVERED
     assert delivered.delivery_fulfilment.delivered_at == state.now
+    assert len(delivered.delivery_fulfilment.attempts) == 2
+    attempt_1, attempt_2 = delivered.delivery_fulfilment.attempts
+    assert attempt_1.attempt_number == 1
+    assert attempt_1.driver_name == "Sean Gallagher"
+    assert attempt_1.outcome == DeliveryAttemptOutcome.FAILED
+    assert attempt_1.failure_reason == "No answer"
+    assert attempt_1.dispatched_at == now
+    assert attempt_1.completed_at == now + timedelta(minutes=30)
+    assert attempt_2.attempt_number == 2
+    assert attempt_2.driver_name == "Niamh Byrne"
+    assert attempt_2.outcome == DeliveryAttemptOutcome.DELIVERED
+    assert attempt_2.dispatched_at == now + timedelta(minutes=60)
+    assert attempt_2.completed_at == now + timedelta(minutes=80)
     assert any(j.dedupe_key == f"order_delivered:{order_id}" for j in state.outbox_jobs)
+
+    manifest_after = await svc.get_manifest(slot_id=state.orders[order_id].slot_id)
+    assert manifest_after.items[0].attempt_count == 2
 
     # Further completion / dispatch rejected
     with pytest.raises(InvalidOrderStateTransitionError):

@@ -15,7 +15,12 @@ from app.modules.delivery.schemas import (
     DeliveryManifestListResponse,
 )
 from app.modules.notifications.models import OutboxJobModel
-from app.modules.orders.models import DeliveryFulfilmentStatus, OrderStatus
+from app.modules.orders.models import (
+    DeliveryAttemptModel,
+    DeliveryAttemptOutcome,
+    DeliveryFulfilmentStatus,
+    OrderStatus,
+)
 from app.modules.orders.schemas import OrderDetailResponse
 from app.modules.orders.service import (
     hydrate_order_detail,
@@ -63,7 +68,9 @@ class DeliveryService:
                 limit=limit,
                 offset=offset,
             )
-            counts_by_order = await repo.count_order_items_by_order_ids([o.id for o, _, _ in rows])
+            order_ids = [o.id for o, _, _ in rows]
+            counts_by_order = await repo.count_order_items_by_order_ids(order_ids)
+            attempt_counts = await repo.count_delivery_attempts_by_order_ids(order_ids)
             items = [
                 DeliveryManifestItemResponse(
                     order_id=order.id,
@@ -86,6 +93,7 @@ class DeliveryService:
                     driver_name=delivery.driver_name,
                     dispatched_at=delivery.dispatched_at,
                     delivered_at=delivery.delivered_at,
+                    attempt_count=attempt_counts.get(order.id, 0),
                     order_created_at=order.created_at,
                 )
                 for order, delivery, slot in rows
@@ -141,12 +149,34 @@ class DeliveryService:
                         code="INVALID_DELIVERY_STATE_TRANSITION",
                     )
 
+            attempts = await repo.list_delivery_attempts_for_order(order.id, for_update=True)
+            if any(a.outcome == DeliveryAttemptOutcome.OUT_FOR_DELIVERY.value for a in attempts):
+                raise ConflictError(
+                    "Order already has an active delivery attempt in progress.",
+                    code="INVALID_DELIVERY_STATE_TRANSITION",
+                )
+            next_attempt_number = max((a.attempt_number for a in attempts), default=0) + 1
+
             order.status = OrderStatus.OUT_FOR_DELIVERY.value
             order.version = (order.version or 1) + 1
             order.updated_at = now
             delivery.status = DeliveryFulfilmentStatus.OUT_FOR_DELIVERY.value
             delivery.driver_name = payload.driver_name
             delivery.dispatched_at = now
+
+            attempt = DeliveryAttemptModel(
+                id=uuid4(),
+                order_id=order.id,
+                attempt_number=next_attempt_number,
+                driver_name=payload.driver_name,
+                outcome=DeliveryAttemptOutcome.OUT_FOR_DELIVERY.value,
+                failure_reason=None,
+                dispatched_by_user_id=actor_user_id,
+                completed_by_user_id=None,
+                dispatched_at=now,
+                completed_at=None,
+            )
+            await repo.add_delivery_attempt(attempt)
 
             reason = payload.note or f"Dispatched with driver {payload.driver_name}."
             await record_order_transition_logs(
@@ -164,6 +194,7 @@ class DeliveryService:
                 extra_after={
                     "delivery_status": delivery.status,
                     "driver_name": payload.driver_name,
+                    "attempt_number": next_attempt_number,
                 },
             )
             await repo.enqueue_outbox_job_idempotent(
@@ -177,6 +208,7 @@ class DeliveryService:
                         "order_number": order.order_number,
                         "customer_id": str(order.customer_id),
                         "driver_name": payload.driver_name,
+                        "attempt_number": next_attempt_number,
                     },
                     next_retry_at=now,
                     status="PENDING",
@@ -228,6 +260,17 @@ class DeliveryService:
                     code="INVALID_DELIVERY_STATE_TRANSITION",
                 )
 
+            attempts = await repo.list_delivery_attempts_for_order(order.id, for_update=True)
+            active_attempt = next(
+                (a for a in attempts if a.outcome == DeliveryAttemptOutcome.OUT_FOR_DELIVERY.value),
+                None,
+            )
+            if active_attempt is None:
+                raise ConflictError(
+                    "Active delivery attempt record is missing.",
+                    code="INVALID_DELIVERY_STATE_TRANSITION",
+                )
+
             previous_status = order.status
             if payload.outcome == DeliveryCompletionOutcome.DELIVERED:
                 validate_order_transition(previous_status, OrderStatus.DELIVERED)
@@ -236,6 +279,10 @@ class DeliveryService:
                 order.updated_at = now
                 delivery.status = DeliveryFulfilmentStatus.DELIVERED.value
                 delivery.delivered_at = now
+                active_attempt.outcome = DeliveryAttemptOutcome.DELIVERED.value
+                active_attempt.completed_at = now
+                active_attempt.completed_by_user_id = actor_user_id
+
                 reason = payload.reason or "Delivered to customer address."
                 await record_order_transition_logs(
                     repo,
@@ -249,7 +296,10 @@ class DeliveryService:
                     now=now,
                     ip_address=ip_address,
                     request_id=request_id,
-                    extra_after={"delivery_status": delivery.status},
+                    extra_after={
+                        "delivery_status": delivery.status,
+                        "attempt_number": active_attempt.attempt_number,
+                    },
                 )
                 await repo.enqueue_outbox_job_idempotent(
                     OutboxJobModel(
@@ -261,6 +311,7 @@ class DeliveryService:
                             "order_id": str(order.id),
                             "order_number": order.order_number,
                             "customer_id": str(order.customer_id),
+                            "attempt_number": active_attempt.attempt_number,
                         },
                         next_retry_at=now,
                         status="PENDING",
@@ -274,6 +325,11 @@ class DeliveryService:
                 order.updated_at = now
                 delivery.status = DeliveryFulfilmentStatus.FAILED.value
                 reason = payload.reason or "Delivery attempt failed."
+                active_attempt.outcome = DeliveryAttemptOutcome.FAILED.value
+                active_attempt.failure_reason = reason
+                active_attempt.completed_at = now
+                active_attempt.completed_by_user_id = actor_user_id
+
                 await record_order_transition_logs(
                     repo,
                     order=order,
@@ -286,7 +342,11 @@ class DeliveryService:
                     now=now,
                     ip_address=ip_address,
                     request_id=request_id,
-                    extra_after={"delivery_status": delivery.status},
+                    extra_after={
+                        "delivery_status": delivery.status,
+                        "attempt_number": active_attempt.attempt_number,
+                        "failure_reason": reason,
+                    },
                 )
                 await repo.enqueue_outbox_job_idempotent(
                     OutboxJobModel(
@@ -298,6 +358,7 @@ class DeliveryService:
                             "order_id": str(order.id),
                             "order_number": order.order_number,
                             "customer_id": str(order.customer_id),
+                            "attempt_number": active_attempt.attempt_number,
                             "reason": reason,
                         },
                         next_retry_at=now,

@@ -17,6 +17,7 @@ from app.modules.catalogue.models import PricingUnit, ProductModel
 from app.modules.customers.models import SubstitutionPreference
 from app.modules.inventory.models import InventoryMovementReason
 from app.modules.orders.models import (
+    DeliveryAttemptModel,
     OrderItemModel,
     OrderModel,
     OrderStatus,
@@ -54,6 +55,7 @@ class _OrdersMemoryState(_MemoryState):
     def __init__(self, now: datetime) -> None:
         super().__init__(now)
         self.substitutions: list[SubstitutionRecordModel] = []
+        self.delivery_attempts: list[DeliveryAttemptModel] = []
 
 
 class _OrdersSnapshotUoW(_SnapshotUoW):
@@ -61,6 +63,7 @@ class _OrdersSnapshotUoW(_SnapshotUoW):
         super().__init__(state)
         self._orders_state = state
         self._substitutions_snapshot = deepcopy(state.substitutions)
+        self._attempts_snapshot = deepcopy(state.delivery_attempts)
 
     async def __aenter__(self) -> "_OrdersSnapshotUoW":
         return self
@@ -68,6 +71,7 @@ class _OrdersSnapshotUoW(_SnapshotUoW):
     async def rollback(self) -> None:
         await super().rollback()
         self._orders_state.substitutions = self._substitutions_snapshot
+        self._orders_state.delivery_attempts = self._attempts_snapshot
 
 
 class _MemoryOrdersRepo(_MemoryCheckoutRepo):
@@ -160,6 +164,28 @@ class _MemoryOrdersRepo(_MemoryCheckoutRepo):
 
     async def get_product_by_id(self, product_id: UUID) -> ProductModel | None:
         return self._orders_state.products.get(product_id)
+
+    async def list_delivery_attempts_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[DeliveryAttemptModel]:
+        _ = for_update
+        rows = [a for a in self._orders_state.delivery_attempts if a.order_id == order_id]
+        rows.sort(key=lambda a: a.attempt_number)
+        return rows
+
+    async def add_delivery_attempt(self, attempt: DeliveryAttemptModel) -> DeliveryAttemptModel:
+        self._orders_state.delivery_attempts.append(attempt)
+        return attempt
+
+    async def count_delivery_attempts_by_order_ids(
+        self, order_ids: Sequence[UUID]
+    ) -> dict[UUID, int]:
+        wanted = set(order_ids)
+        counts: dict[UUID, int] = {}
+        for attempt in self._orders_state.delivery_attempts:
+            if attempt.order_id in wanted:
+                counts[attempt.order_id] = counts.get(attempt.order_id, 0) + 1
+        return counts
 
 
 def _seed_confirmed_order(

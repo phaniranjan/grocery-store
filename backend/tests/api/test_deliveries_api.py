@@ -124,3 +124,8 @@ async def test_admin_deliveries_rbac_manifest_dispatch_and_complete_api() -> Non
             completed.json()["delivery_fulfilment"]["status"]
             == DeliveryFulfilmentStatus.DELIVERED.value
         )
+        attempts = completed.json()["delivery_fulfilment"]["attempts"]
+        assert len(attempts) == 1
+        assert attempts[0]["attempt_number"] == 1
+        assert attempts[0]["driver_name"] == "Sean Gallagher"
+        assert attempts[0]["outcome"] == "DELIVERED"

@@ -10,6 +10,7 @@ from app.modules.catalogue.models import PricingUnit
 from app.modules.customers.models import SubstitutionPreference
 from app.modules.orders.models import (
     CollectionFulfilmentStatus,
+    DeliveryAttemptOutcome,
     DeliveryFulfilmentStatus,
     OrderStatus,
     PickStatus,
@@ -85,6 +86,21 @@ class OrderSlotSummaryResponse(BaseModel):
     cutoff_at: datetime
 
 
+class DeliveryAttemptResponse(BaseModel):
+    """Single dispatch and completion attempt record for a home delivery order."""
+
+    id: UUID
+    order_id: UUID
+    attempt_number: int
+    driver_name: str
+    outcome: DeliveryAttemptOutcome
+    failure_reason: str | None
+    dispatched_by_user_id: UUID
+    completed_by_user_id: UUID | None
+    dispatched_at: datetime
+    completed_at: datetime | None
+
+
 class DeliveryFulfilmentSnapshotResponse(BaseModel):
     """Immutable delivery destination and fulfilment state for an order."""
 
@@ -101,6 +117,7 @@ class DeliveryFulfilmentSnapshotResponse(BaseModel):
     pii_masked_at: datetime | None
     dispatched_at: datetime | None
     delivered_at: datetime | None
+    attempts: list[DeliveryAttemptResponse] = Field(default_factory=list)
 
 
 class CollectionFulfilmentSnapshotResponse(BaseModel):

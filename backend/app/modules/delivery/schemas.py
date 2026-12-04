@@ -53,6 +53,7 @@ class DeliveryManifestItemResponse(BaseModel):
     driver_name: str | None
     dispatched_at: datetime | None
     delivered_at: datetime | None
+    attempt_count: int = 0
     order_created_at: datetime
 
 

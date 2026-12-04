@@ -1721,6 +1721,49 @@ export interface components {
             user_id: string;
         };
         /**
+         * DeliveryAttemptOutcome
+         * @description Per-dispatch delivery attempt statuses mapped to delivery_attempts.outcome.
+         * @enum {string}
+         */
+        DeliveryAttemptOutcome: "OUT_FOR_DELIVERY" | "DELIVERED" | "FAILED";
+        /**
+         * DeliveryAttemptResponse
+         * @description Single dispatch and completion attempt record for a home delivery order.
+         */
+        DeliveryAttemptResponse: {
+            /** Attempt Number */
+            attempt_number: number;
+            /** Completed At */
+            completed_at: string | null;
+            /** Completed By User Id */
+            completed_by_user_id: string | null;
+            /**
+             * Dispatched At
+             * Format: date-time
+             */
+            dispatched_at: string;
+            /**
+             * Dispatched By User Id
+             * Format: uuid
+             */
+            dispatched_by_user_id: string;
+            /** Driver Name */
+            driver_name: string;
+            /** Failure Reason */
+            failure_reason: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            outcome: components["schemas"]["DeliveryAttemptOutcome"];
+        };
+        /**
          * DeliveryCompleteRequest
          * @description Request payload recording drop-off completion or a failed delivery attempt.
          */
@@ -1750,6 +1793,8 @@ export interface components {
          * @description Immutable delivery destination and fulfilment state for an order.
          */
         DeliveryFulfilmentSnapshotResponse: {
+            /** Attempts */
+            attempts?: components["schemas"]["DeliveryAttemptResponse"][];
             /** City */
             city: string;
             /** County */
@@ -1787,6 +1832,11 @@ export interface components {
          * @description Dispatcher route manifest entry combining order summary, slot, and address snapshot.
          */
         DeliveryManifestItemResponse: {
+            /**
+             * Attempt Count
+             * @default 0
+             */
+            attempt_count: number;
             /** City */
             city: string;
             /** County */

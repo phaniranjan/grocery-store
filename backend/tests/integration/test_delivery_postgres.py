@@ -217,8 +217,17 @@ async def test_postgres_delivery_manifest_dispatch_retry_and_concurrency(
         assert final_order.status == OrderStatus.DELIVERED
         assert final_order.delivery_fulfilment is not None
         assert final_order.delivery_fulfilment.status == DeliveryFulfilmentStatus.DELIVERED
+        assert len(final_order.delivery_fulfilment.attempts) >= 2
+        assert final_order.delivery_fulfilment.attempts[0].attempt_number == 1
+        assert final_order.delivery_fulfilment.attempts[0].failure_reason == "Gate locked"
+        assert final_order.delivery_fulfilment.attempts[-1].outcome.value == "DELIVERED"
 
         async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            attempt_count = await uow.session.scalar(
+                text("SELECT count(*) FROM delivery_attempts WHERE order_id = :oid"),
+                {"oid": order_id},
+            )
+            assert attempt_count == len(final_order.delivery_fulfilment.attempts)
             outbox_events = list(
                 (
                     await uow.session.scalars(
