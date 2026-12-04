@@ -74,6 +74,7 @@ def downgrade() -> None:
         "reconciliation_runs",
         type_="check",
     )
+    op.execute("DELETE FROM reconciliation_runs WHERE status IN ('RUNNING', 'FAILED')")
     op.create_check_constraint(
         "status",
         "reconciliation_runs",

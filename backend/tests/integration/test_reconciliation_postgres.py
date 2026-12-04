@@ -322,13 +322,15 @@ async def test_postgres_reconciliation_concurrency_safe_pending_and_outbox_recov
         assert await processor.schedule_daily_stripe_reconciliation() is True
         assert await processor.schedule_daily_stripe_reconciliation() is False
 
-        # First process sends the mismatch alert email for day1 and retries day2 RECONCILE_STRIPE
+        # First process sends outbox emails (order confirm + mismatch alert) and retries day2 job
         gw.fail_list = True
         tick1 = await processor.process_next_batch(worker_id="pg-rec-worker")
-        assert tick1.sent == 1
+        assert tick1.sent == 2
         assert tick1.retried == 1
-        assert len(email_dispatcher.sent) == 1
-        assert email_dispatcher.sent[0]["to_email"] == "finance@store.ie"
+        finance_alerts = [
+            mail for mail in email_dispatcher.sent if mail["to_email"] == "finance@store.ie"
+        ]
+        assert len(finance_alerts) == 1
 
         day2_start = datetime(2026, 12, 4, 0, 0, tzinfo=UTC)
         day2_end = datetime(2026, 12, 5, 0, 0, tzinfo=UTC)
