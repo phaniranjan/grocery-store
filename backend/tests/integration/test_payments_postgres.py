@@ -924,7 +924,7 @@ async def test_postgres_local_simulation_and_seed_idempotency(
         assert cfg.json()["payment_mode"] == "LOCAL_SIMULATED"
         assert cfg.json()["local_simulation_enabled"] is True
 
-        prods = await client.get("/api/v1/catalogue/products")
+        prods = await client.get("/api/v1/products")
         assert prods.status_code == 200
         milk_id = prods.json()["items"][0]["id"]
         assert (
