@@ -40,7 +40,7 @@ def upgrade() -> None:
         sa.Column("error_message", sa.Text(), nullable=True),
     )
     op.drop_constraint(
-        "ck_reconciliation_runs_status",
+        "status",
         "reconciliation_runs",
         type_="check",
     )
@@ -70,7 +70,7 @@ def downgrade() -> None:
         type_="unique",
     )
     op.drop_constraint(
-        "ck_reconciliation_runs_status",
+        "status",
         "reconciliation_runs",
         type_="check",
     )
