@@ -166,6 +166,16 @@ def render_outbox_email(
                 f"An automatic refund of EUR {payload.get('refund_amount', '0.00')} was initiated."
             ),
         ),
+        "RECONCILIATION_MISMATCH_ALERT": (
+            f"Stripe reconciliation mismatch alert ({payload.get('discrepancy_count', 0)} issues)",
+            (
+                f"Reconciliation run {payload.get('run_id', '')} for window "
+                f"{payload.get('period_start', '')} to {payload.get('period_end', '')} found "
+                f"{payload.get('discrepancy_count', 0)} discrepancies "
+                f"(Stripe net EUR {payload.get('stripe_net_eur', '0.00')} vs ledger EUR "
+                f"{payload.get('ledger_net_eur', '0.00')})."
+            ),
+        ),
     }
     if event in builders:
         subject, text = builders[event]

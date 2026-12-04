@@ -121,7 +121,7 @@ class OutboxProcessorService:
             SqlAlchemyDeviceTokenRepository
         ),
         stale_payment_recovery_fn: Callable[[], Awaitable[Any]] | None = None,
-        stripe_reconciliation_fn: Callable[[], Awaitable[Any]] | None = None,
+        stripe_reconciliation_fn: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
         now_fn: Callable[[], datetime] = _utc_now,
         jitter_fn: Callable[[float], float] | None = None,
     ) -> None:
@@ -272,6 +272,33 @@ class OutboxProcessorService:
             await uow.commit()
             return inserted
 
+    async def schedule_daily_stripe_reconciliation(self) -> bool:
+        """Enqueue an idempotent RECONCILE_STRIPE job for the prior completed UTC day."""
+        now = self._now_fn()
+        today_midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        period_start = today_midnight - timedelta(days=1)
+        period_end = today_midnight
+        job = OutboxJobModel(
+            id=uuid4(),
+            job_type=OutboxJobType.RECONCILE_STRIPE.value,
+            dedupe_key=f"reconcile_stripe:{period_start.date().isoformat()}",
+            payload={
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
+                "scheduled_at": now.isoformat(),
+            },
+            status=OutboxJobStatus.PENDING.value,
+            attempts=0,
+            max_attempts=5,
+            next_retry_at=now,
+            created_at=now,
+        )
+        async with self._uow_factory() as uow:
+            repo = self._outbox_repo_factory(uow.session)
+            inserted = await repo.enqueue_idempotent(job)
+            await uow.commit()
+            return inserted
+
     async def _execute_job(self, job: OutboxJobModel) -> None:
         if job.job_type in (
             OutboxJobType.SEND_EMAIL.value,
@@ -297,7 +324,7 @@ class OutboxProcessorService:
                 raise OutboxDispatchError(
                     "Stripe reconciliation handler is not configured.", permanent=True
                 )
-            await self._stripe_reconciliation_fn()
+            await self._stripe_reconciliation_fn(dict(job.payload))
             return
 
         raise OutboxDispatchError(f"Unsupported outbox job_type '{job.job_type}'.", permanent=True)

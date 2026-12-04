@@ -397,6 +397,23 @@ export interface paths {
         patch: operations["update_promotion_api_v1_admin_promotions__promotion_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/reports/reconciliation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List daily Stripe vs. ledger reconciliation runs and mismatches (STORE_MANAGER+) */
+        get: operations["list_reconciliation_runs_api_v1_admin_reports_reconciliation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/settings": {
         parameters: {
             query?: never;
@@ -3151,6 +3168,74 @@ export interface components {
             total: number;
         };
         /**
+         * ReconciliationRunListResponse
+         * @description Paginated list of Stripe reconciliation runs.
+         */
+        ReconciliationRunListResponse: {
+            /** Items */
+            items: components["schemas"]["ReconciliationRunResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * ReconciliationRunResponse
+         * @description Persisted Stripe vs. ledger reconciliation run details.
+         */
+        ReconciliationRunResponse: {
+            /** Completed At */
+            completed_at: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Discrepancies */
+            discrepancies: {
+                [key: string]: unknown;
+            }[];
+            /** Discrepancy Count */
+            discrepancy_count: number;
+            /** Error Message */
+            error_message: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Ledger Net Eur */
+            ledger_net_eur: string;
+            /**
+             * Period End
+             * Format: date-time
+             */
+            period_end: string;
+            /**
+             * Period Start
+             * Format: date-time
+             */
+            period_start: string;
+            /** Started At */
+            started_at: string | null;
+            /** Status */
+            status: string;
+            /** Stripe Net Eur */
+            stripe_net_eur: string;
+            /** Summary */
+            summary: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * ReconciliationRunStatus
+         * @description Lifecycle states for daily Stripe reconciliation runs.
+         * @enum {string}
+         */
+        ReconciliationRunStatus: "RUNNING" | "MATCHED" | "MISMATCH_FOUND" | "FAILED";
+        /**
          * RefreshRequest
          * @description Refresh token rotation payload.
          */
@@ -4412,6 +4497,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PromotionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_reconciliation_runs_api_v1_admin_reports_reconciliation_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["ReconciliationRunStatus"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconciliationRunListResponse"];
                 };
             };
             /** @description Validation Error */

@@ -13,6 +13,8 @@ from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import OrderModel, StockReservationModel
 from app.modules.payments.models import (
     PaymentModel,
+    ReconciliationRunModel,
+    ReconciliationRunStatus,
     RefundModel,
     WebhookEventModel,
 )
@@ -72,6 +74,48 @@ class PaymentWebhookRepository(CheckoutRepository, Protocol):
         refund_id: UUID,
         lease_owner: str,
     ) -> bool: ...
+
+
+class ReconciliationRepository(PaymentWebhookRepository, Protocol):
+    """Extended persistence contract for daily Stripe vs. ledger reconciliation."""
+
+    async def try_claim_reconciliation_run(
+        self,
+        *,
+        run_id: UUID,
+        period_start: datetime,
+        period_end: datetime,
+        started_at: datetime,
+    ) -> ReconciliationRunModel: ...
+
+    async def get_reconciliation_run_by_id(
+        self, run_id: UUID, *, for_update: bool = False
+    ) -> ReconciliationRunModel | None: ...
+
+    async def list_reconciliation_runs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[ReconciliationRunModel], int]: ...
+
+    async def list_payments_for_reconciliation(
+        self,
+        *,
+        period_start: datetime,
+        period_end: datetime,
+        stripe_payment_intent_ids: list[str],
+    ) -> list[tuple[PaymentModel, str, UUID]]: ...
+
+    async def list_refunds_for_reconciliation(
+        self,
+        *,
+        period_start: datetime,
+        period_end: datetime,
+        stripe_refund_ids: list[str],
+        matched_refund_ids: list[UUID],
+    ) -> list[tuple[RefundModel, str]]: ...
 
 
 class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
@@ -284,3 +328,122 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         refund.locked_by = None
         refund.lease_expires_at = None
         return True
+
+    async def try_claim_reconciliation_run(
+        self,
+        *,
+        run_id: UUID,
+        period_start: datetime,
+        period_end: datetime,
+        started_at: datetime,
+    ) -> ReconciliationRunModel:
+        stmt = (
+            pg_insert(ReconciliationRunModel)
+            .values(
+                id=run_id,
+                period_start=period_start,
+                period_end=period_end,
+                stripe_net_eur=Decimal("0.00"),
+                ledger_net_eur=Decimal("0.00"),
+                discrepancy_count=0,
+                discrepancies_json=[],
+                summary_json={},
+                status=ReconciliationRunStatus.RUNNING.value,
+                started_at=started_at,
+                completed_at=None,
+                error_message=None,
+                created_at=started_at,
+            )
+            .on_conflict_do_nothing(index_elements=["period_start", "period_end"])
+        )
+        await self._session.execute(stmt)
+        lock_stmt = (
+            select(ReconciliationRunModel)
+            .where(
+                ReconciliationRunModel.period_start == period_start,
+                ReconciliationRunModel.period_end == period_end,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = (await self._session.scalars(lock_stmt)).first()
+        assert row is not None
+        return row
+
+    async def get_reconciliation_run_by_id(
+        self, run_id: UUID, *, for_update: bool = False
+    ) -> ReconciliationRunModel | None:
+        stmt = select(ReconciliationRunModel).where(ReconciliationRunModel.id == run_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def list_reconciliation_runs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[ReconciliationRunModel], int]:
+        base = select(ReconciliationRunModel)
+        count_stmt = select(func.count(ReconciliationRunModel.id))
+        if status is not None:
+            base = base.where(ReconciliationRunModel.status == status)
+            count_stmt = count_stmt.where(ReconciliationRunModel.status == status)
+        total = int((await self._session.execute(count_stmt)).scalar_one())
+        rows_stmt = (
+            base.order_by(
+                ReconciliationRunModel.period_start.desc(),
+                ReconciliationRunModel.created_at.desc(),
+                ReconciliationRunModel.id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = list((await self._session.scalars(rows_stmt)).all())
+        return rows, total
+
+    async def list_payments_for_reconciliation(
+        self,
+        *,
+        period_start: datetime,
+        period_end: datetime,
+        stripe_payment_intent_ids: list[str],
+    ) -> list[tuple[PaymentModel, str, UUID]]:
+        condition = (PaymentModel.created_at >= period_start) & (
+            PaymentModel.created_at < period_end
+        )
+        if stripe_payment_intent_ids:
+            condition = condition | PaymentModel.stripe_payment_intent_id.in_(
+                stripe_payment_intent_ids
+            )
+        stmt = (
+            select(PaymentModel, OrderModel.order_number, OrderModel.id)
+            .join(OrderModel, OrderModel.id == PaymentModel.order_id)
+            .where(condition)
+            .order_by(PaymentModel.created_at.asc(), PaymentModel.id.asc())
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return [(row[0], str(row[1]), row[2]) for row in rows]
+
+    async def list_refunds_for_reconciliation(
+        self,
+        *,
+        period_start: datetime,
+        period_end: datetime,
+        stripe_refund_ids: list[str],
+        matched_refund_ids: list[UUID],
+    ) -> list[tuple[RefundModel, str]]:
+        condition = (RefundModel.created_at >= period_start) & (RefundModel.created_at < period_end)
+        if stripe_refund_ids:
+            condition = condition | RefundModel.stripe_refund_id.in_(stripe_refund_ids)
+        if matched_refund_ids:
+            condition = condition | RefundModel.id.in_(matched_refund_ids)
+        stmt = (
+            select(RefundModel, PaymentModel.stripe_payment_intent_id)
+            .join(PaymentModel, PaymentModel.id == RefundModel.payment_id)
+            .where(condition)
+            .order_by(RefundModel.created_at.asc(), RefundModel.id.asc())
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return [(row[0], str(row[1])) for row in rows]
