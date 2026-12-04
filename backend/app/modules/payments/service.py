@@ -878,6 +878,9 @@ class PaymentLifecycleService:
                             "stripe_refund_id": refund_result.stripe_refund_id,
                         },
                         next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
                         created_at=now,
                     )
                 )

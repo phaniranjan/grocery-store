@@ -364,6 +364,9 @@ async def confirm_pending_order_payment(
                 "total_amount": f"{order.total_amount:.2f}",
             },
             next_retry_at=now,
+            status="PENDING",
+            attempts=0,
+            max_attempts=5,
             created_at=now,
         )
     )

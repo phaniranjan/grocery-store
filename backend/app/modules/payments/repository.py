@@ -121,9 +121,9 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
                 job_type=job.job_type,
                 dedupe_key=job.dedupe_key,
                 payload=job.payload,
-                status=job.status,
-                attempts=job.attempts,
-                max_attempts=job.max_attempts,
+                status=job.status or "PENDING",
+                attempts=0 if job.attempts is None else job.attempts,
+                max_attempts=5 if job.max_attempts is None else job.max_attempts,
                 next_retry_at=job.next_retry_at,
                 created_at=job.created_at,
             )
