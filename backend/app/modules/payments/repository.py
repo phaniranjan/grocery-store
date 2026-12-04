@@ -86,7 +86,9 @@ class ReconciliationRepository(PaymentWebhookRepository, Protocol):
         period_start: datetime,
         period_end: datetime,
         started_at: datetime,
-    ) -> ReconciliationRunModel: ...
+        locked_by: str,
+        lease_expires_at: datetime,
+    ) -> tuple[ReconciliationRunModel, bool]: ...
 
     async def get_reconciliation_run_by_id(
         self, run_id: UUID, *, for_update: bool = False
@@ -336,7 +338,9 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         period_start: datetime,
         period_end: datetime,
         started_at: datetime,
-    ) -> ReconciliationRunModel:
+        locked_by: str,
+        lease_expires_at: datetime,
+    ) -> tuple[ReconciliationRunModel, bool]:
         stmt = (
             pg_insert(ReconciliationRunModel)
             .values(
@@ -349,14 +353,17 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
                 discrepancies_json=[],
                 summary_json={},
                 status=ReconciliationRunStatus.RUNNING.value,
+                locked_by=locked_by,
+                lease_expires_at=lease_expires_at,
                 started_at=started_at,
                 completed_at=None,
                 error_message=None,
                 created_at=started_at,
             )
             .on_conflict_do_nothing(index_elements=["period_start", "period_end"])
+            .returning(ReconciliationRunModel.id)
         )
-        await self._session.execute(stmt)
+        inserted_id = (await self._session.scalars(stmt)).first()
         lock_stmt = (
             select(ReconciliationRunModel)
             .where(
@@ -368,7 +375,7 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         )
         row = (await self._session.scalars(lock_stmt)).first()
         assert row is not None
-        return row
+        return row, inserted_id is not None
 
     async def get_reconciliation_run_by_id(
         self, run_id: UUID, *, for_update: bool = False

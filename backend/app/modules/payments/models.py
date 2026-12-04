@@ -260,6 +260,10 @@ class ReconciliationRunModel(Base):
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+    locked_by: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None
     )

@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
-from app.core.exceptions import ExternalServiceUnavailableError
+from app.core.exceptions import ConflictError, ExternalServiceUnavailableError
 from app.core.money import to_stripe_cents
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.checkout.gateway import (
@@ -16,12 +16,14 @@ from app.modules.checkout.gateway import (
 )
 from app.modules.notifications.schemas import OutboxJobStatus, OutboxJobType
 from app.modules.notifications.service import OutboxProcessorService
+from app.modules.orders.models import OrderModel
 from app.modules.payments.models import (
     PaymentStatus,
     ReconciliationRunStatus,
     RefundStatus,
 )
 from app.modules.payments.reconciliation_service import StripeReconciliationService
+from app.modules.payments.repository import SqlAlchemyPaymentWebhookRepository
 from sqlalchemy import text
 
 from tests.integration.test_orders_postgres import (
@@ -51,6 +53,9 @@ class _PostgresReconcileGateway(_PostgresOrdersGateway):
         self.list_pis: list[StripePaymentIntentSnapshot] = []
         self.list_refunds_items: list[StripeRefundSnapshot] = []
         self.fail_list = False
+        self.list_calls = 0
+        self.list_gate_entered: asyncio.Event | None = None
+        self.list_gate_release: asyncio.Event | None = None
 
     async def list_payment_intents(
         self,
@@ -59,6 +64,10 @@ class _PostgresReconcileGateway(_PostgresOrdersGateway):
         created_lt: datetime,
     ) -> list[StripePaymentIntentSnapshot]:
         _ = (created_gte, created_lt)
+        self.list_calls += 1
+        if self.list_gate_entered is not None and self.list_gate_release is not None:
+            self.list_gate_entered.set()
+            await self.list_gate_release.wait()
         if self.fail_list:
             raise ExternalServiceUnavailableError(
                 "Stripe list timeout", code="PAYMENT_STATUS_UNCERTAIN"
@@ -237,19 +246,32 @@ async def test_postgres_reconciliation_concurrency_safe_pending_and_outbox_recov
             ]
         )
 
+        gw.list_gate_entered = asyncio.Event()
+        gw.list_gate_release = asyncio.Event()
+
         svc = StripeReconciliationService(
             uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
             gateway=gw,
             alert_email="finance@store.ie",
+            lease_ttl=timedelta(minutes=5),
             now_fn=lambda: clock[0],
         )
 
-        # Simultaneous calls for the same window serialize on uq_reconciliation_runs_period_window
-        run_a, run_b = await asyncio.gather(
-            svc.reconcile_window(period_start=period_start, period_end=period_end),
-            svc.reconcile_window(period_start=period_start, period_end=period_end),
+        # Simultaneous calls: first holds RUNNING lease while second is rejected without Stripe call
+        task_a = asyncio.create_task(
+            svc.reconcile_window(period_start=period_start, period_end=period_end)
         )
-        assert run_a.id == run_b.id
+        await gw.list_gate_entered.wait()
+        with pytest.raises(ConflictError) as conc_exc:
+            await svc.reconcile_window(period_start=period_start, period_end=period_end)
+        assert conc_exc.value.code == "RECONCILIATION_IN_PROGRESS"
+        assert gw.list_calls == 1
+
+        gw.list_gate_release.set()
+        gw.list_gate_entered = None
+        gw.list_gate_release = None
+        run_a = await task_a
+        assert gw.list_calls == 1
         assert run_a.status == ReconciliationRunStatus.MISMATCH_FOUND
         assert run_a.discrepancy_count == 1
         assert run_a.discrepancies[0]["type"] == "MISSING_LOCAL_REFUND"
@@ -369,5 +391,184 @@ async def test_postgres_reconciliation_concurrency_safe_pending_and_outbox_recov
         assert listed.items[0].error_message is None
         assert listed.items[1].id == run_a.id
         assert listed.items[1].status == ReconciliationRunStatus.MISMATCH_FOUND
+
+        # Simulate crashed worker leaving a stale RUNNING lease on day2 and verify recovery
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(
+                text(
+                    "UPDATE reconciliation_runs "
+                    "SET status = 'RUNNING', locked_by = 'crashed-pg-pod', "
+                    "lease_expires_at = :exp, completed_at = NULL "
+                    "WHERE period_start = :ps AND period_end = :pe"
+                ),
+                {
+                    "exp": clock[0] - timedelta(seconds=10),
+                    "ps": day2_start,
+                    "pe": day2_end,
+                },
+            )
+            await uow.commit()
+
+        recovered_day2 = await svc.reconcile_window(period_start=day2_start, period_end=day2_end)
+        assert recovered_day2.status == ReconciliationRunStatus.MATCHED
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            lease_cols = (
+                await uow.session.execute(
+                    text(
+                        "SELECT locked_by, lease_expires_at FROM reconciliation_runs "
+                        "WHERE id = :rid"
+                    ),
+                    {"rid": recovered_day2.id},
+                )
+            ).one()
+            assert lease_cols[0] is None
+            assert lease_cols[1] is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_reconciliation_aborts_safe_refund_resolution_if_lease_acquired_before_lock(
+    reconcile_migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine, create_session_factory
+
+    engine = create_db_engine(reconcile_migrated_db)
+    session_factory = create_session_factory(engine)
+    gw = _PostgresReconcileGateway()
+
+    period_start = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
+    period_end = datetime(2026, 12, 4, 0, 0, tzinfo=UTC)
+    tx_now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    run_time = datetime(2026, 12, 4, 0, 30, tzinfo=UTC)
+
+    try:
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ids = await _seed_postgres_world(uow.session, tx_now)
+            await uow.commit()
+
+        order_id = await _checkout_and_confirm(
+            session_factory=session_factory,
+            gw=gw,
+            cust_user_id=ids["cust_user_id"],
+            slot_id=ids["slot_id"],
+            addr_id=ids["addr_id"],
+            now=tx_now,
+            idem_key="pg-lease-race-k1",
+            promo_code="PGPROMO",
+        )
+
+        pending_ref_id = uuid4()
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            pmt_row = (
+                await uow.session.execute(
+                    text(
+                        "SELECT id, stripe_payment_intent_id, amount_captured "
+                        "FROM payments WHERE order_id = :oid"
+                    ),
+                    {"oid": order_id},
+                )
+            ).one()
+            payment_id: UUID = pmt_row[0]
+            pi_id = str(pmt_row[1])
+            amount_captured: Decimal = pmt_row[2]
+
+            await uow.session.execute(
+                text(
+                    "INSERT INTO refunds "
+                    "(id, payment_id, order_id, stripe_refund_id, amount, reason, status, "
+                    "locked_by, lease_expires_at, created_at) "
+                    "VALUES (:rid, :pid, :oid, NULL, 10.00, 'Race condition test', 'PENDING', "
+                    "'crashed-worker', :exp, :created_at)"
+                ),
+                {
+                    "rid": pending_ref_id,
+                    "pid": payment_id,
+                    "oid": order_id,
+                    "exp": tx_now + timedelta(minutes=10),
+                    "created_at": tx_now + timedelta(minutes=5),
+                },
+            )
+            await uow.commit()
+
+        gw.list_pis.append(
+            StripePaymentIntentSnapshot(
+                payment_intent_id=pi_id,
+                status="succeeded",
+                amount_cents=to_stripe_cents(amount_captured),
+                currency="EUR",
+                order_id_metadata=str(order_id),
+                created_at=tx_now,
+            )
+        )
+        gw.list_refunds_items.append(
+            StripeRefundSnapshot(
+                stripe_refund_id="re_race_pg",
+                payment_intent_id=pi_id,
+                status="succeeded",
+                amount_cents=1000,
+                currency="EUR",
+                created_at=tx_now + timedelta(minutes=5),
+                idempotency_key_metadata=f"refund_{pending_ref_id}",
+            )
+        )
+
+        race_triggered = False
+
+        class _RacingReconcileRepo(SqlAlchemyPaymentWebhookRepository):
+            async def get_order_by_id(
+                self, target_order_id: UUID, *, for_update: bool = False
+            ) -> OrderModel | None:
+                nonlocal race_triggered
+                if for_update and target_order_id == order_id and not race_triggered:
+                    race_triggered = True
+                    # Concurrent refund worker claims the expired lease right before row locks
+                    async with SqlAlchemyUnitOfWork(session_factory) as worker_uow:
+                        worker_repo = SqlAlchemyPaymentWebhookRepository(worker_uow.session)
+                        claimed = await worker_repo.claim_pending_refund_candidates(
+                            stale_before=run_time,
+                            now=run_time,
+                            lease_owner="live-pg-worker",
+                            lease_expires_at=run_time + timedelta(minutes=2),
+                            limit=10,
+                        )
+                        assert len(claimed) == 1
+                        await worker_uow.commit()
+                return await super().get_order_by_id(target_order_id, for_update=for_update)
+
+        svc = StripeReconciliationService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            gateway=gw,
+            repo_factory=lambda session: _RacingReconcileRepo(session),
+            now_fn=lambda: run_time,
+        )
+
+        run = await svc.reconcile_window(period_start=period_start, period_end=period_end)
+        assert race_triggered is True
+        assert run.status == ReconciliationRunStatus.MISMATCH_FOUND
+        assert run.summary["auto_resolved_count"] == 0
+        assert run.summary["auto_resolved_refund_ids"] == []
+        assert any(d["type"] == "REFUND_PENDING_ACTIVE_LEASE" for d in run.discrepancies)
+
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ref_state = (
+                await uow.session.execute(
+                    text(
+                        "SELECT status, stripe_refund_id, locked_by, lease_expires_at "
+                        "FROM refunds WHERE id = :rid"
+                    ),
+                    {"rid": pending_ref_id},
+                )
+            ).one()
+            assert ref_state[0] == RefundStatus.PENDING.value
+            assert ref_state[1] is None
+            assert ref_state[2] == "live-pg-worker"
+            assert ref_state[3] > run_time
+
+            pmt_refunded = await uow.session.scalar(
+                text("SELECT amount_refunded FROM payments WHERE id = :pid"),
+                {"pid": payment_id},
+            )
+            assert pmt_refunded == Decimal("0.00")
     finally:
         await engine.dispose()

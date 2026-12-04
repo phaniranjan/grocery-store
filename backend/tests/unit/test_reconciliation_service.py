@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -5,13 +7,17 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from app.core.exceptions import ExternalServiceUnavailableError, ValidationDomainError
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceUnavailableError,
+    ValidationDomainError,
+)
 from app.modules.checkout.gateway import (
     StripeHttpPaymentGateway,
     StripePaymentIntentSnapshot,
     StripeRefundSnapshot,
 )
-from app.modules.orders.models import OrderStatus
+from app.modules.orders.models import OrderModel, OrderStatus
 from app.modules.payments.models import (
     PaymentModel,
     PaymentStatus,
@@ -52,9 +58,22 @@ class _ReconcileSnapshotUoW(_OrdersSnapshotUoW):
 
 
 class _MemoryReconciliationRepo(_MemoryOrdersRepo):
-    def __init__(self, state: _ReconcileMemoryState) -> None:
+    def __init__(
+        self,
+        state: _ReconcileMemoryState,
+        *,
+        on_lock_order: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(state)
         self._rec_state = state
+        self._on_lock_order = on_lock_order
+
+    async def get_order_by_id(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> OrderModel | None:
+        if for_update and self._on_lock_order is not None:
+            self._on_lock_order()
+        return await super().get_order_by_id(order_id, for_update=for_update)
 
     async def try_claim_reconciliation_run(
         self,
@@ -63,7 +82,9 @@ class _MemoryReconciliationRepo(_MemoryOrdersRepo):
         period_start: datetime,
         period_end: datetime,
         started_at: datetime,
-    ) -> ReconciliationRunModel:
+        locked_by: str,
+        lease_expires_at: datetime,
+    ) -> tuple[ReconciliationRunModel, bool]:
         key = (period_start, period_end)
         existing = self._rec_state.reconciliation_runs.get(key)
         if existing is None:
@@ -77,13 +98,16 @@ class _MemoryReconciliationRepo(_MemoryOrdersRepo):
                 discrepancies_json=[],
                 summary_json={},
                 status=ReconciliationRunStatus.RUNNING.value,
+                locked_by=locked_by,
+                lease_expires_at=lease_expires_at,
                 started_at=started_at,
                 completed_at=None,
                 error_message=None,
                 created_at=started_at,
             )
             self._rec_state.reconciliation_runs[key] = existing
-        return existing
+            return existing, True
+        return existing, False
 
     async def get_reconciliation_run_by_id(
         self, run_id: UUID, *, for_update: bool = False
@@ -555,3 +579,154 @@ async def test_stripe_http_gateway_paginates_payment_intents_and_refunds() -> No
     assert [p.payment_intent_id for p in pis] == ["pi_1", "pi_2"]
     assert [r.stripe_refund_id for r in refs] == ["re_1"]
     assert refs[0].idempotency_key_metadata == "refund_abc"
+
+
+@pytest.mark.unit
+async def test_reconcile_blocks_concurrent_active_running_and_recovers_stale_running_lease() -> (
+    None
+):
+    window_start = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
+    window_end = datetime(2026, 12, 4, 0, 0, tzinfo=UTC)
+    state = _ReconcileMemoryState(window_start + timedelta(hours=12))
+    _seed_order_payment(state, amount_eur=Decimal("25.00"), pi_id="pi_conc_1")
+
+    entered_stripe = asyncio.Event()
+    release_stripe = asyncio.Event()
+
+    class _BlockingStripeGateway(_FakeReconcileStripeGateway):
+        async def list_payment_intents(
+            self, *, created_gte: datetime, created_lt: datetime
+        ) -> list[StripePaymentIntentSnapshot]:
+            entered_stripe.set()
+            await release_stripe.wait()
+            return await super().list_payment_intents(
+                created_gte=created_gte, created_lt=created_lt
+            )
+
+    gw = _BlockingStripeGateway()
+    gw.payment_intents.append(
+        StripePaymentIntentSnapshot(
+            payment_intent_id="pi_conc_1",
+            status="succeeded",
+            amount_cents=2500,
+            currency="EUR",
+        )
+    )
+    clock = [window_end + timedelta(minutes=10)]
+    svc = StripeReconciliationService(
+        uow_factory=lambda: _ReconcileSnapshotUoW(state),
+        gateway=gw,
+        repo_factory=lambda _s: _MemoryReconciliationRepo(state),
+        lease_ttl=timedelta(minutes=5),
+        now_fn=lambda: clock[0],
+    )
+
+    task1 = asyncio.create_task(
+        svc.reconcile_window(period_start=window_start, period_end=window_end)
+    )
+    await entered_stripe.wait()
+
+    # Concurrent second request sees active RUNNING lease and refuses to execute Stripe
+    with pytest.raises(ConflictError) as exc_info:
+        await svc.reconcile_window(period_start=window_start, period_end=window_end)
+    assert exc_info.value.code == "RECONCILIATION_IN_PROGRESS"
+    assert gw.fetch_calls == 0
+
+    release_stripe.set()
+    run1 = await task1
+    assert run1.status == ReconciliationRunStatus.MATCHED
+    assert gw.fetch_calls == 1
+
+    # Simulate crashed worker leaving a stale RUNNING run whose lease has expired
+    stored = next(iter(state.reconciliation_runs.values()))
+    stored.status = ReconciliationRunStatus.RUNNING.value
+    stored.locked_by = "crashed-pod"
+    stored.lease_expires_at = clock[0] - timedelta(seconds=1)
+    stored.completed_at = None
+
+    # Expired lease can be reclaimed even without rerun=True
+    clock[0] = clock[0] + timedelta(seconds=5)
+    recovered = await svc.reconcile_window(period_start=window_start, period_end=window_end)
+    assert recovered.id == run1.id
+    assert recovered.status == ReconciliationRunStatus.MATCHED
+    assert stored.locked_by is None
+    assert stored.lease_expires_at is None
+    assert gw.fetch_calls == 2
+
+
+@pytest.mark.unit
+async def test_reconcile_revalidates_refund_lease_under_row_lock_before_finalization() -> None:
+    window_start = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
+    window_end = datetime(2026, 12, 4, 0, 0, tzinfo=UTC)
+    state = _ReconcileMemoryState(window_start + timedelta(hours=8))
+    order_id, pmt = _seed_order_payment(state, amount_eur=Decimal("40.00"), pi_id="pi_lease_race")
+
+    pending_id = uuid4()
+    state.refunds.append(
+        RefundModel(
+            id=pending_id,
+            payment_id=pmt.id,
+            order_id=order_id,
+            stripe_refund_id=None,
+            amount=Decimal("10.00"),
+            reason="Expired lease raced by worker",
+            status=RefundStatus.PENDING.value,
+            locked_by="old-worker",
+            lease_expires_at=window_start + timedelta(hours=9),  # initially expired at run time
+            created_at=window_start + timedelta(hours=8),
+        )
+    )
+
+    gw = _FakeReconcileStripeGateway()
+    gw.payment_intents.append(
+        StripePaymentIntentSnapshot(
+            payment_intent_id="pi_lease_race",
+            status="succeeded",
+            amount_cents=4000,
+            currency="EUR",
+            order_id_metadata=str(order_id),
+            amount_received_cents=4000,
+        )
+    )
+    gw.refunds.append(
+        StripeRefundSnapshot(
+            stripe_refund_id="re_race_win",
+            payment_intent_id="pi_lease_race",
+            status="succeeded",
+            amount_cents=1000,
+            currency="EUR",
+            idempotency_key_metadata=f"refund_{pending_id}",
+        )
+    )
+
+    run_time = window_end + timedelta(hours=1)
+    raced_once = False
+
+    def _acquire_worker_lease_before_lock() -> None:
+        nonlocal raced_once
+        if raced_once:
+            return
+        raced_once = True
+        target = next(r for r in state.refunds if r.id == pending_id)
+        target.locked_by = "live-refund-worker"
+        target.lease_expires_at = run_time + timedelta(minutes=2)
+
+    svc = StripeReconciliationService(
+        uow_factory=lambda: _ReconcileSnapshotUoW(state),
+        gateway=gw,
+        repo_factory=lambda _s: _MemoryReconciliationRepo(
+            state, on_lock_order=_acquire_worker_lease_before_lock
+        ),
+        now_fn=lambda: run_time,
+    )
+
+    run = await svc.reconcile_window(period_start=window_start, period_end=window_end)
+    assert raced_once is True
+    assert run.status == ReconciliationRunStatus.MISMATCH_FOUND
+    assert run.summary["auto_resolved_count"] == 0
+    assert run.summary["auto_resolved_refund_ids"] == []
+    assert any(d["type"] == "REFUND_PENDING_ACTIVE_LEASE" for d in run.discrepancies)
+    target_after = next(r for r in state.refunds if r.id == pending_id)
+    assert target_after.status == RefundStatus.PENDING.value
+    assert target_after.locked_by == "live-refund-worker"
+    assert state.payments[order_id].amount_refunded == Decimal("0.00")

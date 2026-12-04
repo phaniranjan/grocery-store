@@ -20,6 +20,14 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.add_column(
         "reconciliation_runs",
+        sa.Column("locked_by", sa.String(100), nullable=True),
+    )
+    op.add_column(
+        "reconciliation_runs",
+        sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.add_column(
+        "reconciliation_runs",
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.add_column(
@@ -84,3 +92,5 @@ def downgrade() -> None:
     op.drop_column("reconciliation_runs", "summary_json")
     op.drop_column("reconciliation_runs", "completed_at")
     op.drop_column("reconciliation_runs", "started_at")
+    op.drop_column("reconciliation_runs", "lease_expires_at")
+    op.drop_column("reconciliation_runs", "locked_by")

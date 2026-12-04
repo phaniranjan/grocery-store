@@ -8,7 +8,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ExternalServiceUnavailableError, ValidationDomainError
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceUnavailableError,
+    ValidationDomainError,
+)
 from app.core.money import ZERO_EUR, from_stripe_cents, quantize_eur, to_stripe_cents
 from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel
@@ -42,6 +46,13 @@ _SETTLED_PAYMENT_STATUSES = frozenset(
         PaymentStatus.REFUNDED.value,
     }
 )
+DEFAULT_RECONCILIATION_LEASE_TTL = timedelta(minutes=5)
+
+
+def _is_refund_lease_free(refund: RefundModel, now: datetime) -> bool:
+    if refund.locked_by is None and refund.lease_expires_at is None:
+        return True
+    return refund.lease_expires_at is not None and refund.lease_expires_at <= now
 
 
 def _utc_now() -> datetime:
@@ -111,12 +122,14 @@ class StripeReconciliationService:
             SqlAlchemyPaymentWebhookRepository
         ),
         alert_email: str | None = None,
+        lease_ttl: timedelta = DEFAULT_RECONCILIATION_LEASE_TTL,
         now_fn: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._uow_factory = uow_factory
         self._gateway = gateway
         self._repo_factory = repo_factory
         self._alert_email = alert_email.strip() if alert_email and alert_email.strip() else None
+        self._lease_ttl = lease_ttl
         self._now_fn = now_fn
 
     async def list_runs(
@@ -173,31 +186,61 @@ class StripeReconciliationService:
             )
 
         started_at = self._now_fn()
+        claim_owner = f"reconcile:{uuid4()}"
+        lease_expires_at = started_at + self._lease_ttl
         run_id: UUID
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
-            run = await repo.try_claim_reconciliation_run(
+            run, created = await repo.try_claim_reconciliation_run(
                 run_id=uuid4(),
                 period_start=period_start,
                 period_end=period_end,
                 started_at=started_at,
+                locked_by=claim_owner,
+                lease_expires_at=lease_expires_at,
             )
-            if (
-                run.status
-                in (
-                    ReconciliationRunStatus.MATCHED.value,
-                    ReconciliationRunStatus.MISMATCH_FOUND.value,
-                )
-                and not rerun
-            ):
-                cached = _to_run_response(run)
-                await uow.commit()
-                return cached
+            if not created:
+                if (
+                    run.status
+                    in (
+                        ReconciliationRunStatus.MATCHED.value,
+                        ReconciliationRunStatus.MISMATCH_FOUND.value,
+                    )
+                    and not rerun
+                ):
+                    cached = _to_run_response(run)
+                    await uow.commit()
+                    return cached
 
-            run.status = ReconciliationRunStatus.RUNNING.value
-            run.started_at = started_at
-            run.completed_at = None
-            run.error_message = None
+                if run.status == ReconciliationRunStatus.RUNNING.value:
+                    lease_active = (
+                        run.lease_expires_at is not None and run.lease_expires_at > started_at
+                    )
+                    if lease_active:
+                        await uow.rollback()
+                        raise ConflictError(
+                            "Reconciliation run for this window is already in progress.",
+                            code="RECONCILIATION_IN_PROGRESS",
+                            details=[
+                                {
+                                    "run_id": str(run.id),
+                                    "locked_by": run.locked_by,
+                                    "lease_expires_at": (
+                                        run.lease_expires_at.isoformat()
+                                        if run.lease_expires_at is not None
+                                        else None
+                                    ),
+                                }
+                            ],
+                        )
+
+                run.status = ReconciliationRunStatus.RUNNING.value
+                run.locked_by = claim_owner
+                run.lease_expires_at = lease_expires_at
+                run.started_at = started_at
+                run.completed_at = None
+                run.error_message = None
+
             run_id = run.id
             await uow.commit()
 
@@ -213,6 +256,7 @@ class StripeReconciliationService:
         except Exception as exc:
             await self._record_failed_run(
                 run_id=run_id,
+                claim_owner=claim_owner,
                 error_message=str(exc) or exc.__class__.__name__,
             )
             if isinstance(exc, ExternalServiceUnavailableError):
@@ -224,19 +268,32 @@ class StripeReconciliationService:
 
         return await self._evaluate_and_persist(
             run_id=run_id,
+            claim_owner=claim_owner,
             period_start=period_start,
             period_end=period_end,
             stripe_pis=stripe_pis,
             stripe_refunds=stripe_refunds,
         )
 
-    async def _record_failed_run(self, *, run_id: UUID, error_message: str) -> None:
+    async def _record_failed_run(
+        self,
+        *,
+        run_id: UUID,
+        claim_owner: str,
+        error_message: str,
+    ) -> None:
         failed_at = self._now_fn()
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
             run = await repo.get_reconciliation_run_by_id(run_id, for_update=True)
-            if run is not None:
+            if (
+                run is not None
+                and run.status == ReconciliationRunStatus.RUNNING.value
+                and run.locked_by == claim_owner
+            ):
                 run.status = ReconciliationRunStatus.FAILED.value
+                run.locked_by = None
+                run.lease_expires_at = None
                 run.completed_at = failed_at
                 run.error_message = error_message[:2000]
             await uow.commit()
@@ -245,6 +302,7 @@ class StripeReconciliationService:
         self,
         *,
         run_id: UUID,
+        claim_owner: str,
         period_start: datetime,
         period_end: datetime,
         stripe_pis: list[StripePaymentIntentSnapshot],
@@ -272,6 +330,13 @@ class StripeReconciliationService:
                 raise ExternalServiceUnavailableError(
                     "Reconciliation run record missing during finalization.",
                     code="RECONCILIATION_FAILED",
+                )
+            if run.status != ReconciliationRunStatus.RUNNING.value or run.locked_by != claim_owner:
+                await uow.rollback()
+                raise ConflictError(
+                    "Reconciliation run lease was lost before persistence.",
+                    code="RECONCILIATION_LEASE_LOST",
+                    details=[{"run_id": str(run.id), "locked_by": run.locked_by}],
                 )
 
             local_payments = await repo.list_payments_for_reconciliation(
@@ -525,21 +590,40 @@ class StripeReconciliationService:
 
                 if local_ref.status == RefundStatus.PENDING.value and s_ref_status == "succeeded":
                     # Safe auto-resolution iff lease is expired/unowned & match is verified
-                    lease_free = (
-                        local_ref.lease_expires_at is None or local_ref.lease_expires_at <= now
-                    )
-                    if lease_free:
-                        orders_needing_recompute[local_ref.order_id] = local_ref
-                        await self._safely_finalize_pending_refund(
+                    if _is_refund_lease_free(local_ref, now):
+                        finalized = await self._safely_finalize_pending_refund(
                             repo,
                             order_id=local_ref.order_id,
                             refund_id=local_ref.id,
                             stripe_refund_id=matched_s_ref.stripe_refund_id,
                             now=now,
                         )
-                        auto_resolved_ids.append(str(local_ref.id))
-                        local_ref.status = RefundStatus.SUCCEEDED.value
-                        local_ref.stripe_refund_id = matched_s_ref.stripe_refund_id
+                        if finalized:
+                            orders_needing_recompute[local_ref.order_id] = local_ref
+                            auto_resolved_ids.append(str(local_ref.id))
+                            local_ref.status = RefundStatus.SUCCEEDED.value
+                            local_ref.stripe_refund_id = matched_s_ref.stripe_refund_id
+                        elif local_ref.status == RefundStatus.PENDING.value:
+                            discrepancies.append(
+                                {
+                                    "type": "REFUND_PENDING_ACTIVE_LEASE",
+                                    "entity_type": "refund",
+                                    "refund_id": str(local_ref.id),
+                                    "stripe_refund_id": matched_s_ref.stripe_refund_id,
+                                }
+                            )
+                        elif local_ref.status != RefundStatus.SUCCEEDED.value:
+                            discrepancies.append(
+                                {
+                                    "type": "REFUND_STATUS_MISMATCH",
+                                    "entity_type": "refund",
+                                    "refund_id": str(local_ref.id),
+                                    "order_id": str(local_ref.order_id),
+                                    "stripe_refund_id": matched_s_ref.stripe_refund_id,
+                                    "ledger_status": local_ref.status,
+                                    "stripe_status": matched_s_ref.status,
+                                }
+                            )
                     else:
                         discrepancies.append(
                             {
@@ -707,6 +791,8 @@ class StripeReconciliationService:
             run.discrepancies_json = discrepancies
             run.summary_json = summary
             run.status = final_status
+            run.locked_by = None
+            run.lease_expires_at = None
             run.completed_at = now
             run.error_message = None
 
@@ -775,19 +861,24 @@ class StripeReconciliationService:
         refund_id: UUID,
         stripe_refund_id: str,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         order = await repo.get_order_by_id(order_id, for_update=True)
         payment = await repo.get_payment_by_order_id(order_id, for_update=True)
         refunds = await repo.list_refunds_for_order(order_id, for_update=True)
         target = next((r for r in refunds if r.id == refund_id), None)
-        if target is None or target.status != RefundStatus.PENDING.value:
-            return
+        locked_now = max(now, self._now_fn())
+        if (
+            target is None
+            or target.status != RefundStatus.PENDING.value
+            or not _is_refund_lease_free(target, locked_now)
+        ):
+            return False
         target.stripe_refund_id = stripe_refund_id
         target.status = RefundStatus.SUCCEEDED.value
         target.locked_by = None
         target.lease_expires_at = None
         if payment is not None:
-            recompute_payment_refund_totals(payment, refunds, now=now)
+            recompute_payment_refund_totals(payment, refunds, now=locked_now)
         if order is not None:
             await repo.add_order_status_history(
                 OrderStatusHistoryModel(
@@ -800,7 +891,7 @@ class StripeReconciliationService:
                         f"Reconciled confirmed Stripe refund {stripe_refund_id} "
                         f"({target.amount:.2f} EUR)."
                     ),
-                    created_at=now,
+                    created_at=locked_now,
                 )
             )
             await repo.add_audit_log(
@@ -817,6 +908,7 @@ class StripeReconciliationService:
                         "stripe_refund_id": stripe_refund_id,
                         "amount": f"{target.amount:.2f}",
                     },
-                    created_at=now,
+                    created_at=locked_now,
                 )
             )
+        return True
