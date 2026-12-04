@@ -1468,6 +1468,7 @@ async def hydrate_order_detail(
         if collection is not None:
             collection_resp = CollectionFulfilmentSnapshotResponse(
                 pickup_code=collection.pickup_code,
+                staging_zone=collection.staging_zone,
                 status=CollectionFulfilmentStatus(collection.status),
                 ready_at=collection.ready_at,
                 collected_at=collection.collected_at,
