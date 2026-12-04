@@ -217,21 +217,22 @@ class StripeReconciliationService:
                         run.lease_expires_at is not None and run.lease_expires_at > started_at
                     )
                     if lease_active:
+                        conflict_details = [
+                            {
+                                "run_id": str(run.id),
+                                "locked_by": run.locked_by,
+                                "lease_expires_at": (
+                                    run.lease_expires_at.isoformat()
+                                    if run.lease_expires_at is not None
+                                    else None
+                                ),
+                            }
+                        ]
                         await uow.rollback()
                         raise ConflictError(
                             "Reconciliation run for this window is already in progress.",
                             code="RECONCILIATION_IN_PROGRESS",
-                            details=[
-                                {
-                                    "run_id": str(run.id),
-                                    "locked_by": run.locked_by,
-                                    "lease_expires_at": (
-                                        run.lease_expires_at.isoformat()
-                                        if run.lease_expires_at is not None
-                                        else None
-                                    ),
-                                }
-                            ],
+                            details=conflict_details,
                         )
 
                 run.status = ReconciliationRunStatus.RUNNING.value
@@ -332,11 +333,12 @@ class StripeReconciliationService:
                     code="RECONCILIATION_FAILED",
                 )
             if run.status != ReconciliationRunStatus.RUNNING.value or run.locked_by != claim_owner:
+                lease_lost_details = [{"run_id": str(run.id), "locked_by": run.locked_by}]
                 await uow.rollback()
                 raise ConflictError(
                     "Reconciliation run lease was lost before persistence.",
                     code="RECONCILIATION_LEASE_LOST",
-                    details=[{"run_id": str(run.id), "locked_by": run.locked_by}],
+                    details=lease_lost_details,
                 )
 
             local_payments = await repo.list_payments_for_reconciliation(
