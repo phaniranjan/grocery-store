@@ -34,6 +34,7 @@ EXPECTED_TABLES = {
     "substitution_records",
     "order_status_history",
     "delivery_fulfilments",
+    "delivery_attempts",
     "collection_fulfilments",
     "payments",
     "refunds",
@@ -96,7 +97,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0004_refund_claim_lease"
+            assert revision == "0005_delivery_attempts"
 
             extensions = set((await conn.scalars(text("SELECT extname FROM pg_extension"))).all())
             assert {"pgcrypto", "pg_trgm"}.issubset(extensions)
@@ -403,6 +404,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0004_refund_claim_lease"
+            assert revision_reup == "0005_delivery_attempts"
     finally:
         await engine.dispose()

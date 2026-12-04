@@ -39,6 +39,57 @@ export interface paths {
         patch: operations["update_category_api_v1_admin_categories__category_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/deliveries/manifest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List route-ordered home delivery manifest filtered by slot or status */
+        get: operations["list_delivery_manifest_api_v1_admin_deliveries_manifest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/deliveries/{order_id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Record final DELIVERED confirmation or FAILED attempt for an active delivery */
+        patch: operations["complete_delivery_order_api_v1_admin_deliveries__order_id__complete_patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/deliveries/{order_id}/dispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Assign driver and dispatch a PACKED delivery order (or retry after failure) */
+        patch: operations["dispatch_delivery_order_api_v1_admin_deliveries__order_id__dispatch_patch"];
+        trace?: never;
+    };
     "/api/v1/admin/inventory": {
         parameters: {
             query?: never;
@@ -1670,10 +1721,80 @@ export interface components {
             user_id: string;
         };
         /**
+         * DeliveryAttemptOutcome
+         * @description Per-dispatch delivery attempt statuses mapped to delivery_attempts.outcome.
+         * @enum {string}
+         */
+        DeliveryAttemptOutcome: "OUT_FOR_DELIVERY" | "DELIVERED" | "FAILED";
+        /**
+         * DeliveryAttemptResponse
+         * @description Single dispatch and completion attempt record for a home delivery order.
+         */
+        DeliveryAttemptResponse: {
+            /** Attempt Number */
+            attempt_number: number;
+            /** Completed At */
+            completed_at: string | null;
+            /** Completed By User Id */
+            completed_by_user_id: string | null;
+            /**
+             * Dispatched At
+             * Format: date-time
+             */
+            dispatched_at: string;
+            /**
+             * Dispatched By User Id
+             * Format: uuid
+             */
+            dispatched_by_user_id: string;
+            /** Driver Name */
+            driver_name: string;
+            /** Failure Reason */
+            failure_reason: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            outcome: components["schemas"]["DeliveryAttemptOutcome"];
+        };
+        /**
+         * DeliveryCompleteRequest
+         * @description Request payload recording drop-off completion or a failed delivery attempt.
+         */
+        DeliveryCompleteRequest: {
+            outcome: components["schemas"]["DeliveryCompletionOutcome"];
+            /** Reason */
+            reason?: string | null;
+        };
+        /**
+         * DeliveryCompletionOutcome
+         * @description Supported driver completion outcomes for an OUT_FOR_DELIVERY order.
+         * @enum {string}
+         */
+        DeliveryCompletionOutcome: "DELIVERED" | "FAILED";
+        /**
+         * DeliveryDispatchRequest
+         * @description Request payload to assign a driver and dispatch a PACKED delivery order.
+         */
+        DeliveryDispatchRequest: {
+            /** Driver Name */
+            driver_name: string;
+            /** Note */
+            note?: string | null;
+        };
+        /**
          * DeliveryFulfilmentSnapshotResponse
          * @description Immutable delivery destination and fulfilment state for an order.
          */
         DeliveryFulfilmentSnapshotResponse: {
+            /** Attempts */
+            attempts?: components["schemas"]["DeliveryAttemptResponse"][];
             /** City */
             city: string;
             /** County */
@@ -1706,6 +1827,79 @@ export interface components {
          * @enum {string}
          */
         DeliveryFulfilmentStatus: "PENDING" | "OUT_FOR_DELIVERY" | "DELIVERED" | "FAILED";
+        /**
+         * DeliveryManifestItemResponse
+         * @description Dispatcher route manifest entry combining order summary, slot, and address snapshot.
+         */
+        DeliveryManifestItemResponse: {
+            /**
+             * Attempt Count
+             * @default 0
+             */
+            attempt_count: number;
+            /** City */
+            city: string;
+            /** County */
+            county: string;
+            /** Customer Notes */
+            customer_notes: string | null;
+            /** Delivered At */
+            delivered_at: string | null;
+            /** Delivery Notes */
+            delivery_notes: string | null;
+            delivery_status: components["schemas"]["DeliveryFulfilmentStatus"];
+            /** Dispatched At */
+            dispatched_at: string | null;
+            /** Driver Name */
+            driver_name: string | null;
+            /** Eircode */
+            eircode: string;
+            /** Item Count */
+            item_count: number;
+            /** Line 1 */
+            line_1: string;
+            /** Line 2 */
+            line_2: string | null;
+            /**
+             * Order Created At
+             * Format: date-time
+             */
+            order_created_at: string;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number: string;
+            order_status: components["schemas"]["OrderStatus"];
+            /** Phone */
+            phone: string;
+            /** Recipient Name */
+            recipient_name: string;
+            slot: components["schemas"]["OrderSlotSummaryResponse"] | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+            /** Total Amount */
+            total_amount: string;
+        };
+        /**
+         * DeliveryManifestListResponse
+         * @description Paginated delivery route manifest response.
+         */
+        DeliveryManifestListResponse: {
+            /** Items */
+            items: components["schemas"]["DeliveryManifestItemResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
         /**
          * DeliveryVatMode
          * @description Configurable Revenue Ireland VAT rule applied to home delivery charges.
@@ -3183,6 +3377,111 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CategoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_delivery_manifest_api_v1_admin_deliveries_manifest_get: {
+        parameters: {
+            query?: {
+                slot_id?: string | null;
+                delivery_status?: components["schemas"]["DeliveryFulfilmentStatus"] | null;
+                order_status?: components["schemas"]["OrderStatus"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryManifestListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    complete_delivery_order_api_v1_admin_deliveries__order_id__complete_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryCompleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dispatch_delivery_order_api_v1_admin_deliveries__order_id__dispatch_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryDispatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
                 };
             };
             /** @description Validation Error */

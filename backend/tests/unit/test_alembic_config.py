@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0004_refund_claim_lease"]
+    assert heads == ["0005_delivery_attempts"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -52,4 +52,5 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "CREATE TABLE rate_limit_events" in sql_output
     assert "unit_price_snapshot_eur" in sql_output
     assert "ix_refunds_pending_lease" in sql_output
+    assert "CREATE TABLE delivery_attempts" in sql_output
     assert "CREATE TRIGGER trg_audit_logs_immutable" in sql_output

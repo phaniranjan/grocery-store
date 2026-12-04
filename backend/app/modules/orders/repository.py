@@ -12,6 +12,7 @@ from app.modules.inventory.models import InventoryItemModel, InventoryMovementMo
 from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import (
     CollectionFulfilmentModel,
+    DeliveryAttemptModel,
     DeliveryFulfilmentModel,
     OrderItemModel,
     OrderModel,
@@ -76,6 +77,16 @@ class OrdersRepository(Protocol):
     async def get_delivery_fulfilment_by_order(
         self, order_id: UUID
     ) -> DeliveryFulfilmentModel | None: ...
+
+    async def list_delivery_attempts_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[DeliveryAttemptModel]: ...
+
+    async def add_delivery_attempt(self, attempt: DeliveryAttemptModel) -> DeliveryAttemptModel: ...
+
+    async def count_delivery_attempts_by_order_ids(
+        self, order_ids: Sequence[UUID]
+    ) -> dict[UUID, int]: ...
 
     async def get_collection_fulfilment_by_order(
         self, order_id: UUID
@@ -268,6 +279,36 @@ class SqlAlchemyOrdersRepository(SqlAlchemyPaymentWebhookRepository):
     async def get_product_by_id(self, product_id: UUID) -> ProductModel | None:
         stmt = select(ProductModel).where(ProductModel.id == product_id)
         return (await self._session.scalars(stmt)).first()
+
+    async def list_delivery_attempts_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[DeliveryAttemptModel]:
+        stmt = (
+            select(DeliveryAttemptModel)
+            .where(DeliveryAttemptModel.order_id == order_id)
+            .order_by(DeliveryAttemptModel.attempt_number.asc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return list((await self._session.scalars(stmt)).all())
+
+    async def add_delivery_attempt(self, attempt: DeliveryAttemptModel) -> DeliveryAttemptModel:
+        self._session.add(attempt)
+        return attempt
+
+    async def count_delivery_attempts_by_order_ids(
+        self, order_ids: Sequence[UUID]
+    ) -> dict[UUID, int]:
+        unique_ids = list(dict.fromkeys(order_ids))
+        if not unique_ids:
+            return {}
+        stmt = (
+            select(DeliveryAttemptModel.order_id, func.count(DeliveryAttemptModel.id))
+            .where(DeliveryAttemptModel.order_id.in_(unique_ids))
+            .group_by(DeliveryAttemptModel.order_id)
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return {order_id: int(count) for order_id, count in rows}
 
     async def list_refunds_for_order(
         self, order_id: UUID, *, for_update: bool = False

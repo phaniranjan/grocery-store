@@ -1,6 +1,8 @@
 from app.modules.orders.models import (
     CollectionFulfilmentModel,
     CollectionFulfilmentStatus,
+    DeliveryAttemptModel,
+    DeliveryAttemptOutcome,
     DeliveryFulfilmentModel,
     DeliveryFulfilmentStatus,
     OrderItemModel,
@@ -16,6 +18,8 @@ from app.modules.orders.models import (
 __all__ = [
     "CollectionFulfilmentModel",
     "CollectionFulfilmentStatus",
+    "DeliveryAttemptModel",
+    "DeliveryAttemptOutcome",
     "DeliveryFulfilmentModel",
     "DeliveryFulfilmentStatus",
     "OrderItemModel",

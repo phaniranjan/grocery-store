@@ -29,6 +29,7 @@ from app.modules.inventory.models import (
 from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import (
     CollectionFulfilmentStatus,
+    DeliveryAttemptOutcome,
     DeliveryFulfilmentStatus,
     OrderModel,
     OrderStatus,
@@ -43,6 +44,7 @@ from app.modules.orders.schemas import (
     AdminOrderStatusTransitionRequest,
     CollectionFulfilmentSnapshotResponse,
     CustomerOrderCancelRequest,
+    DeliveryAttemptResponse,
     DeliveryFulfilmentSnapshotResponse,
     OrderDetailResponse,
     OrderItemPickAction,
@@ -1254,38 +1256,19 @@ class OrdersService:
         request_id: str | None,
         extra_after: dict[str, Any] | None = None,
     ) -> None:
-        await repo.add_order_status_history(
-            OrderStatusHistoryModel(
-                id=uuid4(),
-                order_id=order.id,
-                from_status=from_status,
-                to_status=to_status,
-                changed_by_user_id=actor_user_id,
-                reason=history_reason,
-                created_at=now,
-            )
-        )
-        after_state: dict[str, Any] = {
-            "status": to_status,
-            "version": order.version,
-            "reason": history_reason,
-        }
-        if extra_after:
-            after_state.update(extra_after)
-        await repo.add_audit_log(
-            AuditLogModel(
-                id=uuid4(),
-                actor_user_id=actor_user_id,
-                actor_role=actor_role,
-                action=audit_action,
-                entity_type="order",
-                entity_id=order.id,
-                before_state={"status": from_status},
-                after_state=after_state,
-                ip_address=ip_address,
-                request_id=request_id,
-                created_at=now,
-            )
+        await record_order_transition_logs(
+            repo,
+            order=order,
+            from_status=from_status,
+            to_status=to_status,
+            actor_user_id=actor_user_id,
+            actor_role=actor_role,
+            audit_action=audit_action,
+            history_reason=history_reason,
+            now=now,
+            ip_address=ip_address,
+            request_id=request_id,
+            extra_after=extra_after,
         )
 
     async def _load_order_detail(self, order_id: UUID) -> OrderDetailResponse:
@@ -1325,129 +1308,7 @@ class OrdersService:
         repo: OrdersRepository,
         order: OrderModel,
     ) -> OrderDetailResponse:
-        items = await repo.list_order_items(order.id)
-        substitutions = await repo.list_substitutions_for_order(order.id)
-        sub_by_item_id = {sub.order_item_id: sub for sub in substitutions}
-        slot = await repo.get_slot_by_id(order.slot_id)
-        history = await repo.list_order_status_history(order.id)
-        payment = await repo.get_payment_by_order_id(order.id)
-        refunds = await repo.list_refunds_for_order(order.id) if payment is not None else []
-
-        delivery_resp: DeliveryFulfilmentSnapshotResponse | None = None
-        collection_resp: CollectionFulfilmentSnapshotResponse | None = None
-        if order.fulfilment_type == FulfilmentType.DELIVERY.value:
-            delivery = await repo.get_delivery_fulfilment_by_order(order.id)
-            if delivery is not None:
-                delivery_resp = DeliveryFulfilmentSnapshotResponse(
-                    recipient_name=delivery.recipient_name,
-                    phone=delivery.phone,
-                    line_1=delivery.line_1,
-                    line_2=delivery.line_2,
-                    city=delivery.city,
-                    county=delivery.county,
-                    eircode=delivery.eircode,
-                    delivery_notes=delivery.delivery_notes,
-                    driver_name=delivery.driver_name,
-                    status=DeliveryFulfilmentStatus(delivery.status),
-                    pii_masked_at=delivery.pii_masked_at,
-                    dispatched_at=delivery.dispatched_at,
-                    delivered_at=delivery.delivered_at,
-                )
-        else:
-            collection = await repo.get_collection_fulfilment_by_order(order.id)
-            if collection is not None:
-                collection_resp = CollectionFulfilmentSnapshotResponse(
-                    pickup_code=collection.pickup_code,
-                    status=CollectionFulfilmentStatus(collection.status),
-                    ready_at=collection.ready_at,
-                    collected_at=collection.collected_at,
-                    verified_by_user_id=collection.verified_by_user_id,
-                )
-
-        summary = self._to_order_summary(order=order, slot=slot, item_count=len(items))
-        return OrderDetailResponse(
-            **summary.model_dump(),
-            promotion_id=order.promotion_id,
-            customer_notes=order.customer_notes,
-            items=[
-                OrderItemResponse(
-                    id=item.id,
-                    product_id=item.product_id,
-                    product_name_snapshot=item.product_name_snapshot,
-                    sku_snapshot=item.sku_snapshot,
-                    tax_category_code_snapshot=item.tax_category_code_snapshot,
-                    pricing_unit=PricingUnit(item.pricing_unit),
-                    ordered_qty=item.ordered_qty,
-                    picked_qty=item.picked_qty,
-                    actual_weight_grams=item.actual_weight_grams,
-                    unit_price_incl_vat=item.unit_price_incl_vat,
-                    discount_allocated=item.discount_allocated,
-                    vat_rate=item.vat_rate,
-                    vat_amount=item.vat_amount,
-                    deposit_amount=item.deposit_amount,
-                    line_total=item.line_total,
-                    substitution_pref=SubstitutionPreference(item.substitution_pref),
-                    pick_status=PickStatus(item.pick_status),
-                    substitution=(
-                        OrderSubstitutionResponse(
-                            id=sub.id,
-                            order_item_id=sub.order_item_id,
-                            original_product_id=sub.original_product_id,
-                            substitute_product_id=sub.substitute_product_id,
-                            substitute_name_snapshot=sub.substitute_name_snapshot,
-                            original_unit_price=sub.original_unit_price,
-                            substitute_unit_price=sub.substitute_unit_price,
-                            refund_delta_eur=sub.refund_delta_eur,
-                            picker_user_id=sub.picker_user_id,
-                            created_at=sub.created_at,
-                        )
-                        if (sub := sub_by_item_id.get(item.id)) is not None
-                        else None
-                    ),
-                )
-                for item in items
-            ],
-            delivery_fulfilment=delivery_resp,
-            collection_fulfilment=collection_resp,
-            status_history=[
-                OrderStatusHistoryResponse(
-                    id=entry.id,
-                    from_status=(
-                        OrderStatus(entry.from_status) if entry.from_status is not None else None
-                    ),
-                    to_status=OrderStatus(entry.to_status),
-                    changed_by_user_id=entry.changed_by_user_id,
-                    reason=entry.reason,
-                    created_at=entry.created_at,
-                )
-                for entry in history
-            ],
-            payment=(
-                OrderPaymentSummaryResponse(
-                    id=payment.id,
-                    stripe_payment_intent_id=payment.stripe_payment_intent_id,
-                    status=PaymentStatus(payment.status),
-                    amount_authorized=payment.amount_authorized,
-                    amount_captured=payment.amount_captured,
-                    amount_refunded=payment.amount_refunded,
-                    currency=payment.currency,
-                    refunds=[
-                        OrderRefundResponse(
-                            id=refund.id,
-                            stripe_refund_id=refund.stripe_refund_id,
-                            amount=refund.amount,
-                            reason=refund.reason,
-                            status=RefundStatus(refund.status),
-                            initiated_by_user_id=refund.initiated_by_user_id,
-                            created_at=refund.created_at,
-                        )
-                        for refund in refunds
-                    ],
-                )
-                if payment is not None
-                else None
-            ),
-        )
+        return await hydrate_order_detail(repo, order)
 
     @staticmethod
     def _to_order_summary(
@@ -1456,34 +1317,244 @@ class OrdersService:
         slot: FulfilmentSlotModel | None,
         item_count: int,
     ) -> OrderSummaryResponse:
-        return OrderSummaryResponse(
-            id=order.id,
-            order_number=order.order_number,
-            customer_id=order.customer_id,
-            slot_id=order.slot_id,
-            fulfilment_type=FulfilmentType(order.fulfilment_type),
-            status=OrderStatus(order.status),
-            subtotal_incl_vat=order.subtotal_incl_vat,
-            discount_amount=order.discount_amount,
-            delivery_fee_incl_vat=order.delivery_fee_incl_vat,
-            delivery_fee_vat=order.delivery_fee_vat,
-            deposit_total=order.deposit_total,
-            vat_total=order.vat_total,
-            total_amount=order.total_amount,
-            item_count=item_count,
-            version=order.version,
-            slot=(
-                OrderSlotSummaryResponse(
-                    id=slot.id,
-                    slot_type=FulfilmentType(slot.slot_type),
-                    slot_date=slot.slot_date,
-                    starts_at=slot.starts_at,
-                    ends_at=slot.ends_at,
-                    cutoff_at=slot.cutoff_at,
-                )
-                if slot is not None
-                else None
-            ),
-            created_at=order.created_at,
-            updated_at=order.updated_at,
+        return to_order_summary(order=order, slot=slot, item_count=item_count)
+
+
+async def record_order_transition_logs(
+    repo: OrdersRepository,
+    *,
+    order: OrderModel,
+    from_status: str,
+    to_status: str,
+    actor_user_id: UUID,
+    actor_role: str,
+    audit_action: str,
+    history_reason: str,
+    now: datetime,
+    ip_address: str | None,
+    request_id: str | None,
+    extra_after: dict[str, Any] | None = None,
+) -> None:
+    """Append immutable OrderStatusHistoryModel and AuditLogModel rows for a state transition."""
+    await repo.add_order_status_history(
+        OrderStatusHistoryModel(
+            id=uuid4(),
+            order_id=order.id,
+            from_status=from_status,
+            to_status=to_status,
+            changed_by_user_id=actor_user_id,
+            reason=history_reason,
+            created_at=now,
         )
+    )
+    after_state: dict[str, Any] = {
+        "status": to_status,
+        "version": order.version,
+        "reason": history_reason,
+    }
+    if extra_after:
+        after_state.update(extra_after)
+    await repo.add_audit_log(
+        AuditLogModel(
+            id=uuid4(),
+            actor_user_id=actor_user_id,
+            actor_role=actor_role,
+            action=audit_action,
+            entity_type="order",
+            entity_id=order.id,
+            before_state={"status": from_status},
+            after_state=after_state,
+            ip_address=ip_address,
+            request_id=request_id,
+            created_at=now,
+        )
+    )
+
+
+def to_slot_summary(slot: FulfilmentSlotModel | None) -> OrderSlotSummaryResponse | None:
+    """Serialize an optional FulfilmentSlotModel into OrderSlotSummaryResponse."""
+    if slot is None:
+        return None
+    return OrderSlotSummaryResponse(
+        id=slot.id,
+        slot_type=FulfilmentType(slot.slot_type),
+        slot_date=slot.slot_date,
+        starts_at=slot.starts_at,
+        ends_at=slot.ends_at,
+        cutoff_at=slot.cutoff_at,
+    )
+
+
+def to_order_summary(
+    *,
+    order: OrderModel,
+    slot: FulfilmentSlotModel | None,
+    item_count: int,
+) -> OrderSummaryResponse:
+    """Convert OrderModel, optional slot, and item count into OrderSummaryResponse."""
+    return OrderSummaryResponse(
+        id=order.id,
+        order_number=order.order_number,
+        customer_id=order.customer_id,
+        slot_id=order.slot_id,
+        fulfilment_type=FulfilmentType(order.fulfilment_type),
+        status=OrderStatus(order.status),
+        subtotal_incl_vat=order.subtotal_incl_vat,
+        discount_amount=order.discount_amount,
+        delivery_fee_incl_vat=order.delivery_fee_incl_vat,
+        delivery_fee_vat=order.delivery_fee_vat,
+        deposit_total=order.deposit_total,
+        vat_total=order.vat_total,
+        total_amount=order.total_amount,
+        item_count=item_count,
+        version=order.version,
+        slot=to_slot_summary(slot),
+        created_at=order.created_at,
+        updated_at=order.updated_at,
+    )
+
+
+async def hydrate_order_detail(
+    repo: OrdersRepository,
+    order: OrderModel,
+) -> OrderDetailResponse:
+    """Hydrate full OrderDetailResponse (items, substitutions, fulfilment, history, payment)."""
+    items = await repo.list_order_items(order.id)
+    substitutions = await repo.list_substitutions_for_order(order.id)
+    sub_by_item_id = {sub.order_item_id: sub for sub in substitutions}
+    slot = await repo.get_slot_by_id(order.slot_id)
+    history = await repo.list_order_status_history(order.id)
+    payment = await repo.get_payment_by_order_id(order.id)
+    refunds = await repo.list_refunds_for_order(order.id) if payment is not None else []
+
+    delivery_resp: DeliveryFulfilmentSnapshotResponse | None = None
+    collection_resp: CollectionFulfilmentSnapshotResponse | None = None
+    if order.fulfilment_type == FulfilmentType.DELIVERY.value:
+        delivery = await repo.get_delivery_fulfilment_by_order(order.id)
+        if delivery is not None:
+            attempts = await repo.list_delivery_attempts_for_order(order.id)
+            delivery_resp = DeliveryFulfilmentSnapshotResponse(
+                recipient_name=delivery.recipient_name,
+                phone=delivery.phone,
+                line_1=delivery.line_1,
+                line_2=delivery.line_2,
+                city=delivery.city,
+                county=delivery.county,
+                eircode=delivery.eircode,
+                delivery_notes=delivery.delivery_notes,
+                driver_name=delivery.driver_name,
+                status=DeliveryFulfilmentStatus(delivery.status),
+                pii_masked_at=delivery.pii_masked_at,
+                dispatched_at=delivery.dispatched_at,
+                delivered_at=delivery.delivered_at,
+                attempts=[
+                    DeliveryAttemptResponse(
+                        id=attempt.id,
+                        order_id=attempt.order_id,
+                        attempt_number=attempt.attempt_number,
+                        driver_name=attempt.driver_name,
+                        outcome=DeliveryAttemptOutcome(attempt.outcome),
+                        failure_reason=attempt.failure_reason,
+                        dispatched_by_user_id=attempt.dispatched_by_user_id,
+                        completed_by_user_id=attempt.completed_by_user_id,
+                        dispatched_at=attempt.dispatched_at,
+                        completed_at=attempt.completed_at,
+                    )
+                    for attempt in attempts
+                ],
+            )
+    else:
+        collection = await repo.get_collection_fulfilment_by_order(order.id)
+        if collection is not None:
+            collection_resp = CollectionFulfilmentSnapshotResponse(
+                pickup_code=collection.pickup_code,
+                status=CollectionFulfilmentStatus(collection.status),
+                ready_at=collection.ready_at,
+                collected_at=collection.collected_at,
+                verified_by_user_id=collection.verified_by_user_id,
+            )
+
+    summary = to_order_summary(order=order, slot=slot, item_count=len(items))
+    return OrderDetailResponse(
+        **summary.model_dump(),
+        promotion_id=order.promotion_id,
+        customer_notes=order.customer_notes,
+        items=[
+            OrderItemResponse(
+                id=item.id,
+                product_id=item.product_id,
+                product_name_snapshot=item.product_name_snapshot,
+                sku_snapshot=item.sku_snapshot,
+                tax_category_code_snapshot=item.tax_category_code_snapshot,
+                pricing_unit=PricingUnit(item.pricing_unit),
+                ordered_qty=item.ordered_qty,
+                picked_qty=item.picked_qty,
+                actual_weight_grams=item.actual_weight_grams,
+                unit_price_incl_vat=item.unit_price_incl_vat,
+                discount_allocated=item.discount_allocated,
+                vat_rate=item.vat_rate,
+                vat_amount=item.vat_amount,
+                deposit_amount=item.deposit_amount,
+                line_total=item.line_total,
+                substitution_pref=SubstitutionPreference(item.substitution_pref),
+                pick_status=PickStatus(item.pick_status),
+                substitution=(
+                    OrderSubstitutionResponse(
+                        id=sub.id,
+                        order_item_id=sub.order_item_id,
+                        original_product_id=sub.original_product_id,
+                        substitute_product_id=sub.substitute_product_id,
+                        substitute_name_snapshot=sub.substitute_name_snapshot,
+                        original_unit_price=sub.original_unit_price,
+                        substitute_unit_price=sub.substitute_unit_price,
+                        refund_delta_eur=sub.refund_delta_eur,
+                        picker_user_id=sub.picker_user_id,
+                        created_at=sub.created_at,
+                    )
+                    if (sub := sub_by_item_id.get(item.id)) is not None
+                    else None
+                ),
+            )
+            for item in items
+        ],
+        delivery_fulfilment=delivery_resp,
+        collection_fulfilment=collection_resp,
+        status_history=[
+            OrderStatusHistoryResponse(
+                id=entry.id,
+                from_status=(
+                    OrderStatus(entry.from_status) if entry.from_status is not None else None
+                ),
+                to_status=OrderStatus(entry.to_status),
+                changed_by_user_id=entry.changed_by_user_id,
+                reason=entry.reason,
+                created_at=entry.created_at,
+            )
+            for entry in history
+        ],
+        payment=(
+            OrderPaymentSummaryResponse(
+                id=payment.id,
+                stripe_payment_intent_id=payment.stripe_payment_intent_id,
+                status=PaymentStatus(payment.status),
+                amount_authorized=payment.amount_authorized,
+                amount_captured=payment.amount_captured,
+                amount_refunded=payment.amount_refunded,
+                currency=payment.currency,
+                refunds=[
+                    OrderRefundResponse(
+                        id=refund.id,
+                        stripe_refund_id=refund.stripe_refund_id,
+                        amount=refund.amount,
+                        reason=refund.reason,
+                        status=RefundStatus(refund.status),
+                        initiated_by_user_id=refund.initiated_by_user_id,
+                        created_at=refund.created_at,
+                    )
+                    for refund in refunds
+                ],
+            )
+            if payment is not None
+            else None
+        ),
+    )

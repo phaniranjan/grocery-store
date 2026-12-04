@@ -65,6 +65,14 @@ class DeliveryFulfilmentStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class DeliveryAttemptOutcome(StrEnum):
+    """Per-dispatch delivery attempt statuses mapped to delivery_attempts.outcome."""
+
+    OUT_FOR_DELIVERY = "OUT_FOR_DELIVERY"
+    DELIVERED = "DELIVERED"
+    FAILED = "FAILED"
+
+
 class CollectionFulfilmentStatus(StrEnum):
     """Click & Collect execution statuses mapped to collection_fulfilments.status."""
 
@@ -452,4 +460,60 @@ class SubstitutionRecordModel(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class DeliveryAttemptModel(Base):
+    """Append-only delivery dispatch/outcome attempt mapped to delivery_attempts."""
+
+    __tablename__ = "delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint("order_id", "attempt_number", name="uq_delivery_attempts_order_attempt"),
+        CheckConstraint("attempt_number > 0", name="attempt_number"),
+        CheckConstraint(
+            "outcome IN ('OUT_FOR_DELIVERY', 'DELIVERED', 'FAILED')",
+            name="outcome",
+        ),
+        Index("ix_delivery_attempts_order_id", "order_id", "attempt_number"),
+        Index(
+            "uq_delivery_attempts_active_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("outcome = 'OUT_FOR_DELIVERY'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    order_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    driver_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    outcome: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=DeliveryAttemptOutcome.OUT_FOR_DELIVERY.value,
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(300), nullable=True, default=None)
+    dispatched_by_user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    completed_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+        default=None,
+    )
+    dispatched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
     )
