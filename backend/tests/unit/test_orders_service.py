@@ -720,3 +720,95 @@ async def test_substitution_guards_respect_pref_inactive_same_product_and_stock(
             actor_user_id=staff_id,
             actor_role="PICKER_STAFF",
         )
+
+
+@pytest.mark.unit
+async def test_partial_pick_and_substitute_quantity_override_preserve_exact_refunds() -> None:
+    state = _OrdersMemoryState(datetime(2026, 12, 4, 10, 0, tzinfo=UTC))
+    _user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, item_a_id, item_b_id = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    # item_a: ordered 2 @ €5.00 = €10.00. Pick only 1 -> returns 1 to stock, refunds €5.00.
+    # item_b: ordered 1 @ €6.00. Sub with qty 2 of €2.50 = €5.00 -> €1.00 delta.
+    sub_multi_id = uuid4()
+    cat_id = next(iter(state.categories.keys()))
+    tax_id = next(iter(state.tax_categories.keys()))
+    state.products[sub_multi_id] = ProductModel(
+        id=sub_multi_id,
+        category_id=cat_id,
+        tax_category_id=tax_id,
+        sku="SMALL-COLA",
+        name="Single Cola Can",
+        slug="single-cola-can",
+        pricing_unit=PricingUnit.UNIT.value,
+        unit_display_label="each",
+        unit_price_incl_vat=Decimal("2.50"),
+        deposit_amount_eur=Decimal("0.00"),
+        is_active=True,
+    )
+    from app.modules.inventory.models import InventoryItemModel
+
+    state.inventory[sub_multi_id] = InventoryItemModel(
+        product_id=sub_multi_id,
+        on_hand_qty=Decimal("10.000"),
+        reserved_qty=Decimal("0.000"),
+        low_stock_threshold=Decimal("1.000"),
+        version=1,
+        updated_at=state.now,
+    )
+
+    before_a = state.inventory[prod_a_id].on_hand_qty
+    before_b = state.inventory[prod_b_id].on_hand_qty
+    staff_id = uuid4()
+    svc, gw = _build_service(state)
+
+    await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.PICKING),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    await svc.pick_order_item(
+        order_id,
+        item_a_id,
+        OrderItemPickRequest(action=OrderItemPickAction.PICKED, picked_qty=Decimal("1.000")),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    await svc.substitute_order_item(
+        order_id,
+        item_b_id,
+        OrderItemSubstituteRequest(
+            substitute_product_id=sub_multi_id,
+            substitute_qty=Decimal("2.000"),
+            reason="Multi-pack unavailable; swapped 2 singles",
+        ),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    packed = await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.PACKED),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+
+    assert state.inventory[prod_a_id].on_hand_qty == before_a + Decimal("1.000")
+    assert state.inventory[prod_b_id].on_hand_qty == before_b + Decimal("1.000")
+    assert state.inventory[sub_multi_id].on_hand_qty == Decimal("8.000")
+    by_id = {i.id: i for i in packed.items}
+    assert by_id[item_a_id].ordered_qty == Decimal("2.000")
+    assert by_id[item_a_id].picked_qty == Decimal("1.000")
+    assert by_id[item_a_id].line_total == Decimal("10.00")
+    assert by_id[item_b_id].ordered_qty == Decimal("1.000")
+    assert by_id[item_b_id].picked_qty == Decimal("2.000")
+    assert packed.payment is not None
+    assert packed.payment.amount_refunded == Decimal("6.00")
+    assert packed.payment.status == PaymentStatus.PARTIALLY_REFUNDED
+    assert gw.refunds_created[0]["amount_cents"] == 600

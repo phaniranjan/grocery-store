@@ -355,15 +355,52 @@ class OrdersService:
                 )
 
             if payload.action == OrderItemPickAction.PICKED:
+                ordered_qty = item.ordered_qty.quantize(_QTY_SCALE)
                 picked_qty = (
-                    item.ordered_qty if payload.picked_qty is None else payload.picked_qty
+                    ordered_qty if payload.picked_qty is None else payload.picked_qty
                 ).quantize(_QTY_SCALE)
-                expected_qty = item.ordered_qty.quantize(_QTY_SCALE)
-                if picked_qty != expected_qty:
+                if picked_qty <= _ZERO_QTY:
                     raise ValidationDomainError(
-                        "picked_qty must match ordered_qty when marking an item PICKED.",
+                        "picked_qty must be positive; use OUT_OF_STOCK when zero units remain.",
                         code="INVALID_PICK_QUANTITY",
                     )
+                if picked_qty > ordered_qty:
+                    raise ValidationDomainError(
+                        "picked_qty cannot exceed ordered_qty.",
+                        code="INVALID_PICK_QUANTITY",
+                    )
+                if (
+                    item.pricing_unit == PricingUnit.UNIT.value
+                    and picked_qty != picked_qty.quantize(_UNIT_SCALE)
+                ):
+                    raise ValidationDomainError(
+                        "picked_qty must be a whole integer for unit-priced products.",
+                        code="INVALID_PICK_QUANTITY",
+                    )
+
+                unpicked_qty = (ordered_qty - picked_qty).quantize(_QTY_SCALE)
+                if unpicked_qty > _ZERO_QTY:
+                    inventories = await repo.lock_inventory_items_ordered([item.product_id])
+                    reservations = await repo.get_stock_reservations_for_order(
+                        order.id, for_update=True
+                    )
+                    movements: list[InventoryMovementModel] = []
+                    self._release_or_return_product_reservation(
+                        product_id=item.product_id,
+                        qty_to_return=unpicked_qty,
+                        inventories=inventories,
+                        reservations=reservations,
+                        order=order,
+                        actor_user_id=actor_user_id,
+                        note=(
+                            f"Short-picked {item.sku_snapshot} "
+                            f"({picked_qty}/{ordered_qty}) for order {order.order_number}"
+                        ),
+                        now=now,
+                        movements_out=movements,
+                    )
+                    await repo.add_inventory_movements(movements)
+
                 item.pick_status = PickStatus.PICKED.value
                 item.picked_qty = picked_qty
                 item.actual_weight_grams = payload.actual_weight_grams
@@ -379,7 +416,9 @@ class OrdersService:
                         after_state={
                             "order_id": str(order.id),
                             "pick_status": PickStatus.PICKED.value,
+                            "ordered_qty": str(ordered_qty),
                             "picked_qty": str(picked_qty),
+                            "unpicked_returned_qty": str(unpicked_qty),
                             "actual_weight_grams": payload.actual_weight_grams,
                         },
                         ip_address=ip_address,
@@ -401,7 +440,7 @@ class OrdersService:
                 reservations = await repo.get_stock_reservations_for_order(
                     order.id, for_update=True
                 )
-                movements: list[InventoryMovementModel] = []
+                oos_movements: list[InventoryMovementModel] = []
                 returned_qty = item.ordered_qty.quantize(_QTY_SCALE)
                 self._release_or_return_product_reservation(
                     product_id=item.product_id,
@@ -415,9 +454,9 @@ class OrdersService:
                         f"for order {order.order_number}"
                     ),
                     now=now,
-                    movements_out=movements,
+                    movements_out=oos_movements,
                 )
-                await repo.add_inventory_movements(movements)
+                await repo.add_inventory_movements(oos_movements)
 
                 item.pick_status = PickStatus.OUT_OF_STOCK.value
                 item.picked_qty = _ZERO_QTY
@@ -503,9 +542,16 @@ class OrdersService:
                 )
 
             ordered_qty = item.ordered_qty.quantize(_QTY_SCALE)
-            if (
-                sub_product.pricing_unit == PricingUnit.UNIT.value
-                and ordered_qty != ordered_qty.quantize(_UNIT_SCALE)
+            sub_qty = (
+                ordered_qty if payload.substitute_qty is None else payload.substitute_qty
+            ).quantize(_QTY_SCALE)
+            if sub_qty <= _ZERO_QTY:
+                raise ValidationDomainError(
+                    "substitute_qty must be greater than zero.",
+                    code="INVALID_SUBSTITUTION_QUANTITY",
+                )
+            if sub_product.pricing_unit == PricingUnit.UNIT.value and sub_qty != sub_qty.quantize(
+                _UNIT_SCALE
             ):
                 raise ValidationDomainError(
                     "Cannot substitute a fractional weight quantity with a unit-priced product.",
@@ -521,14 +567,14 @@ class OrdersService:
                 if sub_inv is not None
                 else _ZERO_QTY
             )
-            if sub_inv is None or available < ordered_qty:
+            if sub_inv is None or available < sub_qty:
                 raise InsufficientStockError(
                     "Substitute product does not have sufficient available stock.",
                     details=[
                         {
                             "product_id": str(sub_product.id),
                             "sku": sub_product.sku,
-                            "requested_qty": str(ordered_qty),
+                            "requested_qty": str(sub_qty),
                             "available_qty": str(available),
                         }
                     ],
@@ -548,14 +594,14 @@ class OrdersService:
                 movements_out=movements,
             )
 
-            sub_inv.on_hand_qty = (sub_inv.on_hand_qty - ordered_qty).quantize(_QTY_SCALE)
+            sub_inv.on_hand_qty = (sub_inv.on_hand_qty - sub_qty).quantize(_QTY_SCALE)
             sub_inv.version = (sub_inv.version or 0) + 1
             sub_inv.updated_at = now
             movements.append(
                 InventoryMovementModel(
                     id=uuid4(),
                     product_id=sub_product.id,
-                    delta_qty=-ordered_qty,
+                    delta_qty=-sub_qty,
                     reason=InventoryMovementReason.ORDER_COMMIT.value,
                     reference_id=order.id,
                     note=f"Committed substitute {sub_product.sku} for order {order.order_number}",
@@ -571,9 +617,9 @@ class OrdersService:
             )
             if existing_sub_res is not None:
                 if existing_sub_res.status == StockReservationStatus.COMMITTED.value:
-                    existing_sub_res.qty = (existing_sub_res.qty + ordered_qty).quantize(_QTY_SCALE)
+                    existing_sub_res.qty = (existing_sub_res.qty + sub_qty).quantize(_QTY_SCALE)
                 else:
-                    existing_sub_res.qty = ordered_qty
+                    existing_sub_res.qty = sub_qty
                     existing_sub_res.status = StockReservationStatus.COMMITTED.value
             else:
                 await repo.add_stock_reservations(
@@ -582,7 +628,7 @@ class OrdersService:
                             id=uuid4(),
                             order_id=order.id,
                             product_id=sub_product.id,
-                            qty=ordered_qty,
+                            qty=sub_qty,
                             status=StockReservationStatus.COMMITTED.value,
                             expires_at=orig_res.expires_at if orig_res is not None else now,
                             created_at=now,
@@ -590,14 +636,14 @@ class OrdersService:
                     ]
                 )
 
-            sub_merchandise_gross = quantize_eur(sub_product.unit_price_incl_vat * ordered_qty)
-            sub_deposit = calculate_line_drs_deposit(sub_product.deposit_amount_eur, ordered_qty)
+            sub_merchandise_gross = quantize_eur(sub_product.unit_price_incl_vat * sub_qty)
+            sub_deposit = calculate_line_drs_deposit(sub_product.deposit_amount_eur, sub_qty)
             sub_gross_for_qty = quantize_eur(sub_merchandise_gross + sub_deposit)
             original_net_paid = quantize_eur(item.line_total)
             refund_delta_eur = max(ZERO_EUR, quantize_eur(original_net_paid - sub_gross_for_qty))
 
             item.pick_status = PickStatus.SUBSTITUTED.value
-            item.picked_qty = ordered_qty
+            item.picked_qty = sub_qty
             item.actual_weight_grams = None
 
             sub_record = SubstitutionRecordModel(
@@ -624,11 +670,15 @@ class OrdersService:
                     before_state={
                         "pick_status": PickStatus.PENDING.value,
                         "product_id": str(item.product_id),
+                        "ordered_qty": str(ordered_qty),
+                        "unit_price_incl_vat": f"{item.unit_price_incl_vat:.2f}",
                     },
                     after_state={
                         "order_id": str(order.id),
                         "pick_status": PickStatus.SUBSTITUTED.value,
                         "substitute_product_id": str(sub_product.id),
+                        "substitute_qty": str(sub_qty),
+                        "substitute_unit_price": f"{sub_product.unit_price_incl_vat:.2f}",
                         "refund_delta_eur": f"{refund_delta_eur:.2f}",
                         "reason": payload.reason,
                     },
@@ -866,8 +916,19 @@ class OrdersService:
             ),
             start=ZERO_EUR,
         )
+        partial_pick_refund = ZERO_EUR
+        for item in items:
+            if (
+                item.pick_status == PickStatus.PICKED.value
+                and item.picked_qty is not None
+                and item.picked_qty < item.ordered_qty
+            ):
+                fulfilled_line = quantize_eur(
+                    (item.line_total * item.picked_qty) / item.ordered_qty
+                )
+                partial_pick_refund += quantize_eur(item.line_total - fulfilled_line)
         sub_refund = sum((sub.refund_delta_eur for sub in substitutions), start=ZERO_EUR)
-        refund_amount = quantize_eur(out_of_stock_refund + sub_refund)
+        refund_amount = quantize_eur(out_of_stock_refund + partial_pick_refund + sub_refund)
 
         pending_refund: _PendingRefundTask | None = None
         if refund_amount > ZERO_EUR:

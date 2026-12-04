@@ -216,6 +216,21 @@ class AdminOrderStatusTransitionRequest(BaseModel):
         return _strip_optional_text(value)
 
 
+def _validate_optional_decimal_qty(value: object, *, field_name: str) -> Decimal | None:
+    if value is None:
+        return None
+    if isinstance(value, float):
+        raise ValueError(f"Binary float values are forbidden for {field_name}.")
+    if not isinstance(value, (Decimal, int, str)) or isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a Decimal, integer, or decimal string.")
+    dec = to_decimal(value)
+    if dec < _ZERO_QTY or dec > _MAX_QTY or dec != dec.quantize(_QTY_SCALE):
+        raise ValueError(
+            f"{field_name} must be non-negative and fit Numeric(10, 3) with at most 3 decimals."
+        )
+    return dec.quantize(_QTY_SCALE)
+
+
 class OrderItemPickRequest(BaseModel):
     """Picker item resolution request marking a line PICKED or OUT_OF_STOCK."""
 
@@ -226,25 +241,20 @@ class OrderItemPickRequest(BaseModel):
     @field_validator("picked_qty", mode="before")
     @classmethod
     def _validate_picked_qty(cls, value: object) -> Decimal | None:
-        if value is None:
-            return None
-        if isinstance(value, float):
-            raise ValueError("Binary float values are forbidden for picked_qty.")
-        if not isinstance(value, (Decimal, int, str)) or isinstance(value, bool):
-            raise ValueError("picked_qty must be a Decimal, integer, or decimal string.")
-        dec = to_decimal(value)
-        if dec < _ZERO_QTY or dec > _MAX_QTY or dec != dec.quantize(_QTY_SCALE):
-            raise ValueError(
-                "picked_qty must be non-negative and fit Numeric(10, 3) with at most 3 decimals."
-            )
-        return dec.quantize(_QTY_SCALE)
+        return _validate_optional_decimal_qty(value, field_name="picked_qty")
 
 
 class OrderItemSubstituteRequest(BaseModel):
     """Picker request substituting an unavailable ALLOW_SIMILAR line with another product."""
 
     substitute_product_id: UUID
+    substitute_qty: Decimal | None = None
     reason: str | None = Field(default=None, max_length=300)
+
+    @field_validator("substitute_qty", mode="before")
+    @classmethod
+    def _validate_substitute_qty(cls, value: object) -> Decimal | None:
+        return _validate_optional_decimal_qty(value, field_name="substitute_qty")
 
     @field_validator("reason", mode="before")
     @classmethod

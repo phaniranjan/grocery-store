@@ -2057,6 +2057,8 @@ export interface components {
              * Format: uuid
              */
             substitute_product_id: string;
+            /** Substitute Qty */
+            substitute_qty?: number | string | null;
         };
         /**
          * OrderListResponse

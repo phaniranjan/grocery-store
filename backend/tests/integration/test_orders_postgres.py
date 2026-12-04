@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -5,6 +7,11 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceUnavailableError,
+    InvalidOrderStateTransitionError,
+)
 from app.core.money import to_stripe_cents
 from app.core.security import PasswordHasher, UserRole
 from app.core.uow import SqlAlchemyUnitOfWork
@@ -21,11 +28,26 @@ from app.modules.orders.schemas import (
 )
 from app.modules.orders.service import OrdersService
 from app.modules.payments.models import PaymentStatus, RefundStatus
+from app.modules.payments.repository import SqlAlchemyPaymentWebhookRepository
 from app.modules.payments.service import PaymentLifecycleService
+from app.modules.payments.transitions import confirm_pending_order_payment
 from app.modules.slots.models import FulfilmentType
 from sqlalchemy import text
 
-from tests.integration.test_payments_postgres import _PostgresStripeGateway
+from tests.integration.test_payments_postgres import _PostgresStripeGateway, _run_alembic
+
+_WEBHOOK_SECRET = "whsec_pg_orders_secret_1234"
+
+
+@pytest.fixture
+async def orders_migrated_db() -> AsyncIterator[Settings]:
+    """Reset and upgrade PostgreSQL 16 schema cleanly for orders integration tests."""
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "head")
+    try:
+        yield Settings(stripe_webhook_secret=_WEBHOOK_SECRET)
+    finally:
+        _run_alembic("downgrade", "base")
 
 
 class _PostgresOrdersGateway(_PostgresStripeGateway):
@@ -42,8 +64,6 @@ class _PostgresOrdersGateway(_PostgresStripeGateway):
         idempotency_key: str,
     ) -> StripeRefundResult:
         if self.fail_refund_transient:
-            from app.core.exceptions import ExternalServiceUnavailableError
-
             raise ExternalServiceUnavailableError("Stripe 503 during refund")
         return await super().create_refund(
             payment_intent_id=payment_intent_id,
@@ -195,13 +215,60 @@ async def _seed_postgres_world(session: Any, now: datetime) -> dict[str, UUID]:
     }
 
 
+async def _checkout_and_confirm(
+    *,
+    session_factory: Any,
+    gw: _PostgresOrdersGateway,
+    cust_user_id: UUID,
+    slot_id: UUID,
+    addr_id: UUID,
+    now: datetime,
+    idem_key: str,
+    promo_code: str | None = None,
+) -> UUID:
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+        payment_gateway=gw,
+        now_fn=lambda: now,
+    )
+    resp = await checkout_svc.confirm_checkout(
+        cust_user_id,
+        CheckoutConfirmRequest(
+            fulfilment_type=FulfilmentType.DELIVERY,
+            slot_id=slot_id,
+            address_id=addr_id,
+            promo_code=promo_code,
+        ),
+        idempotency_key=idem_key,
+    )
+    gw.intents[resp.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=resp.payment_intent_id,
+        status="succeeded",
+        amount_cents=to_stripe_cents(resp.total_amount),
+        currency="EUR",
+        order_id_metadata=str(resp.order_id),
+    )
+    async with SqlAlchemyUnitOfWork(session_factory) as uow:
+        repo = SqlAlchemyPaymentWebhookRepository(uow.session)
+        await confirm_pending_order_payment(
+            repo,
+            order_id=resp.order_id,
+            payment_intent_id=resp.payment_intent_id,
+            now=now,
+            history_reason="PG test payment confirmed",
+            amount_captured_eur=resp.total_amount,
+        )
+        await uow.commit()
+    return resp.order_id
+
+
 @pytest.mark.integration
 async def test_postgres_orders_picking_substitution_and_recovery_refund(
-    migrated_db: Settings,
+    orders_migrated_db: Settings,
 ) -> None:
     from app.core.database import create_db_engine, create_session_factory
 
-    engine = create_db_engine(migrated_db)
+    engine = create_db_engine(orders_migrated_db)
     session_factory = create_session_factory(engine)
     now = datetime.now(UTC)
     gw = _PostgresOrdersGateway()
@@ -211,11 +278,6 @@ async def test_postgres_orders_picking_substitution_and_recovery_refund(
             ids = await _seed_postgres_world(uow.session, now)
             await uow.commit()
 
-        checkout_svc = CheckoutService(
-            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
-            payment_gateway=gw,
-            now_fn=lambda: now,
-        )
         orders_svc = OrdersService(
             uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
             payment_gateway=gw,
@@ -224,46 +286,22 @@ async def test_postgres_orders_picking_substitution_and_recovery_refund(
         payment_svc = PaymentLifecycleService(
             uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
             gateway=gw,
-            webhook_secret=migrated_db.stripe_webhook_secret or "",
+            webhook_secret=orders_migrated_db.stripe_webhook_secret or "",
             now_fn=lambda: now + timedelta(minutes=5),
         )
 
-        # 1. Confirm checkout & settle payment -> CONFIRMED
-        checkout_resp = await checkout_svc.confirm_checkout(
-            ids["cust_user_id"],
-            CheckoutConfirmRequest(
-                fulfilment_type=FulfilmentType.DELIVERY,
-                slot_id=ids["slot_id"],
-                address_id=ids["addr_id"],
-            ),
-            idempotency_key="pg-orders-k1",
+        order_id = await _checkout_and_confirm(
+            session_factory=session_factory,
+            gw=gw,
+            cust_user_id=ids["cust_user_id"],
+            slot_id=ids["slot_id"],
+            addr_id=ids["addr_id"],
+            now=now,
+            idem_key="pg-orders-k1",
         )
-        async with SqlAlchemyUnitOfWork(session_factory) as uow:
-            # Confirm via payment_intent succeeded path using stored intent
-            gw.intents[checkout_resp.payment_intent_id] = StripePaymentIntentSnapshot(
-                payment_intent_id=checkout_resp.payment_intent_id,
-                status="succeeded",
-                amount_cents=to_stripe_cents(checkout_resp.total_amount),
-                currency="EUR",
-                order_id_metadata=str(checkout_resp.order_id),
-            )
-            from app.modules.payments.repository import SqlAlchemyPaymentWebhookRepository
-            from app.modules.payments.transitions import confirm_pending_order_payment
 
-            repo = SqlAlchemyPaymentWebhookRepository(uow.session)
-            await confirm_pending_order_payment(
-                repo,
-                order_id=checkout_resp.order_id,
-                payment_intent_id=checkout_resp.payment_intent_id,
-                now=now,
-                history_reason="PG test payment confirmed",
-                amount_captured_eur=checkout_resp.total_amount,
-            )
-            await uow.commit()
-
-        # 2. Transition CONFIRMED -> PICKING
         detail = await orders_svc.transition_order_status(
-            checkout_resp.order_id,
+            order_id,
             AdminOrderStatusTransitionRequest(to_status=OrderStatus.PICKING),
             actor_user_id=ids["picker_user_id"],
             actor_role=UserRole.PICKER_STAFF.value,
@@ -273,27 +311,26 @@ async def test_postgres_orders_picking_substitution_and_recovery_refund(
         item_a = by_prod[ids["prod_a_id"]]
         item_b = by_prod[ids["prod_b_id"]]
 
-        # 3. Substitute Milk (2 x 5.00 = 10.00) with Oat Milk (2 x 3.50 = 7.00 -> €3.00 delta)
-        #    and mark Sourdough (2 x 4.00 = 8.00) OUT_OF_STOCK
+        # Substitute Milk (2 x 5.00 = 10.00) with Oat Milk (2 x 3.50 = 7.00 -> €3.00 delta)
+        # and short-pick Sourdough (ordered 2 @ 4.00 = 8.00, picked 1 -> €4.00 pro-rata refund)
         await orders_svc.substitute_order_item(
-            checkout_resp.order_id,
+            order_id,
             item_a.id,
             OrderItemSubstituteRequest(substitute_product_id=ids["prod_sub_id"]),
             actor_user_id=ids["picker_user_id"],
             actor_role=UserRole.PICKER_STAFF.value,
         )
         await orders_svc.pick_order_item(
-            checkout_resp.order_id,
+            order_id,
             item_b.id,
-            OrderItemPickRequest(action=OrderItemPickAction.OUT_OF_STOCK),
+            OrderItemPickRequest(action=OrderItemPickAction.PICKED, picked_qty=Decimal("1.000")),
             actor_user_id=ids["picker_user_id"],
             actor_role=UserRole.PICKER_STAFF.value,
         )
 
-        # 4. Pack while Stripe refund transiently fails -> PACKED with PENDING refund, then recover!
         gw.fail_refund_transient = True
         packed = await orders_svc.transition_order_status(
-            checkout_resp.order_id,
+            order_id,
             AdminOrderStatusTransitionRequest(to_status=OrderStatus.PACKED),
             actor_user_id=ids["picker_user_id"],
             actor_role=UserRole.PICKER_STAFF.value,
@@ -301,18 +338,17 @@ async def test_postgres_orders_picking_substitution_and_recovery_refund(
         assert packed.status == OrderStatus.PACKED
         assert packed.payment is not None
         assert packed.payment.refunds[0].status == RefundStatus.PENDING
-        assert packed.payment.refunds[0].amount == Decimal("11.00")
+        assert packed.payment.refunds[0].amount == Decimal("7.00")
 
         gw.fail_refund_transient = False
         recovery = await payment_svc.recover_stale_payments()
         assert recovery.reconciled_pending_refunds == 1
 
-        final_detail = await orders_svc.get_admin_order_detail(checkout_resp.order_id)
+        final_detail = await orders_svc.get_admin_order_detail(order_id)
         assert final_detail.payment is not None
         assert final_detail.payment.status == PaymentStatus.PARTIALLY_REFUNDED
         assert final_detail.payment.refunds[0].status == RefundStatus.SUCCEEDED
 
-        # Verify Postgres inventory_items, stock_reservations, and substitution_records
         async with SqlAlchemyUnitOfWork(session_factory) as uow:
             inv_rows = (
                 await uow.session.execute(
@@ -321,30 +357,39 @@ async def test_postgres_orders_picking_substitution_and_recovery_refund(
             ).all()
             inv_map = {row[0]: (row[1], row[2]) for row in inv_rows}
             assert inv_map[ids["prod_a_id"]] == (Decimal("20.000"), Decimal("0.000"))
-            assert inv_map[ids["prod_b_id"]] == (Decimal("20.000"), Decimal("0.000"))
+            assert inv_map[ids["prod_b_id"]] == (Decimal("19.000"), Decimal("0.000"))
             assert inv_map[ids["prod_sub_id"]] == (Decimal("18.000"), Decimal("0.000"))
 
             res_rows = (
                 await uow.session.execute(
-                    text("SELECT product_id, status FROM stock_reservations WHERE order_id = :oid"),
-                    {"oid": checkout_resp.order_id},
+                    text(
+                        "SELECT product_id, status, qty "
+                        "FROM stock_reservations WHERE order_id = :oid"
+                    ),
+                    {"oid": order_id},
                 )
             ).all()
-            res_map = {row[0]: row[1] for row in res_rows}
-            assert res_map[ids["prod_a_id"]] == StockReservationStatus.RELEASED.value
-            assert res_map[ids["prod_b_id"]] == StockReservationStatus.RELEASED.value
-            assert res_map[ids["prod_sub_id"]] == StockReservationStatus.COMMITTED.value
+            res_map = {row[0]: (row[1], row[2]) for row in res_rows}
+            assert res_map[ids["prod_a_id"]][0] == StockReservationStatus.RELEASED.value
+            assert res_map[ids["prod_b_id"]] == (
+                StockReservationStatus.COMMITTED.value,
+                Decimal("1.000"),
+            )
+            assert res_map[ids["prod_sub_id"]] == (
+                StockReservationStatus.COMMITTED.value,
+                Decimal("2.000"),
+            )
     finally:
         await engine.dispose()
 
 
 @pytest.mark.integration
-async def test_postgres_customer_self_cancel_releases_slot_stock_and_promo_redemption(
-    migrated_db: Settings,
+async def test_postgres_customer_self_cancel_and_concurrent_picking_invariants(
+    orders_migrated_db: Settings,
 ) -> None:
     from app.core.database import create_db_engine, create_session_factory
 
-    engine = create_db_engine(migrated_db)
+    engine = create_db_engine(orders_migrated_db)
     session_factory = create_session_factory(engine)
     now = datetime.now(UTC)
     gw = _PostgresOrdersGateway()
@@ -354,52 +399,131 @@ async def test_postgres_customer_self_cancel_releases_slot_stock_and_promo_redem
             ids = await _seed_postgres_world(uow.session, now)
             await uow.commit()
 
-        checkout_svc = CheckoutService(
-            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
-            payment_gateway=gw,
-            now_fn=lambda: now,
-        )
         orders_svc = OrdersService(
             uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
             payment_gateway=gw,
             now_fn=lambda: now,
         )
 
-        checkout_resp = await checkout_svc.confirm_checkout(
-            ids["cust_user_id"],
-            CheckoutConfirmRequest(
-                fulfilment_type=FulfilmentType.DELIVERY,
-                slot_id=ids["slot_id"],
-                address_id=ids["addr_id"],
-                promo_code="PGPROMO",
-            ),
-            idempotency_key="pg-cancel-k1",
+        # Scenario 1: Concurrent pick/substitute on the same item must serialize cleanly
+        order_id_1 = await _checkout_and_confirm(
+            session_factory=session_factory,
+            gw=gw,
+            cust_user_id=ids["cust_user_id"],
+            slot_id=ids["slot_id"],
+            addr_id=ids["addr_id"],
+            now=now,
+            idem_key="pg-concurrent-k1",
+            promo_code="PGPROMO",
         )
-        async with SqlAlchemyUnitOfWork(session_factory) as uow:
-            from app.modules.payments.repository import SqlAlchemyPaymentWebhookRepository
-            from app.modules.payments.transitions import confirm_pending_order_payment
+        detail_1 = await orders_svc.transition_order_status(
+            order_id_1,
+            AdminOrderStatusTransitionRequest(to_status=OrderStatus.PICKING),
+            actor_user_id=ids["picker_user_id"],
+            actor_role=UserRole.PICKER_STAFF.value,
+        )
+        by_prod_1 = {item.product_id: item for item in detail_1.items}
+        target_item_id = by_prod_1[ids["prod_a_id"]].id
 
-            repo = SqlAlchemyPaymentWebhookRepository(uow.session)
-            await confirm_pending_order_payment(
-                repo,
-                order_id=checkout_resp.order_id,
-                payment_intent_id=checkout_resp.payment_intent_id,
-                now=now,
-                history_reason="PG test payment confirmed",
-                amount_captured_eur=checkout_resp.total_amount,
+        pick_task = orders_svc.pick_order_item(
+            order_id_1,
+            target_item_id,
+            OrderItemPickRequest(action=OrderItemPickAction.OUT_OF_STOCK),
+            actor_user_id=ids["picker_user_id"],
+            actor_role=UserRole.PICKER_STAFF.value,
+        )
+        sub_task = orders_svc.substitute_order_item(
+            order_id_1,
+            target_item_id,
+            OrderItemSubstituteRequest(substitute_product_id=ids["prod_sub_id"]),
+            actor_user_id=ids["picker_user_id"],
+            actor_role=UserRole.PICKER_STAFF.value,
+        )
+        results = await asyncio.gather(pick_task, sub_task, return_exceptions=True)
+        successes = [r for r in results if not isinstance(r, BaseException)]
+        failures = [r for r in results if isinstance(r, BaseException)]
+        assert len(successes) == 1
+        assert len(failures) == 1
+        assert isinstance(failures[0], ConflictError)
+        assert failures[0].code == "ORDER_ITEM_ALREADY_RESOLVED"
+
+        # Now store cancels order_id_1 -> must restore ALL committed stock exactly once & free promo
+        cancelled_1 = await orders_svc.transition_order_status(
+            order_id_1,
+            AdminOrderStatusTransitionRequest(to_status=OrderStatus.CANCELLED),
+            actor_user_id=ids["picker_user_id"],
+            actor_role=UserRole.STORE_MANAGER.value,
+        )
+        assert cancelled_1.status == OrderStatus.CANCELLED
+        assert cancelled_1.payment is not None
+        assert cancelled_1.payment.status == PaymentStatus.REFUNDED
+
+        # Scenario 2: Re-seed cart & test concurrent CONFIRMED->PICKING vs customer self-cancel
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(
+                text(
+                    "INSERT INTO cart_items (id, cart_id, product_id, quantity, substitution_pref) "
+                    "SELECT gen_random_uuid(), c.id, :pa, 2.000, 'ALLOW_SIMILAR' "
+                    "FROM carts c WHERE c.customer_id = :cid "
+                    "UNION ALL "
+                    "SELECT gen_random_uuid(), c.id, :pb, 2.000, 'ALLOW_SIMILAR' "
+                    "FROM carts c WHERE c.customer_id = :cid"
+                ),
+                {"pa": ids["prod_a_id"], "pb": ids["prod_b_id"], "cid": ids["profile_id"]},
             )
             await uow.commit()
 
-        cancelled = await orders_svc.cancel_customer_order(
-            ids["cust_user_id"],
-            checkout_resp.order_id,
-            CustomerOrderCancelRequest(reason="Need earlier slot"),
+        order_id_2 = await _checkout_and_confirm(
+            session_factory=session_factory,
+            gw=gw,
+            cust_user_id=ids["cust_user_id"],
+            slot_id=ids["slot_id"],
+            addr_id=ids["addr_id"],
+            now=now,
+            idem_key="pg-concurrent-k2",
+            promo_code="PGPROMO",
         )
-        assert cancelled.status == OrderStatus.CANCELLED
-        assert cancelled.payment is not None
-        assert cancelled.payment.status == PaymentStatus.REFUNDED
+        race_results = await asyncio.gather(
+            orders_svc.cancel_customer_order(
+                ids["cust_user_id"],
+                order_id_2,
+                CustomerOrderCancelRequest(reason="Concurrent cancel"),
+            ),
+            orders_svc.transition_order_status(
+                order_id_2,
+                AdminOrderStatusTransitionRequest(to_status=OrderStatus.PICKING),
+                actor_user_id=ids["picker_user_id"],
+                actor_role=UserRole.PICKER_STAFF.value,
+            ),
+            return_exceptions=True,
+        )
+        race_ok = [r for r in race_results if not isinstance(r, BaseException)]
+        race_err = [r for r in race_results if isinstance(r, BaseException)]
+        assert len(race_ok) == 1
+        assert len(race_err) == 1
+        assert isinstance(race_err[0], InvalidOrderStateTransitionError)
+
+        # Clean up second order if picker won the race, then verify inventory & promo invariants
+        post_race = await orders_svc.get_admin_order_detail(order_id_2)
+        if post_race.status == OrderStatus.PICKING:
+            await orders_svc.transition_order_status(
+                order_id_2,
+                AdminOrderStatusTransitionRequest(to_status=OrderStatus.CANCELLED),
+                actor_user_id=ids["picker_user_id"],
+                actor_role=UserRole.STORE_MANAGER.value,
+            )
 
         async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            inv_rows = (
+                await uow.session.execute(
+                    text("SELECT product_id, on_hand_qty, reserved_qty FROM inventory_items")
+                )
+            ).all()
+            inv_map = {row[0]: (row[1], row[2]) for row in inv_rows}
+            assert inv_map[ids["prod_a_id"]] == (Decimal("20.000"), Decimal("0.000"))
+            assert inv_map[ids["prod_b_id"]] == (Decimal("20.000"), Decimal("0.000"))
+            assert inv_map[ids["prod_sub_id"]] == (Decimal("20.000"), Decimal("0.000"))
+
             slot_reserved = await uow.session.scalar(
                 text("SELECT reserved_count FROM fulfilment_slots WHERE id = :sid"),
                 {"sid": ids["slot_id"]},
@@ -409,8 +533,7 @@ async def test_postgres_customer_self_cancel_releases_slot_stock_and_promo_redem
                 {"pid": ids["promo_id"]},
             )
             redemption_count = await uow.session.scalar(
-                text("SELECT count(*) FROM promotion_redemptions WHERE order_id = :oid"),
-                {"oid": checkout_resp.order_id},
+                text("SELECT count(*) FROM promotion_redemptions"),
             )
             assert slot_reserved == 0
             assert promo_uses == 0
