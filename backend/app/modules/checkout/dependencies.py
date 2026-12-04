@@ -1,4 +1,6 @@
-from fastapi import Request
+from typing import Annotated
+
+from fastapi import Depends, Request
 
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.checkout.gateway import DeferredPaymentGateway, PaymentInitiationGateway
@@ -11,10 +13,12 @@ def get_payment_gateway(request: Request) -> PaymentInitiationGateway:
     return DeferredPaymentGateway(app_env=settings.app_env)
 
 
-def get_checkout_service(request: Request) -> CheckoutService:
+def get_checkout_service(
+    request: Request,
+    gateway: Annotated[PaymentInitiationGateway, Depends(get_payment_gateway)],
+) -> CheckoutService:
     """Build CheckoutService backed by SqlAlchemyUnitOfWork and PaymentInitiationGateway."""
     session_factory = request.app.state.session_factory
-    gateway = get_payment_gateway(request)
     return CheckoutService(
         uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
         payment_gateway=gateway,
