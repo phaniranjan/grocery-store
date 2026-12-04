@@ -522,6 +522,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/checkout/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently create a PENDING_PAYMENT order, acquire slot/stock holds in global lock order, and initiate a pending payment intent */
+        post: operations["confirm_checkout_api_v1_checkout_confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/checkout/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate tax confirmation, cart, Eircode, slot, promo, and quote authoritative totals */
+        post: operations["preview_checkout_api_v1_checkout_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/customers/me": {
         parameters: {
             query?: never;
@@ -1154,6 +1188,196 @@ export interface components {
             sort_order?: number | null;
         };
         /**
+         * CheckoutConfirmRequest
+         * @description Customer request payload to create a PENDING_PAYMENT order and lock holds.
+         */
+        CheckoutConfirmRequest: {
+            /** Address Id */
+            address_id?: string | null;
+            /** Customer Notes */
+            customer_notes?: string | null;
+            fulfilment_type: components["schemas"]["FulfilmentType"];
+            /** Promo Code */
+            promo_code?: string | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+        };
+        /**
+         * CheckoutConfirmResponse
+         * @description Confirmed Phase A/B/C checkout output returning persisted order and payment intent.
+         */
+        CheckoutConfirmResponse: {
+            /** Address Id */
+            address_id?: string | null;
+            /** Client Secret */
+            client_secret: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Delivery Fee Incl Vat */
+            delivery_fee_incl_vat: string;
+            /** Delivery Fee Vat */
+            delivery_fee_vat: string;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Discount Amount */
+            discount_amount: string;
+            fulfilment_type: components["schemas"]["FulfilmentType"];
+            /** Normalized Eircode */
+            normalized_eircode?: string | null;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number: string;
+            /** Payment Intent Id */
+            payment_intent_id: string;
+            payment_status: components["schemas"]["PaymentStatus"];
+            /** Pickup Code */
+            pickup_code?: string | null;
+            /** Promo Code */
+            promo_code?: string | null;
+            /**
+             * Reservation Expires At
+             * Format: date-time
+             */
+            reservation_expires_at: string;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+            status: components["schemas"]["OrderStatus"];
+            /** Subtotal Incl Vat */
+            subtotal_incl_vat: string;
+            /** Total Amount */
+            total_amount: string;
+            /** Vat Total */
+            vat_total: string;
+        };
+        /**
+         * CheckoutLinePreviewResponse
+         * @description Priced checkout line summary including VAT extraction, promo split, and DRS deposit.
+         */
+        CheckoutLinePreviewResponse: {
+            /** Deposit Amount */
+            deposit_amount: string;
+            /** Discount Allocated */
+            discount_allocated: string;
+            /** Discounted Merchandise Incl Vat */
+            discounted_merchandise_incl_vat: string;
+            /** Line Total */
+            line_total: string;
+            /** Merchandise Gross Incl Vat */
+            merchandise_gross_incl_vat: string;
+            /** Name */
+            name: string;
+            /** Ordered Qty */
+            ordered_qty: string;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Sku */
+            sku: string;
+            substitution_pref: components["schemas"]["SubstitutionPreference"];
+            /** Unit Deposit Eur */
+            unit_deposit_eur: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /** Unit Price Incl Vat */
+            unit_price_incl_vat: string;
+            /** Vat Amount */
+            vat_amount: string;
+            /** Vat Rate */
+            vat_rate: string;
+        };
+        /**
+         * CheckoutPreviewRequest
+         * @description Customer request payload to validate checkout preconditions and quote totals.
+         */
+        CheckoutPreviewRequest: {
+            /** Address Id */
+            address_id?: string | null;
+            /** Customer Notes */
+            customer_notes?: string | null;
+            fulfilment_type: components["schemas"]["FulfilmentType"];
+            /** Promo Code */
+            promo_code?: string | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+        };
+        /**
+         * CheckoutPreviewResponse
+         * @description Authoritative checkout preview calculated from live catalogue, tax, promo, and slot rules.
+         */
+        CheckoutPreviewResponse: {
+            /** Address Id */
+            address_id?: string | null;
+            /** Delivery Fee Incl Vat */
+            delivery_fee_incl_vat: string;
+            /** Delivery Fee Vat */
+            delivery_fee_vat: string;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Discount Amount */
+            discount_amount: string;
+            /** Free Delivery Applied */
+            free_delivery_applied: boolean;
+            fulfilment_type: components["schemas"]["FulfilmentType"];
+            /** Items */
+            items: components["schemas"]["CheckoutLinePreviewResponse"][];
+            /** Meets Min Order */
+            meets_min_order: boolean;
+            /** Min Order Eur */
+            min_order_eur: string;
+            /** Normalized Eircode */
+            normalized_eircode?: string | null;
+            /** Promo Code */
+            promo_code?: string | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+            /** Subtotal Incl Vat */
+            subtotal_incl_vat: string;
+            /** Tax Config Confirmed */
+            tax_config_confirmed: boolean;
+            /** Total Amount */
+            total_amount: string;
+            /** Vat Buckets */
+            vat_buckets: components["schemas"]["CheckoutVatBucketResponse"][];
+            /** Vat Total */
+            vat_total: string;
+        };
+        /**
+         * CheckoutVatBucketResponse
+         * @description Extracted VAT breakdown grouped by configured VAT rate.
+         */
+        CheckoutVatBucketResponse: {
+            /** Merchandise Gross Incl Vat */
+            merchandise_gross_incl_vat: string;
+            /** Merchandise Net Excl Vat */
+            merchandise_net_excl_vat: string;
+            /** Merchandise Vat Amount */
+            merchandise_vat_amount: string;
+            /** Vat Rate */
+            vat_rate: string;
+        };
+        /**
          * CreateCustomerAddressRequest
          * @description Payload to add a new saved delivery address for the authenticated customer.
          */
@@ -1468,6 +1692,12 @@ export interface components {
             refresh_token?: string | null;
         };
         /**
+         * OrderStatus
+         * @description Order aggregate finite-state-machine statuses mapped to orders.status.
+         * @enum {string}
+         */
+        OrderStatus: "PENDING_PAYMENT" | "CONFIRMED" | "PICKING" | "PACKED" | "OUT_FOR_DELIVERY" | "DELIVERED" | "READY_FOR_COLLECTION" | "COLLECTED" | "CANCELLED" | "PARTIALLY_REFUNDED";
+        /**
          * PasswordResetConfirmRequest
          * @description Single-use password-reset confirmation payload.
          */
@@ -1496,6 +1726,12 @@ export interface components {
             /** Message */
             message: string;
         };
+        /**
+         * PaymentStatus
+         * @description Payment lifecycle statuses mapped to payments.status.
+         * @enum {string}
+         */
+        PaymentStatus: "REQUIRES_PAYMENT" | "AUTHORIZED" | "SUCCEEDED" | "FAILED" | "CANCELLED" | "PARTIALLY_REFUNDED" | "REFUNDED";
         /**
          * PricingUnit
          * @description Supported grocery pricing units (fixed pre-packed unit or estimated weight per kg).
@@ -3429,6 +3665,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CategoryTreeNodeResponse"][];
+                };
+            };
+        };
+    };
+    confirm_checkout_api_v1_checkout_confirm_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckoutConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckoutConfirmResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_checkout_api_v1_checkout_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckoutPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckoutPreviewResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
