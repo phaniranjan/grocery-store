@@ -1,0 +1,247 @@
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from app.config import Settings
+from app.core.exceptions import ExternalServiceUnavailableError, ValidationDomainError
+from app.core.money import to_stripe_cents
+from app.core.uow import SqlAlchemyUnitOfWork
+from app.modules.checkout.gateway import StripePaymentIntentSnapshot, StripeRefundResult
+from app.modules.checkout.schemas import CheckoutConfirmRequest
+from app.modules.checkout.service import CheckoutService
+from app.modules.payments.models import PaymentStatus, RefundStatus
+from app.modules.payments.refund_service import AdminRefundService
+from app.modules.payments.repository import SqlAlchemyPaymentWebhookRepository
+from app.modules.payments.schemas import AdminManualRefundRequest
+from app.modules.payments.service import PaymentLifecycleService
+from app.modules.payments.transitions import confirm_pending_order_payment
+from app.modules.slots.models import FulfilmentType
+from sqlalchemy import text
+
+from tests.integration.test_orders_postgres import _PostgresOrdersGateway, _seed_postgres_world
+from tests.integration.test_payments_postgres import _run_alembic
+
+
+class _ConcurrentPostgresRefundGateway(_PostgresOrdersGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.slow_delay_seconds = 0.0
+        self.fail_uncertain_once = False
+        self.recorded_refund_keys: list[str] = []
+
+    async def create_refund(
+        self,
+        *,
+        payment_intent_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> StripeRefundResult:
+        if self.slow_delay_seconds > 0:
+            await asyncio.sleep(self.slow_delay_seconds)
+        if self.fail_uncertain_once:
+            self.fail_uncertain_once = False
+            raise ExternalServiceUnavailableError("Simulated Stripe timeout")
+        self.recorded_refund_keys.append(idempotency_key)
+        return await super().create_refund(
+            payment_intent_id=payment_intent_id,
+            amount_cents=amount_cents,
+            reason=reason,
+            idempotency_key=idempotency_key,
+        )
+
+
+@pytest.fixture
+async def admin_refund_migrated_db() -> AsyncIterator[Settings]:
+    """Reset and upgrade PostgreSQL 16 schema cleanly for admin refund integration tests."""
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "head")
+    try:
+        yield Settings(stripe_webhook_secret="whsec_pg_admin_refund_secret")
+    finally:
+        _run_alembic("downgrade", "base")
+
+
+@pytest.mark.integration
+async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery(
+    admin_refund_migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine, create_session_factory
+
+    engine = create_db_engine(admin_refund_migrated_db)
+    session_factory = create_session_factory(engine)
+    now = datetime.now(UTC)
+    gw = _ConcurrentPostgresRefundGateway()
+
+    try:
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ids = await _seed_postgres_world(uow.session, now)
+            await uow.commit()
+
+        checkout_svc = CheckoutService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            payment_gateway=gw,
+            now_fn=lambda: now,
+        )
+        confirm = await checkout_svc.confirm_checkout(
+            user_id=ids["cust_user_id"],
+            payload=CheckoutConfirmRequest(
+                fulfilment_type=FulfilmentType.DELIVERY,
+                slot_id=ids["slot_id"],
+                address_id=ids["addr_id"],
+            ),
+            idempotency_key=f"checkout-refund-{uuid4()}",
+        )
+        order_id = confirm.order_id
+        pi_id = confirm.payment_intent_id
+
+        # Mark payment succeeded (exact captured 50.00 EUR for AC-06 verification)
+        gw.intents[pi_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi_id,
+            status="succeeded",
+            amount_cents=to_stripe_cents(confirm.total_amount),
+            currency="EUR",
+            order_id_metadata=str(order_id),
+        )
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyPaymentWebhookRepository(uow.session)
+            await confirm_pending_order_payment(
+                repo,
+                order_id=order_id,
+                payment_intent_id=pi_id,
+                now=now,
+                history_reason="PG admin refund payment confirmed",
+                amount_captured_eur=confirm.total_amount,
+            )
+            await uow.session.execute(
+                text(
+                    "UPDATE payments SET amount_authorized = 50.00, amount_captured = 50.00 "
+                    "WHERE order_id = :oid"
+                ),
+                {"oid": order_id},
+            )
+            await uow.commit()
+
+        svc = AdminRefundService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            payment_gateway=gw,
+            now_fn=lambda: now,
+        )
+
+        # 1. Issue €30.00 initial refund -> amount_refunded = 30.00
+        first = await svc.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("30.00"), reason="Missing crate"),
+            idempotency_key="mgr-refund-30",
+            actor_user_id=ids["picker_user_id"],
+            actor_role="STORE_MANAGER",
+        )
+        assert first.amount_refunded == Decimal("30.00")
+        assert first.payment_status == PaymentStatus.PARTIALLY_REFUNDED
+
+        # 2. AC-06 concurrent race: two simultaneous €15.00 manual refunds against €20.00 remaining
+        gw.slow_delay_seconds = 0.08
+        r1, r2 = await asyncio.gather(
+            svc.issue_manual_refund(
+                order_id=order_id,
+                payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Concurrent A"),
+                idempotency_key="mgr-race-1",
+                actor_user_id=ids["picker_user_id"],
+                actor_role="STORE_MANAGER",
+            ),
+            svc.issue_manual_refund(
+                order_id=order_id,
+                payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Concurrent B"),
+                idempotency_key="mgr-race-2",
+                actor_user_id=ids["picker_user_id"],
+                actor_role="STORE_MANAGER",
+            ),
+            return_exceptions=True,
+        )
+        gw.slow_delay_seconds = 0.0
+
+        successes = [r for r in (r1, r2) if not isinstance(r, BaseException)]
+        failures = [r for r in (r1, r2) if isinstance(r, BaseException)]
+        assert len(successes) == 1
+        assert len(failures) == 1
+        assert isinstance(failures[0], ValidationDomainError)
+        assert failures[0].code == "REFUND_EXCEEDS_CAPTURED_AMOUNT"
+        winner = successes[0]
+        assert winner.amount_refunded == Decimal("45.00")
+        assert winner.remaining_refundable_amount == Decimal("5.00")
+
+        # Winning key idempotent replay returns cached result with no duplicate Stripe call
+        calls_before_replay = len(gw.recorded_refund_keys)
+        replay = await svc.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason=winner.reason),
+            idempotency_key=("mgr-race-1" if winner.reason == "Concurrent A" else "mgr-race-2"),
+            actor_user_id=ids["picker_user_id"],
+            actor_role="STORE_MANAGER",
+        )
+        assert replay.refund_id == winner.refund_id
+        assert len(gw.recorded_refund_keys) == calls_before_replay
+
+        # 3. Final €5.00 refund after a Stripe timeout: 503 releases lease, recovery finishes it,
+        #    and retrying same Idempotency-Key returns the reconciled REFUNDED payment state.
+        gw.fail_uncertain_once = True
+        with pytest.raises(ExternalServiceUnavailableError) as uncertain:
+            await svc.issue_manual_refund(
+                order_id=order_id,
+                payload=AdminManualRefundRequest(amount=None, reason="Final 5 EUR recovery"),
+                idempotency_key="mgr-final-5",
+                actor_user_id=ids["picker_user_id"],
+                actor_role="ADMIN",
+            )
+        assert uncertain.value.code == "REFUND_STATUS_UNCERTAIN"
+
+        lifecycle = PaymentLifecycleService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            gateway=gw,
+            webhook_secret=admin_refund_migrated_db.stripe_webhook_secret,
+            now_fn=lambda: now + timedelta(minutes=2),
+        )
+        recovery_summary = await lifecycle.recover_stale_payments()
+        assert recovery_summary.reconciled_pending_refunds == 1
+
+        final_replay = await svc.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=None, reason="Final 5 EUR recovery"),
+            idempotency_key="mgr-final-5",
+            actor_user_id=ids["picker_user_id"],
+            actor_role="ADMIN",
+        )
+        assert final_replay.status == RefundStatus.SUCCEEDED
+        assert final_replay.payment_status == PaymentStatus.REFUNDED
+        assert final_replay.amount_refunded == Decimal("50.00")
+        assert final_replay.remaining_refundable_amount == Decimal("0.00")
+
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            pmt_row = (
+                await uow.session.execute(
+                    text(
+                        "SELECT status, amount_captured, amount_refunded "
+                        "FROM payments WHERE order_id = :oid"
+                    ),
+                    {"oid": order_id},
+                )
+            ).one()
+            assert pmt_row.status == PaymentStatus.REFUNDED.value
+            assert pmt_row.amount_captured == Decimal("50.00")
+            assert pmt_row.amount_refunded == Decimal("50.00")
+
+            audit_count = (
+                await uow.session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM audit_logs "
+                        "WHERE entity_id = :oid AND action = 'ADMIN_MANUAL_REFUND_SUCCEEDED'"
+                    ),
+                    {"oid": order_id},
+                )
+            ).scalar_one()
+            assert audit_count == 2  # first (€30) + winner (€15); final (€5) finalized via recovery
+    finally:
+        await engine.dispose()

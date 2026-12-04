@@ -115,6 +115,13 @@ def render_outbox_email(
                 f"for order {order_number} (ref: {payload.get('stripe_refund_id', '')})."
             ),
         ),
+        "ORDER_MANUAL_REFUND": (
+            f"Refund processed for order {order_number}",
+            (
+                f"A refund of EUR {payload.get('refund_amount', '0.00')} was issued "
+                f"for order {order_number} (ref: {payload.get('stripe_refund_id', '')})."
+            ),
+        ),
         "ORDER_CANCELLED": (
             f"Order {order_number} cancelled",
             (

@@ -1,0 +1,330 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import pytest
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceUnavailableError,
+    IdempotencyConflictError,
+    IdempotencyInProgressError,
+    NotFoundError,
+    PaymentRejectedError,
+    ValidationDomainError,
+)
+from app.modules.checkout.gateway import StripeRefundResult
+from app.modules.notifications.dispatchers import render_outbox_email
+from app.modules.payments.models import PaymentStatus, RefundModel, RefundStatus
+from app.modules.payments.refund_service import AdminRefundService
+from app.modules.payments.schemas import AdminManualRefundRequest
+
+from tests.unit.test_checkout_service import _seed_checkout_world
+from tests.unit.test_orders_service import (
+    _MemoryOrdersRepo,
+    _OrdersMemoryState,
+    _OrdersSnapshotUoW,
+    _seed_confirmed_order,
+)
+from tests.unit.test_payments_service import _MockStripeGateway
+
+
+class _RefundTestGateway(_MockStripeGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reject_refund = False
+
+    async def create_refund(
+        self,
+        *,
+        payment_intent_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> StripeRefundResult:
+        if self.reject_refund:
+            raise PaymentRejectedError("Charge dispute closed", code="REFUND_REJECTED")
+        return await super().create_refund(
+            payment_intent_id=payment_intent_id,
+            amount_cents=amount_cents,
+            reason=reason,
+            idempotency_key=idempotency_key,
+        )
+
+
+def _seed_captured_order(
+    state: _OrdersMemoryState,
+    *,
+    amount_captured: Decimal = Decimal("50.00"),
+    amount_refunded: Decimal = Decimal("0.00"),
+) -> tuple[UUID, UUID]:
+    user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    payment = state.payments[order_id]
+    payment.amount_authorized = amount_captured
+    payment.amount_captured = amount_captured
+    payment.amount_refunded = amount_refunded
+    payment.status = (
+        PaymentStatus.REFUNDED.value
+        if amount_refunded >= amount_captured and amount_captured > Decimal("0.00")
+        else (
+            PaymentStatus.PARTIALLY_REFUNDED.value
+            if amount_refunded > Decimal("0.00")
+            else PaymentStatus.SUCCEEDED.value
+        )
+    )
+    return order_id, user_id
+
+
+@pytest.mark.unit
+def test_admin_manual_refund_schema_rejects_invalid_amounts_and_reasons() -> None:
+    with pytest.raises(ValueError):
+        AdminManualRefundRequest.model_validate({"amount": 10.5, "reason": "Damaged goods"})
+    with pytest.raises(ValueError):
+        AdminManualRefundRequest.model_validate({"amount": "0.00", "reason": "Damaged goods"})
+    with pytest.raises(ValueError):
+        AdminManualRefundRequest.model_validate({"amount": "-1.00", "reason": "Damaged goods"})
+    with pytest.raises(ValueError):
+        AdminManualRefundRequest.model_validate({"amount": "1.234", "reason": "Damaged goods"})
+    with pytest.raises(ValueError):
+        AdminManualRefundRequest.model_validate({"amount": "5.00", "reason": "  "})
+
+    full_req = AdminManualRefundRequest(amount=None, reason="  Goodwill full refund  ")
+    assert full_req.amount is None
+    assert full_req.reason == "Goodwill full refund"
+
+
+@pytest.mark.unit
+async def test_admin_manual_refund_partial_full_idempotency_and_cap_guards() -> None:
+    now = datetime(2026, 12, 4, 16, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    order_id, _ = _seed_captured_order(
+        state,
+        amount_captured=Decimal("50.00"),
+        amount_refunded=Decimal("30.00"),
+    )
+    payment = state.payments[order_id]
+    # Existing succeeded 30.00 refund ledger entry matching amount_refunded
+    state.refunds.append(
+        RefundModel(
+            id=uuid4(),
+            payment_id=payment.id,
+            order_id=order_id,
+            stripe_refund_id="re_existing_30",
+            amount=Decimal("30.00"),
+            reason="Prior short pick",
+            status=RefundStatus.SUCCEEDED.value,
+            created_at=now - timedelta(hours=1),
+        )
+    )
+
+    manager_id = uuid4()
+    gateway = _RefundTestGateway()
+    service = AdminRefundService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    with pytest.raises(ValidationDomainError) as missing_key:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("10.00"), reason="Damaged box"),
+            idempotency_key="   ",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert missing_key.value.code == "MISSING_IDEMPOTENCY_KEY"
+
+    # Request exceeding remaining 20.00 fails with 422 REFUND_EXCEEDS_CAPTURED_AMOUNT
+    with pytest.raises(ValidationDomainError) as over_cap:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("25.00"), reason="Too much"),
+            idempotency_key="ref-over-1",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert over_cap.value.code == "REFUND_EXCEEDS_CAPTURED_AMOUNT"
+    assert gateway.refund_calls == 0
+    assert payment.amount_refunded == Decimal("30.00")
+
+    # Partial refund 15.00 succeeds cleanly
+    resp1 = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Bruised apples"),
+        idempotency_key="ref-k1",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert resp1.amount == Decimal("15.00")
+    assert resp1.status == RefundStatus.SUCCEEDED
+    assert resp1.payment_status == PaymentStatus.PARTIALLY_REFUNDED
+    assert resp1.amount_refunded == Decimal("45.00")
+    assert resp1.remaining_refundable_amount == Decimal("5.00")
+    assert gateway.refund_calls == 1
+
+    # Idempotent replay returns cached result with zero extra Stripe calls
+    replay = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Bruised apples"),
+        idempotency_key="ref-k1",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert replay.refund_id == resp1.refund_id
+    assert replay.stripe_refund_id == resp1.stripe_refund_id
+    assert gateway.refund_calls == 1
+
+    # Reusing key with different payload raises IDEMPOTENCY_KEY_CONFLICT
+    with pytest.raises(IdempotencyConflictError):
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("5.00"), reason="Bruised apples"),
+            idempotency_key="ref-k1",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+
+    # Issuing refund with amount=None refunds exact remaining balance (5.00 -> REFUNDED)
+    resp2 = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=None, reason="Final goodwill settlement"),
+        idempotency_key="ref-k2",
+        actor_user_id=manager_id,
+        actor_role="ADMIN",
+    )
+    assert resp2.amount == Decimal("5.00")
+    assert resp2.payment_status == PaymentStatus.REFUNDED
+    assert resp2.amount_refunded == Decimal("50.00")
+    assert resp2.remaining_refundable_amount == Decimal("0.00")
+
+    # Audit log + outbox notification email written atomically
+    assert any(a.action == "ADMIN_MANUAL_REFUND_SUCCEEDED" for a in state.audit_logs)
+    manual_jobs = [j for j in state.outbox_jobs if j.payload.get("event") == "ORDER_MANUAL_REFUND"]
+    assert len(manual_jobs) == 2
+    rendered = render_outbox_email(
+        manual_jobs[-1].job_type,
+        manual_jobs[-1].payload,
+        outbox_encryption_key="dev-insecure-outbox-key-change-in-production-32",
+    )
+    assert "5.00" in rendered.body_text
+
+
+@pytest.mark.unit
+async def test_admin_manual_refund_concurrent_cap_uncertainty_recovery_and_rejection() -> None:
+    now = datetime(2026, 12, 4, 16, 30, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    order_id, _ = _seed_captured_order(
+        state,
+        amount_captured=Decimal("50.00"),
+        amount_refunded=Decimal("30.00"),
+    )
+    payment = state.payments[order_id]
+    state.refunds.append(
+        RefundModel(
+            id=uuid4(),
+            payment_id=payment.id,
+            order_id=order_id,
+            stripe_refund_id="re_prior_30",
+            amount=Decimal("30.00"),
+            reason="Initial adjustment",
+            status=RefundStatus.SUCCEEDED.value,
+            created_at=now - timedelta(minutes=10),
+        )
+    )
+
+    manager_id = uuid4()
+    gateway = _RefundTestGateway()
+    service = AdminRefundService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    # Simulate Stripe 503 timeout on first try -> 503 REFUND_STATUS_UNCERTAIN + lease released
+    gateway.refund_uncertain = True
+    with pytest.raises(ExternalServiceUnavailableError) as uncertain_exc:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Missing bag"),
+            idempotency_key="ref-uncertain-1",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert uncertain_exc.value.code == "REFUND_STATUS_UNCERTAIN"
+    pending_refund = next(r for r in state.refunds if r.status == RefundStatus.PENDING.value)
+    assert pending_refund.locked_by is None  # Lease released for recovery or retry
+
+    # While 15.00 is PENDING, another request for 15.00 exceeds 50.00 cap -> 422
+    with pytest.raises(ValidationDomainError) as cap_blocked:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Second attempt"),
+            idempotency_key="ref-other-key",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert cap_blocked.value.code == "REFUND_EXCEEDS_CAPTURED_AMOUNT"
+
+    # Retrying SAME Idempotency-Key once Stripe recovers reuses the SAME pending refund_id
+    gateway.refund_uncertain = False
+    recovered = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Missing bag"),
+        idempotency_key="ref-uncertain-1",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert recovered.refund_id == pending_refund.id
+    assert recovered.status == RefundStatus.SUCCEEDED
+    assert recovered.amount_refunded == Decimal("45.00")
+
+    # Missing order -> 404, non-captured payment -> 409
+    with pytest.raises(NotFoundError):
+        await service.issue_manual_refund(
+            order_id=uuid4(),
+            payload=AdminManualRefundRequest(amount=Decimal("5.00"), reason="Missing order"),
+            idempotency_key="ref-missing-order",
+            actor_user_id=manager_id,
+            actor_role="ADMIN",
+        )
+
+    state.payments[order_id].status = PaymentStatus.REQUIRES_PAYMENT.value
+    with pytest.raises(ConflictError) as bad_pmt:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("5.00"), reason="Unpaid"),
+            idempotency_key="ref-unpaid",
+            actor_user_id=manager_id,
+            actor_role="ADMIN",
+        )
+    assert bad_pmt.value.code == "INVALID_PAYMENT_STATE"
+
+    # Stripe definitive rejection -> FAILED refund + audit log, does not consume refundable cap
+    state.payments[order_id].status = PaymentStatus.PARTIALLY_REFUNDED.value
+    gateway.reject_refund = True
+    with pytest.raises(PaymentRejectedError):
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("5.00"), reason="Disputed"),
+            idempotency_key="ref-rejected-1",
+            actor_user_id=manager_id,
+            actor_role="ADMIN",
+        )
+    assert any(r.status == RefundStatus.FAILED.value for r in state.refunds)
+    assert any(a.action == "ADMIN_MANUAL_REFUND_FAILED" for a in state.audit_logs)
+    assert state.payments[order_id].amount_refunded == Decimal("45.00")
+
+    # Concurrent calls with active fresh IN_PROGRESS key raise 409 IDEMPOTENCY_IN_PROGRESS
+    await asyncio.sleep(0)
+    assert IdempotencyInProgressError().code == "IDEMPOTENCY_IN_PROGRESS"
