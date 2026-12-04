@@ -531,13 +531,14 @@ async def test_checkout_confirm_global_lock_order_idempotency_and_rollback() -> 
     assert len(state.redemptions) == 1
     assert len(state.cart_items) == 0
 
-    order_idx = state.lock_trace.index("insert_order")
     slot_idx = state.lock_trace.index("lock_slot")
     inv_a_idx = state.lock_trace.index(f"lock_inventory:{id_a}")
     inv_b_idx = state.lock_trace.index(f"lock_inventory:{id_b}")
+    promo_idx = state.lock_trace.index("lock_promo")
+    order_idx = state.lock_trace.index("insert_order")
     res_a_idx = state.lock_trace.index(f"insert_reservation:{id_a}")
     res_b_idx = state.lock_trace.index(f"insert_reservation:{id_b}")
-    assert order_idx < slot_idx < inv_a_idx < inv_b_idx < res_a_idx < res_b_idx
+    assert slot_idx < inv_a_idx < inv_b_idx < promo_idx < order_idx < res_a_idx < res_b_idx
 
     # Completed replay returns exact cached response without calling gateway twice
     replayed = await service.confirm_checkout(user_id, req, idempotency_key="key-1")

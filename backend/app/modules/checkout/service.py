@@ -136,9 +136,13 @@ class CheckoutService:
     """Two-phase transactional checkout orchestrator enforcing global lock ordering.
 
     Global lock order in `Tx1`:
-      `idempotency_keys` -> `carts` -> insert `orders` (`PENDING_PAYMENT`) ->
-      `fulfilment_slots FOR UPDATE` -> `inventory_items FOR UPDATE ORDER BY product_id ASC` ->
-      insert `stock_reservations ORDER BY product_id ASC` -> `promotions FOR UPDATE` (if used).
+      `idempotency_keys` -> `carts` -> `fulfilment_slots FOR UPDATE` ->
+      `inventory_items FOR UPDATE ORDER BY product_id ASC` ->
+      `promotions FOR UPDATE` (if used) -> insert `orders` (`PENDING_PAYMENT`) ->
+      insert `stock_reservations ORDER BY product_id ASC` (and `promotion_redemptions`).
+
+    Acquiring `FOR UPDATE` on `fulfilment_slots` and `promotions` before `INSERT INTO orders`
+    prevents PostgreSQL FK `FOR KEY SHARE -> FOR UPDATE` lock-upgrade deadlocks under concurrency.
 
     Phase B initiates the payment intent outside any database transaction/lock. Uncertain payment
     failures (`ExternalServiceUnavailableError`) return `503 PAYMENT_STATUS_UNCERTAIN` while
@@ -499,38 +503,16 @@ class CheckoutService:
             order_number = _generate_order_number(now)
             reservation_expires_at = now + _RESERVATION_TTL
 
-            # Global lock order Step 1: Insert PENDING_PAYMENT Order row first and flush
-            order = OrderModel(
-                id=order_id,
-                order_number=order_number,
-                customer_id=prepared.profile.id,
-                slot_id=payload.slot_id,
-                promotion_id=prepared.promo_id,
-                fulfilment_type=payload.fulfilment_type.value,
-                status=OrderStatus.PENDING_PAYMENT.value,
-                subtotal_incl_vat=prepared.breakdown.subtotal_incl_vat,
-                discount_amount=prepared.breakdown.discount_amount,
-                delivery_fee_incl_vat=prepared.breakdown.delivery_fee_incl_vat,
-                delivery_fee_vat=prepared.breakdown.delivery_fee_vat,
-                deposit_total=prepared.breakdown.deposit_total,
-                vat_total=prepared.breakdown.vat_total,
-                total_amount=prepared.breakdown.total_amount,
-                customer_notes=payload.customer_notes,
-                version=1,
-                created_at=now,
-                updated_at=now,
-            )
-            await repo.add_order(order)
-            await repo.flush()
-
-            # Global lock order Step 2: Lock fulfilment_slots FOR UPDATE
+            # Global lock order Step 1: Lock fulfilment_slots FOR UPDATE before INSERT INTO orders.
+            # PostgreSQL acquires FK FOR KEY SHARE on referenced rows during INSERT INTO orders,
+            # so locking FOR UPDATE beforehand prevents concurrent lock-upgrade deadlocks.
             slot = await repo.get_slot_by_id(payload.slot_id, for_update=True)
             if slot is None:
                 raise NotFoundError("Fulfilment slot not found.", code="SLOT_NOT_FOUND")
             assert_slot_bookable(slot, now=now, expected_slot_type=payload.fulfilment_type)
             slot.reserved_count += 1
 
-            # Global lock order Step 3: Lock inventory_items FOR UPDATE ORDER BY product_id ASC
+            # Global lock order Step 2: Lock inventory_items FOR UPDATE ORDER BY product_id ASC
             sorted_rows = sorted(
                 enumerate(prepared.rows),
                 key=lambda pair: pair[1][0].product_id,
@@ -563,7 +545,6 @@ class CheckoutService:
                     details=shortages,
                 )
 
-            # Global lock order Step 4: Increment inventory reserved_qty and insert reservations ASC
             new_reservations: list[StockReservationModel] = []
             for _idx, (item, product, _cat, _tax, _stale_inv) in sorted_rows:
                 inv = inventories[product.id]
@@ -582,6 +563,68 @@ class CheckoutService:
                         created_at=now,
                     )
                 )
+
+            # Global lock order Step 3: Lock promotions FOR UPDATE (if promo applied)
+            # before INSERT INTO orders.
+            redemption_to_add: PromotionRedemptionModel | None = None
+            if prepared.promo_code is not None:
+                promo = await repo.get_promotion_by_code(prepared.promo_code, for_update=True)
+                if promo is None:
+                    raise NotFoundError("Promotion code was not found.", code="PROMO_NOT_FOUND")
+                redemptions = await repo.count_customer_redemptions(promo.id, prepared.profile.id)
+                line_grosses = [
+                    line.merchandise_gross_incl_vat for line in prepared.breakdown.lines
+                ]
+                recheck = evaluate_promotion_eligibility(
+                    promo=promo,
+                    requested_code=promo.code,
+                    line_merchandise_grosses=line_grosses,
+                    customer_redemptions=redemptions,
+                    now=now,
+                )
+                if not recheck.eligible:
+                    raise ValidationDomainError(
+                        recheck.message or "Promotion code is no longer eligible.",
+                        code=recheck.reason_code or "PROMO_INELIGIBLE",
+                    )
+                promo.current_uses += 1
+                redemption_to_add = PromotionRedemptionModel(
+                    id=uuid4(),
+                    promotion_id=promo.id,
+                    customer_id=prepared.profile.id,
+                    order_id=order_id,
+                    discount_applied_eur=prepared.breakdown.discount_amount,
+                    created_at=now,
+                )
+
+            # Global lock order Step 4: Insert PENDING_PAYMENT Order row and flush
+            order = OrderModel(
+                id=order_id,
+                order_number=order_number,
+                customer_id=prepared.profile.id,
+                slot_id=payload.slot_id,
+                promotion_id=prepared.promo_id,
+                fulfilment_type=payload.fulfilment_type.value,
+                status=OrderStatus.PENDING_PAYMENT.value,
+                subtotal_incl_vat=prepared.breakdown.subtotal_incl_vat,
+                discount_amount=prepared.breakdown.discount_amount,
+                delivery_fee_incl_vat=prepared.breakdown.delivery_fee_incl_vat,
+                delivery_fee_vat=prepared.breakdown.delivery_fee_vat,
+                deposit_total=prepared.breakdown.deposit_total,
+                vat_total=prepared.breakdown.vat_total,
+                total_amount=prepared.breakdown.total_amount,
+                customer_notes=payload.customer_notes,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            await repo.add_order(order)
+            await repo.flush()
+
+            # Global lock order Step 5: Persist child rows
+            # (stock_reservations ASC, redemptions, items, history).
+            if redemption_to_add is not None:
+                await repo.add_promotion_redemption(redemption_to_add)
             await repo.add_stock_reservations(new_reservations)
 
             # Persist immutable order line snapshots
@@ -653,39 +696,6 @@ class CheckoutService:
                         order_id=order_id,
                         pickup_code=pickup_code,
                         status=CollectionFulfilmentStatus.STAGING.value,
-                    )
-                )
-
-            # Re-lock and consume promotion atomically inside Tx1 if promo is applied
-            if prepared.promo_code is not None:
-                promo = await repo.get_promotion_by_code(prepared.promo_code, for_update=True)
-                if promo is None:
-                    raise NotFoundError("Promotion code was not found.", code="PROMO_NOT_FOUND")
-                redemptions = await repo.count_customer_redemptions(promo.id, prepared.profile.id)
-                line_grosses = [
-                    line.merchandise_gross_incl_vat for line in prepared.breakdown.lines
-                ]
-                recheck = evaluate_promotion_eligibility(
-                    promo=promo,
-                    requested_code=promo.code,
-                    line_merchandise_grosses=line_grosses,
-                    customer_redemptions=redemptions,
-                    now=now,
-                )
-                if not recheck.eligible:
-                    raise ValidationDomainError(
-                        recheck.message or "Promotion code is no longer eligible.",
-                        code=recheck.reason_code or "PROMO_INELIGIBLE",
-                    )
-                promo.current_uses += 1
-                await repo.add_promotion_redemption(
-                    PromotionRedemptionModel(
-                        id=uuid4(),
-                        promotion_id=promo.id,
-                        customer_id=prepared.profile.id,
-                        order_id=order_id,
-                        discount_applied_eur=prepared.breakdown.discount_amount,
-                        created_at=now,
                     )
                 )
 

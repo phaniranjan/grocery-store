@@ -383,12 +383,17 @@ async def test_checkout_tx1_lock_order_idempotency_uncertainty_and_stock_concurr
                 return "INSUFFICIENT_STOCK"
             return "CONFIRMED_HOLD"
 
-        race_outcomes = await asyncio.gather(
-            *[_race_checkout(uid, i) for i, (uid, _tok) in enumerate(buyer_tokens)]
+        raw_outcomes = await asyncio.gather(
+            *[_race_checkout(uid, i) for i, (uid, _tok) in enumerate(buyer_tokens)],
+            return_exceptions=True,
+        )
+        unexpected_errors = [item for item in raw_outcomes if isinstance(item, BaseException)]
+        assert not unexpected_errors, (
+            f"Unexpected concurrent checkout errors: {unexpected_errors!r}"
         )
         # 9 available for prod_a / 2 per buyer -> 4 succeed (8 units), 1 fails INSUFFICIENT_STOCK
-        assert race_outcomes.count("CONFIRMED_HOLD") == 4
-        assert race_outcomes.count("INSUFFICIENT_STOCK") == 1
+        assert raw_outcomes.count("CONFIRMED_HOLD") == 4
+        assert raw_outcomes.count("INSUFFICIENT_STOCK") == 1
 
         async with engine.connect() as conn:
             prod_a_inv = (
