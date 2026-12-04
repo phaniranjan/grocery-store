@@ -180,6 +180,7 @@ class SqlAlchemyCheckoutRepository:
                 IdempotencyKeyModel.key == key,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return (await self._session.scalars(stmt)).first()
 
@@ -204,7 +205,7 @@ class SqlAlchemyCheckoutRepository:
     ) -> CartModel | None:
         stmt = select(CartModel).where(CartModel.customer_id == customer_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def list_cart_items_hydrated(
@@ -229,7 +230,7 @@ class SqlAlchemyCheckoutRepository:
             .order_by(CartItemModel.product_id.asc())
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return [
             (row[0], row[1], row[2], row[3], row[4])
             for row in (await self._session.execute(stmt)).all()
@@ -264,7 +265,7 @@ class SqlAlchemyCheckoutRepository:
         normalized = normalize_promo_code(code)
         stmt = select(PromotionModel).where(func.upper(PromotionModel.code) == normalized)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def count_customer_redemptions(self, promotion_id: UUID, customer_id: UUID) -> int:
@@ -290,7 +291,7 @@ class SqlAlchemyCheckoutRepository:
     ) -> OrderModel | None:
         stmt = select(OrderModel).where(OrderModel.id == order_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def get_slot_by_id(
@@ -298,7 +299,7 @@ class SqlAlchemyCheckoutRepository:
     ) -> FulfilmentSlotModel | None:
         stmt = select(FulfilmentSlotModel).where(FulfilmentSlotModel.id == slot_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def lock_inventory_items_ordered(
@@ -312,6 +313,7 @@ class SqlAlchemyCheckoutRepository:
             .where(InventoryItemModel.product_id.in_(sorted_ids))
             .order_by(InventoryItemModel.product_id.asc())
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         rows = list((await self._session.scalars(stmt)).all())
         return {row.product_id: row for row in rows}
@@ -329,7 +331,7 @@ class SqlAlchemyCheckoutRepository:
             .order_by(StockReservationModel.product_id.asc())
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return list((await self._session.scalars(stmt)).all())
 
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None:
@@ -371,7 +373,7 @@ class SqlAlchemyCheckoutRepository:
     ) -> PaymentModel | None:
         stmt = select(PaymentModel).where(PaymentModel.order_id == order_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def add_payment(self, payment: PaymentModel) -> PaymentModel:
