@@ -29,8 +29,9 @@ class _ConcurrentPostgresRefundGateway(_PostgresOrdersGateway):
     def __init__(self) -> None:
         super().__init__()
         self.slow_delay_seconds = 0.0
-        self.fail_uncertain_once = False
+        self.fail_after_provider_accept_once = False
         self.recorded_refund_keys: list[str] = []
+        self.provider_refunds_by_key: dict[str, StripeRefundResult] = {}
 
     async def create_refund(
         self,
@@ -42,16 +43,21 @@ class _ConcurrentPostgresRefundGateway(_PostgresOrdersGateway):
     ) -> StripeRefundResult:
         if self.slow_delay_seconds > 0:
             await asyncio.sleep(self.slow_delay_seconds)
-        if self.fail_uncertain_once:
-            self.fail_uncertain_once = False
-            raise ExternalServiceUnavailableError("Simulated Stripe timeout")
-        self.recorded_refund_keys.append(idempotency_key)
-        return await super().create_refund(
-            payment_intent_id=payment_intent_id,
-            amount_cents=amount_cents,
-            reason=reason,
-            idempotency_key=idempotency_key,
-        )
+        if idempotency_key not in self.provider_refunds_by_key:
+            result = await super().create_refund(
+                payment_intent_id=payment_intent_id,
+                amount_cents=amount_cents,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+            self.provider_refunds_by_key[idempotency_key] = result
+            self.recorded_refund_keys.append(idempotency_key)
+        else:
+            result = self.provider_refunds_by_key[idempotency_key]
+        if self.fail_after_provider_accept_once:
+            self.fail_after_provider_accept_once = False
+            raise ExternalServiceUnavailableError("Simulated network drop after Stripe accepted")
+        return result
 
 
 @pytest.fixture
@@ -188,9 +194,11 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
         assert replay.refund_id == winner.refund_id
         assert len(gw.recorded_refund_keys) == calls_before_replay
 
-        # 3. Final €5.00 refund after a Stripe timeout: 503 releases lease, recovery finishes it,
-        #    and retrying same Idempotency-Key returns the reconciled REFUNDED payment state.
-        gw.fail_uncertain_once = True
+        # 3. Provider accepts refund BEFORE local DB finalization fails (network drop):
+        #    503 releases lease; recover_stale_payments() reconciles the exact provider refund
+        #    idempotently (zero duplicate Stripe refunds), enqueues ORDER_MANUAL_REFUND email, and
+        #    retrying the same Idempotency-Key returns the finalized REFUNDED payment state.
+        gw.fail_after_provider_accept_once = True
         with pytest.raises(ExternalServiceUnavailableError) as uncertain:
             await svc.issue_manual_refund(
                 order_id=order_id,
@@ -200,6 +208,7 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
                 actor_role="ADMIN",
             )
         assert uncertain.value.code == "REFUND_STATUS_UNCERTAIN"
+        keys_after_provider_accept = len(gw.recorded_refund_keys)
 
         lifecycle = PaymentLifecycleService(
             uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
@@ -209,6 +218,7 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
         )
         recovery_summary = await lifecycle.recover_stale_payments()
         assert recovery_summary.reconciled_pending_refunds == 1
+        assert len(gw.recorded_refund_keys) == keys_after_provider_accept  # Reused idempotency key
 
         final_replay = await svc.issue_manual_refund(
             order_id=order_id,
@@ -236,7 +246,18 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
             assert pmt_row.amount_captured == Decimal("50.00")
             assert pmt_row.amount_refunded == Decimal("50.00")
 
-            audit_count = (
+            req_audit_count = (
+                await uow.session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM audit_logs "
+                        "WHERE entity_id = :oid AND action = 'ADMIN_MANUAL_REFUND_REQUESTED'"
+                    ),
+                    {"oid": order_id},
+                )
+            ).scalar_one()
+            assert req_audit_count == 3
+
+            succ_audit_count = (
                 await uow.session.execute(
                     text(
                         "SELECT COUNT(*) FROM audit_logs "
@@ -245,6 +266,18 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
                     {"oid": order_id},
                 )
             ).scalar_one()
-            assert audit_count == 2  # first (€30) + winner (€15); final (€5) finalized via recovery
+            assert succ_audit_count == 2
+
+            outbox_count = (
+                await uow.session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM outbox_jobs "
+                        "WHERE payload->>'event' = 'ORDER_MANUAL_REFUND' "
+                        "AND payload->>'order_id' = :oid"
+                    ),
+                    {"oid": str(order_id)},
+                )
+            ).scalar_one()
+            assert outbox_count == 3  # All 3 refunds (incl. recovery-finalized €5) notified cleanly
     finally:
         await engine.dispose()

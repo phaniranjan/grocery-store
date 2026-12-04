@@ -207,8 +207,9 @@ async def test_admin_manual_refund_partial_full_idempotency_and_cap_guards() -> 
     assert resp2.amount_refunded == Decimal("50.00")
     assert resp2.remaining_refundable_amount == Decimal("0.00")
 
-    # Audit log + outbox notification email written atomically
-    assert any(a.action == "ADMIN_MANUAL_REFUND_SUCCEEDED" for a in state.audit_logs)
+    # Audit logs (Phase A requested + Phase C succeeded) + outbox notification email
+    assert sum(1 for a in state.audit_logs if a.action == "ADMIN_MANUAL_REFUND_REQUESTED") == 2
+    assert sum(1 for a in state.audit_logs if a.action == "ADMIN_MANUAL_REFUND_SUCCEEDED") == 2
     manual_jobs = [j for j in state.outbox_jobs if j.payload.get("event") == "ORDER_MANUAL_REFUND"]
     assert len(manual_jobs) == 2
     rendered = render_outbox_email(
@@ -264,6 +265,9 @@ async def test_admin_manual_refund_concurrent_cap_uncertainty_recovery_and_rejec
     assert uncertain_exc.value.code == "REFUND_STATUS_UNCERTAIN"
     pending_refund = next(r for r in state.refunds if r.status == RefundStatus.PENDING.value)
     assert pending_refund.locked_by is None  # Lease released for recovery or retry
+
+    # Verify Phase A audit entry was already recorded even while uncertain (before Phase C)
+    assert any(a.action == "ADMIN_MANUAL_REFUND_REQUESTED" for a in state.audit_logs)
 
     # While 15.00 is PENDING, another request for 15.00 exceeds 50.00 cap -> 422
     with pytest.raises(ValidationDomainError) as cap_blocked:
@@ -328,3 +332,81 @@ async def test_admin_manual_refund_concurrent_cap_uncertainty_recovery_and_rejec
     # Concurrent calls with active fresh IN_PROGRESS key raise 409 IDEMPOTENCY_IN_PROGRESS
     await asyncio.sleep(0)
     assert IdempotencyInProgressError().code == "IDEMPOTENCY_IN_PROGRESS"
+
+
+@pytest.mark.unit
+async def test_admin_manual_refund_provider_succeeds_before_db_finalization_recovers_cleanly() -> (
+    None
+):
+    now = datetime(2026, 12, 4, 17, 15, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    order_id, _ = _seed_captured_order(
+        state,
+        amount_captured=Decimal("40.00"),
+        amount_refunded=Decimal("0.00"),
+    )
+
+    class _ProviderAcceptsThenDropsGateway(_RefundTestGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.provider_refunds_by_idem_key: dict[str, StripeRefundResult] = {}
+            self.drop_after_provider_accept = True
+
+        async def create_refund(
+            self,
+            *,
+            payment_intent_id: str,
+            amount_cents: int,
+            reason: str,
+            idempotency_key: str,
+        ) -> StripeRefundResult:
+            # Simulate Stripe idempotent create_refund storing the refund on provider first
+            if idempotency_key not in self.provider_refunds_by_idem_key:
+                self.refund_calls += 1
+                self.provider_refunds_by_idem_key[idempotency_key] = StripeRefundResult(
+                    stripe_refund_id=f"re_provider_{len(self.provider_refunds_by_idem_key) + 1}",
+                    amount_cents=amount_cents,
+                    status="succeeded",
+                )
+            result = self.provider_refunds_by_idem_key[idempotency_key]
+            if self.drop_after_provider_accept:
+                self.drop_after_provider_accept = False
+                raise ExternalServiceUnavailableError("Connection dropped after Stripe accepted")
+            return result
+
+    gateway = _ProviderAcceptsThenDropsGateway()
+    service = AdminRefundService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    manager_id = uuid4()
+
+    with pytest.raises(ExternalServiceUnavailableError) as exc_info:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("25.00"), reason="Provider crash"),
+            idempotency_key="ref-drop-after-accept",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert exc_info.value.code == "REFUND_STATUS_UNCERTAIN"
+    assert len(gateway.provider_refunds_by_idem_key) == 1
+    assert any(a.action == "ADMIN_MANUAL_REFUND_REQUESTED" for a in state.audit_logs)
+    pending = next(r for r in state.refunds if r.status == RefundStatus.PENDING.value)
+    assert pending.locked_by is None
+
+    # Retrying with same Idempotency-Key gets exact same provider refund (zero duplicate charges)
+    replay = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("25.00"), reason="Provider crash"),
+        idempotency_key="ref-drop-after-accept",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert replay.refund_id == pending.id
+    assert replay.stripe_refund_id == "re_provider_1"
+    assert replay.status == RefundStatus.SUCCEEDED
+    assert replay.amount_refunded == Decimal("25.00")
+    assert gateway.refund_calls == 1

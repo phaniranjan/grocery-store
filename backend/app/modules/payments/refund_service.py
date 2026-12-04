@@ -30,6 +30,10 @@ from app.modules.payments.repository import (
     SqlAlchemyPaymentWebhookRepository,
 )
 from app.modules.payments.schemas import AdminManualRefundRequest, AdminManualRefundResponse
+from app.modules.payments.transitions import (
+    compute_committed_refunds,
+    recompute_payment_refund_totals,
+)
 
 _IDEMPOTENCY_TTL = timedelta(hours=24)
 _REFUND_LEASE_TTL = timedelta(seconds=120)
@@ -84,44 +88,16 @@ class _PendingManualRefundTask:
     initiated_by_user_id: UUID | None
 
 
-def _recompute_payment_totals(
-    payment: PaymentModel,
-    refunds: list[RefundModel],
-    *,
-    now: datetime,
-) -> None:
-    succeeded_sum = sum(
-        (r.amount for r in refunds if r.status == RefundStatus.SUCCEEDED.value),
-        start=ZERO_EUR,
-    )
-    payment.amount_refunded = min(
-        quantize_eur(payment.amount_captured),
-        quantize_eur(succeeded_sum),
-    )
-    if payment.amount_captured > ZERO_EUR and payment.amount_refunded >= payment.amount_captured:
-        payment.status = PaymentStatus.REFUNDED.value
-    elif payment.amount_refunded > ZERO_EUR:
-        payment.status = PaymentStatus.PARTIALLY_REFUNDED.value
-    payment.updated_at = now
-
-
 def _build_response(
     *,
     refund: RefundModel,
     payment: PaymentModel,
     refunds: list[RefundModel],
 ) -> AdminManualRefundResponse:
-    committed_or_pending = sum(
-        (
-            r.amount
-            for r in refunds
-            if r.status in (RefundStatus.PENDING.value, RefundStatus.SUCCEEDED.value)
-        ),
-        start=ZERO_EUR,
-    )
+    committed_or_pending = compute_committed_refunds(refunds)
     remaining = max(
         ZERO_EUR,
-        quantize_eur(quantize_eur(payment.amount_captured) - quantize_eur(committed_or_pending)),
+        quantize_eur(quantize_eur(payment.amount_captured) - committed_or_pending),
     )
     return AdminManualRefundResponse(
         refund_id=refund.id,
@@ -181,6 +157,9 @@ class AdminRefundService:
             endpoint=endpoint,
             request_hash=request_hash,
             actor_user_id=actor_user_id,
+            actor_role=actor_role,
+            ip_address=ip_address,
+            request_id=request_id,
         )
         if isinstance(prepared, AdminManualRefundResponse):
             return prepared
@@ -204,6 +183,9 @@ class AdminRefundService:
         endpoint: str,
         request_hash: str,
         actor_user_id: UUID,
+        actor_role: str,
+        ip_address: str | None,
+        request_id: str | None,
     ) -> AdminManualRefundResponse | _PendingManualRefundTask:
         now = self._now_fn()
         async with self._uow_factory() as uow:
@@ -348,16 +330,9 @@ class AdminRefundService:
                 )
 
             refunds = await repo.list_refunds_for_order(order_id, for_update=True)
-            committed_or_pending = sum(
-                (
-                    r.amount
-                    for r in refunds
-                    if r.status in (RefundStatus.PENDING.value, RefundStatus.SUCCEEDED.value)
-                ),
-                start=ZERO_EUR,
-            )
+            committed_or_pending = compute_committed_refunds(refunds)
             captured_eur = quantize_eur(payment.amount_captured)
-            remaining = quantize_eur(captured_eur - quantize_eur(committed_or_pending))
+            remaining = quantize_eur(captured_eur - committed_or_pending)
             refund_amount = remaining if payload.amount is None else quantize_eur(payload.amount)
 
             if remaining <= ZERO_EUR or refund_amount <= ZERO_EUR or refund_amount > remaining:
@@ -390,6 +365,29 @@ class AdminRefundService:
                 created_at=now,
             )
             await repo.add_refund(refund)
+            await repo.add_audit_log(
+                AuditLogModel(
+                    id=uuid4(),
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role,
+                    action="ADMIN_MANUAL_REFUND_REQUESTED",
+                    entity_type="order",
+                    entity_id=order.id,
+                    before_state={
+                        "payment_status": payment.status,
+                        "amount_refunded": f"{payment.amount_refunded:.2f}",
+                    },
+                    after_state={
+                        "refund_id": str(refund.id),
+                        "amount": f"{refund_amount:.2f}",
+                        "reason": payload.reason,
+                        "refund_status": RefundStatus.PENDING.value,
+                    },
+                    ip_address=ip_address,
+                    request_id=request_id,
+                    created_at=now,
+                )
+            )
             existing.response_body = {
                 "refund_id": str(refund.id),
                 "order_id": str(order.id),
@@ -490,7 +488,7 @@ class AdminRefundService:
                 target_refund.locked_by = None
                 target_refund.lease_expires_at = None
 
-                _recompute_payment_totals(payment, refunds, now=now)
+                recompute_payment_refund_totals(payment, refunds, now=now)
 
                 if order is not None:
                     await repo.add_order_status_history(
