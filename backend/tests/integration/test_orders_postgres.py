@@ -461,16 +461,24 @@ async def test_postgres_customer_self_cancel_and_concurrent_picking_invariants(
 
         # Scenario 2: Re-seed cart & test concurrent CONFIRMED->PICKING vs customer self-cancel
         async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            cart_id_row = await uow.session.scalar(
+                text("SELECT id FROM carts WHERE customer_id = :cid"),
+                {"cid": ids["profile_id"]},
+            )
             await uow.session.execute(
                 text(
-                    "INSERT INTO cart_items (id, cart_id, product_id, quantity, substitution_pref) "
-                    "SELECT gen_random_uuid(), c.id, :pa, 2.000, 'ALLOW_SIMILAR' "
-                    "FROM carts c WHERE c.customer_id = :cid "
-                    "UNION ALL "
-                    "SELECT gen_random_uuid(), c.id, :pb, 2.000, 'ALLOW_SIMILAR' "
-                    "FROM carts c WHERE c.customer_id = :cid"
+                    "INSERT INTO cart_items "
+                    "(id, cart_id, product_id, quantity, substitution_pref) VALUES "
+                    "(:i1, :cart_id, :pa, 2.000, 'ALLOW_SIMILAR'), "
+                    "(:i2, :cart_id, :pb, 2.000, 'ALLOW_SIMILAR')"
                 ),
-                {"pa": ids["prod_a_id"], "pb": ids["prod_b_id"], "cid": ids["profile_id"]},
+                {
+                    "i1": uuid4(),
+                    "i2": uuid4(),
+                    "cart_id": cart_id_row,
+                    "pa": ids["prod_a_id"],
+                    "pb": ids["prod_b_id"],
+                },
             )
             await uow.commit()
 
