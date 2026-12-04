@@ -116,6 +116,9 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
                 history_reason="PG admin refund payment confirmed",
                 amount_captured_eur=confirm.total_amount,
             )
+            await uow.commit()
+
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
             await uow.session.execute(
                 text(
                     "UPDATE payments SET amount_authorized = 50.00, amount_captured = 50.00 "

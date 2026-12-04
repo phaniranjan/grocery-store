@@ -356,23 +356,23 @@ class AdminRefundService:
                 ),
                 start=ZERO_EUR,
             )
-            remaining = quantize_eur(
-                quantize_eur(payment.amount_captured) - quantize_eur(committed_or_pending)
-            )
+            captured_eur = quantize_eur(payment.amount_captured)
+            remaining = quantize_eur(captured_eur - quantize_eur(committed_or_pending))
             refund_amount = remaining if payload.amount is None else quantize_eur(payload.amount)
 
             if remaining <= ZERO_EUR or refund_amount <= ZERO_EUR or refund_amount > remaining:
+                err_details = [
+                    {
+                        "amount_captured": f"{captured_eur:.2f}",
+                        "committed_or_pending": f"{committed_or_pending:.2f}",
+                        "remaining_refundable": f"{max(ZERO_EUR, remaining):.2f}",
+                    }
+                ]
                 await uow.rollback()
                 raise ValidationDomainError(
                     "Requested refund exceeds remaining captured payment amount.",
                     code="REFUND_EXCEEDS_CAPTURED_AMOUNT",
-                    details=[
-                        {
-                            "amount_captured": f"{payment.amount_captured:.2f}",
-                            "committed_or_pending": f"{committed_or_pending:.2f}",
-                            "remaining_refundable": f"{max(ZERO_EUR, remaining):.2f}",
-                        }
-                    ],
+                    details=err_details,
                 )
 
             lease_token = f"direct:{uuid4()}"
