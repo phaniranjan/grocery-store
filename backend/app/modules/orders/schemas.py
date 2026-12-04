@@ -124,6 +124,7 @@ class CollectionFulfilmentSnapshotResponse(BaseModel):
     """Click & Collect staging code and fulfilment state for an order."""
 
     pickup_code: str
+    staging_zone: str | None = None
     status: CollectionFulfilmentStatus
     ready_at: datetime | None
     collected_at: datetime | None

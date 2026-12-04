@@ -39,6 +39,57 @@ export interface paths {
         patch: operations["update_category_api_v1_admin_categories__category_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/collections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Click & Collect orders filtered by slot, staging status, or pickup code */
+        get: operations["list_collections_api_v1_admin_collections_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/collections/{order_id}/collect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify pickup_code and complete Click & Collect handover */
+        post: operations["collect_order_handover_api_v1_admin_collections__order_id__collect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/collections/{order_id}/ready": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Assign staging zone, mark PACKED collection order READY, and notify customer */
+        patch: operations["mark_collection_ready_api_v1_admin_collections__order_id__ready_patch"];
+        trace?: never;
+    };
     "/api/v1/admin/deliveries/manifest": {
         parameters: {
             query?: never;
@@ -1601,6 +1652,8 @@ export interface components {
             pickup_code: string;
             /** Ready At */
             ready_at: string | null;
+            /** Staging Zone */
+            staging_zone?: string | null;
             status: components["schemas"]["CollectionFulfilmentStatus"];
             /** Verified By User Id */
             verified_by_user_id: string | null;
@@ -1611,6 +1664,86 @@ export interface components {
          * @enum {string}
          */
         CollectionFulfilmentStatus: "STAGING" | "READY" | "COLLECTED";
+        /**
+         * CollectionHandoverRequest
+         * @description Request payload verifying the customer pickup_code at collection handover.
+         */
+        CollectionHandoverRequest: {
+            /** Note */
+            note?: string | null;
+            /** Pickup Code */
+            pickup_code: string;
+        };
+        /**
+         * CollectionQueueItemResponse
+         * @description Click & Collect order entry listed on the store collection desk queue.
+         */
+        CollectionQueueItemResponse: {
+            /** Collected At */
+            collected_at: string | null;
+            collection_status: components["schemas"]["CollectionFulfilmentStatus"];
+            /** Customer Name */
+            customer_name: string | null;
+            /** Customer Notes */
+            customer_notes: string | null;
+            /** Customer Phone */
+            customer_phone: string | null;
+            /** Item Count */
+            item_count: number;
+            /**
+             * Order Created At
+             * Format: date-time
+             */
+            order_created_at: string;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number: string;
+            order_status: components["schemas"]["OrderStatus"];
+            /** Pickup Code */
+            pickup_code: string;
+            /** Ready At */
+            ready_at: string | null;
+            slot: components["schemas"]["OrderSlotSummaryResponse"] | null;
+            /**
+             * Slot Id
+             * Format: uuid
+             */
+            slot_id: string;
+            /** Staging Zone */
+            staging_zone: string | null;
+            /** Total Amount */
+            total_amount: string;
+            /** Verified By User Id */
+            verified_by_user_id: string | null;
+        };
+        /**
+         * CollectionQueueListResponse
+         * @description Paginated Click & Collect staging and handover queue response.
+         */
+        CollectionQueueListResponse: {
+            /** Items */
+            items: components["schemas"]["CollectionQueueItemResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * CollectionReadyRequest
+         * @description Request payload assigning a staging zone and marking a PACKED order READY.
+         */
+        CollectionReadyRequest: {
+            /** Note */
+            note?: string | null;
+            /** Staging Zone */
+            staging_zone: string;
+        };
         /**
          * CreateCustomerAddressRequest
          * @description Payload to add a new saved delivery address for the authenticated customer.
@@ -3377,6 +3510,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CategoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_collections_api_v1_admin_collections_get: {
+        parameters: {
+            query?: {
+                slot_id?: string | null;
+                collection_status?: components["schemas"]["CollectionFulfilmentStatus"] | null;
+                order_status?: components["schemas"]["OrderStatus"] | null;
+                pickup_code?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CollectionQueueListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    collect_order_handover_api_v1_admin_collections__order_id__collect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CollectionHandoverRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mark_collection_ready_api_v1_admin_collections__order_id__ready_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CollectionReadyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
                 };
             };
             /** @description Validation Error */
