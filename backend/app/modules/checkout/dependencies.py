@@ -3,19 +3,29 @@ from typing import Annotated
 from fastapi import Depends, Request
 
 from app.core.uow import SqlAlchemyUnitOfWork
-from app.modules.checkout.gateway import DeferredPaymentGateway, PaymentInitiationGateway
+from app.modules.checkout.gateway import (
+    DeferredPaymentGateway,
+    StripeHttpPaymentGateway,
+    StripeOperationsGateway,
+)
 from app.modules.checkout.service import CheckoutService
 
 
-def get_payment_gateway(request: Request) -> PaymentInitiationGateway:
-    """Resolve the Phase B payment initiation gateway for the active environment."""
+def get_payment_gateway(request: Request) -> StripeOperationsGateway:
+    """Resolve the Stripe REST gateway when configured, or DeferredPaymentGateway otherwise."""
     settings = request.app.state.settings
+    if settings.stripe_secret_key:
+        return StripeHttpPaymentGateway(
+            secret_key=settings.stripe_secret_key,
+            base_url=settings.stripe_api_base_url,
+            timeout_seconds=settings.stripe_timeout_seconds,
+        )
     return DeferredPaymentGateway(app_env=settings.app_env)
 
 
 def get_checkout_service(
     request: Request,
-    gateway: Annotated[PaymentInitiationGateway, Depends(get_payment_gateway)],
+    gateway: Annotated[StripeOperationsGateway, Depends(get_payment_gateway)],
 ) -> CheckoutService:
     """Build CheckoutService backed by SqlAlchemyUnitOfWork and PaymentInitiationGateway."""
     session_factory = request.app.state.session_factory

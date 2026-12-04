@@ -1,11 +1,13 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import String, delete, func, not_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.modules.audit.models import AuditLogModel
 from app.modules.cart.models import CartItemModel, CartModel
 from app.modules.cart.repository import HydratedCartRow
 from app.modules.catalogue.models import CategoryModel, ProductModel
@@ -42,6 +44,16 @@ class CheckoutRepository(Protocol):
         endpoint: str,
         key: str,
     ) -> IdempotencyKeyModel | None: ...
+
+    async def get_idempotency_by_order_id_in_progress(
+        self,
+        order_id: UUID,
+        *,
+        endpoint: str,
+        for_update: bool = False,
+    ) -> IdempotencyKeyModel | None: ...
+
+    async def cleanup_expired_idempotency_keys(self, now: datetime) -> int: ...
 
     async def get_customer_profile_by_user_id(
         self, user_id: UUID
@@ -83,7 +95,23 @@ class CheckoutRepository(Protocol):
         for_update: bool = False,
     ) -> PromotionModel | None: ...
 
+    async def get_promotion_by_id(
+        self,
+        promotion_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> PromotionModel | None: ...
+
     async def count_customer_redemptions(self, promotion_id: UUID, customer_id: UUID) -> int: ...
+
+    async def get_promotion_redemption_by_order_id(
+        self,
+        order_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> PromotionRedemptionModel | None: ...
+
+    async def delete_promotion_redemption(self, redemption: PromotionRedemptionModel) -> None: ...
 
     async def add_promotion_redemption(
         self, redemption: PromotionRedemptionModel
@@ -111,6 +139,8 @@ class CheckoutRepository(Protocol):
         self, order_id: UUID, *, for_update: bool = False
     ) -> list[StockReservationModel]: ...
 
+    async def list_active_reservation_product_ids(self, order_id: UUID) -> list[UUID]: ...
+
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None: ...
 
     async def add_order_status_history(self, entry: OrderStatusHistoryModel) -> None: ...
@@ -134,6 +164,8 @@ class CheckoutRepository(Protocol):
     ) -> PaymentModel | None: ...
 
     async def add_payment(self, payment: PaymentModel) -> PaymentModel: ...
+
+    async def add_audit_log(self, entry: AuditLogModel) -> AuditLogModel: ...
 
 
 class SqlAlchemyCheckoutRepository:
@@ -183,6 +215,39 @@ class SqlAlchemyCheckoutRepository:
             .execution_options(populate_existing=True)
         )
         return (await self._session.scalars(stmt)).first()
+
+    async def get_idempotency_by_order_id_in_progress(
+        self,
+        order_id: UUID,
+        *,
+        endpoint: str,
+        for_update: bool = False,
+    ) -> IdempotencyKeyModel | None:
+        stmt = select(IdempotencyKeyModel).where(
+            IdempotencyKeyModel.endpoint == endpoint,
+            IdempotencyKeyModel.status == "IN_PROGRESS",
+            IdempotencyKeyModel.response_body["order_id"].astext == str(order_id),
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def cleanup_expired_idempotency_keys(self, now: datetime) -> int:
+        pending_order_exists = (
+            select(OrderModel.id)
+            .where(
+                OrderModel.status == "PENDING_PAYMENT",
+                func.cast(OrderModel.id, String)
+                == IdempotencyKeyModel.response_body["order_id"].astext,
+            )
+            .exists()
+        )
+        stmt = delete(IdempotencyKeyModel).where(
+            IdempotencyKeyModel.expires_at <= now,
+            not_(pending_order_exists),
+        )
+        result = await self._session.execute(stmt)
+        return int(getattr(result, "rowcount", 0) or 0)
 
     async def get_customer_profile_by_user_id(self, user_id: UUID) -> CustomerProfileModel | None:
         stmt = select(CustomerProfileModel).where(CustomerProfileModel.user_id == user_id)
@@ -268,6 +333,17 @@ class SqlAlchemyCheckoutRepository:
             stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
+    async def get_promotion_by_id(
+        self,
+        promotion_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> PromotionModel | None:
+        stmt = select(PromotionModel).where(PromotionModel.id == promotion_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
     async def count_customer_redemptions(self, promotion_id: UUID, customer_id: UUID) -> int:
         stmt = select(func.count(PromotionRedemptionModel.id)).where(
             PromotionRedemptionModel.promotion_id == promotion_id,
@@ -275,6 +351,20 @@ class SqlAlchemyCheckoutRepository:
         )
         count = await self._session.scalar(stmt)
         return int(count or 0)
+
+    async def get_promotion_redemption_by_order_id(
+        self,
+        order_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> PromotionRedemptionModel | None:
+        stmt = select(PromotionRedemptionModel).where(PromotionRedemptionModel.order_id == order_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def delete_promotion_redemption(self, redemption: PromotionRedemptionModel) -> None:
+        await self._session.delete(redemption)
 
     async def add_promotion_redemption(
         self, redemption: PromotionRedemptionModel
@@ -334,6 +424,17 @@ class SqlAlchemyCheckoutRepository:
             stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return list((await self._session.scalars(stmt)).all())
 
+    async def list_active_reservation_product_ids(self, order_id: UUID) -> list[UUID]:
+        stmt = (
+            select(StockReservationModel.product_id)
+            .where(
+                StockReservationModel.order_id == order_id,
+                StockReservationModel.status == "ACTIVE",
+            )
+            .order_by(StockReservationModel.product_id.asc())
+        )
+        return list((await self._session.scalars(stmt)).all())
+
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None:
         for item in items:
             self._session.add(item)
@@ -379,3 +480,7 @@ class SqlAlchemyCheckoutRepository:
     async def add_payment(self, payment: PaymentModel) -> PaymentModel:
         self._session.add(payment)
         return payment
+
+    async def add_audit_log(self, entry: AuditLogModel) -> AuditLogModel:
+        self._session.add(entry)
+        return entry
