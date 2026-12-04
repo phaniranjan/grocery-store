@@ -43,10 +43,12 @@ class Settings(BaseSettings):
     login_rate_limit_requests: int = 10
     login_rate_limit_window_seconds: int = 900
     stripe_secret_key: str = ""
+    stripe_publishable_key: str = ""
     stripe_webhook_secret: str = ""
     stripe_api_base_url: str = "https://api.stripe.com"
     stripe_timeout_seconds: float = 10.0
     stripe_webhook_tolerance_seconds: int = 300
+    enable_local_payment_simulation: bool = False
     outbox_poll_interval_seconds: float = 2.0
     outbox_batch_size: int = 20
     outbox_lease_ttl_seconds: int = 120
@@ -72,6 +74,21 @@ class Settings(BaseSettings):
         if not value.startswith("postgresql+asyncpg://"):
             raise ValueError("DATABASE_URL must use the 'postgresql+asyncpg://' scheme.")
         return value
+
+    @model_validator(mode="after")
+    def validate_payment_simulation_safeguards(self) -> "Settings":
+        """Reject local payment simulation outside APP_ENV='local' or when Stripe key is set."""
+        if not self.enable_local_payment_simulation:
+            return self
+        if self.app_env != "local":
+            raise ValueError(
+                "ENABLE_LOCAL_PAYMENT_SIMULATION can only be enabled when APP_ENV is 'local'."
+            )
+        if self.stripe_secret_key.strip():
+            raise ValueError(
+                "ENABLE_LOCAL_PAYMENT_SIMULATION cannot be enabled when STRIPE_SECRET_KEY is set."
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_production_safeguards(self) -> "Settings":

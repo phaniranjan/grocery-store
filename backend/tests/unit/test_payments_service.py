@@ -12,6 +12,7 @@ from app.core.exceptions import (
     AuthenticationError,
     ConflictError,
     ExternalServiceUnavailableError,
+    NotFoundError,
     PaymentRejectedError,
     ValidationDomainError,
 )
@@ -1023,3 +1024,161 @@ async def test_recover_stale_payments_refuses_mismatched_snapshot_amount_currenc
     assert summary.preserved_uncertain == 1
     assert summary.confirmed == 0
     assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+
+
+@pytest.mark.unit
+async def test_sync_customer_order_payment_verifies_stripe_state_and_is_idempotent() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _pa, _pb = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="sync-unit-1",
+    )
+    expected_cents = to_stripe_cents(confirm.total_amount)
+
+    # 1. IDOR check for another customer
+    with pytest.raises(NotFoundError, match="Order not found"):
+        await payment_svc.sync_customer_order_payment(user_id=uuid4(), order_id=confirm.order_id)
+
+    # 2. Non-success Stripe states keep PENDING_PAYMENT
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="requires_action",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(confirm.order_id),
+    )
+    await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+    assert state.payments[confirm.order_id].status == PaymentStatus.REQUIRES_PAYMENT.value
+
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="processing",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(confirm.order_id),
+    )
+    await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+    assert state.payments[confirm.order_id].status == PaymentStatus.AUTHORIZED.value
+
+    # 3. Underpaid / mismatched succeeded PaymentIntent is rejected without confirming
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="succeeded",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(confirm.order_id),
+        amount_received_cents=expected_cents - 100,
+    )
+    with pytest.raises(ConflictError) as mismatch_exc:
+        await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert mismatch_exc.value.code == "PAYMENT_VERIFICATION_MISMATCH"
+    assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+
+    # 4. Exact verified Stripe succeeded confirms order & commits holds
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="succeeded",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(confirm.order_id),
+        amount_received_cents=expected_cents,
+    )
+    await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert state.orders[confirm.order_id].status == OrderStatus.CONFIRMED.value
+    assert state.payments[confirm.order_id].status == PaymentStatus.SUCCEEDED.value
+    assert state.payments[confirm.order_id].amount_captured == confirm.total_amount
+    assert all(
+        r.status == StockReservationStatus.COMMITTED.value
+        for r in state.stock_reservations
+        if r.order_id == confirm.order_id
+    )
+
+    # 5. Repeated call after CONFIRMED is a safe idempotent no-op without extra Stripe calls
+    calls_before_repeat = gateway.retrieve_calls
+    await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert gateway.retrieve_calls == calls_before_repeat
+    assert state.orders[confirm.order_id].status == OrderStatus.CONFIRMED.value
+
+
+@pytest.mark.unit
+async def test_sync_customer_order_payment_canceled_releases_and_uncertain_preserves() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _pa, _pb = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="sync-cancel-1",
+    )
+    expected_cents = to_stripe_cents(confirm.total_amount)
+
+    gateway.retrieve_uncertain = True
+    with pytest.raises(ExternalServiceUnavailableError) as exc_info:
+        await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert exc_info.value.code == "PAYMENT_STATUS_UNCERTAIN"
+    assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+
+    gateway.retrieve_uncertain = False
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="canceled",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(confirm.order_id),
+    )
+    await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert state.orders[confirm.order_id].status == OrderStatus.CANCELLED.value
+    assert state.payments[confirm.order_id].status == PaymentStatus.CANCELLED.value
+
+    # Terminal CANCELLED state never regresses even if gateway later looks different
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="succeeded",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(confirm.order_id),
+        amount_received_cents=expected_cents,
+    )
+    await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
+    assert state.orders[confirm.order_id].status == OrderStatus.CANCELLED.value

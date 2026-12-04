@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 import httpx
@@ -713,3 +713,94 @@ class DeferredPaymentGateway:
         _ = (created_gte, created_lt)
         self._require_non_prod_env()
         return []
+
+
+class LocalSimulatedPaymentGateway(DeferredPaymentGateway):
+    """Explicitly enabled local-only PaymentIntent adapter for APP_ENV='local' browser tests."""
+
+    def __init__(self, *, app_env: str) -> None:
+        if app_env != "local":
+            raise ValueError("LocalSimulatedPaymentGateway can only be used in APP_ENV='local'.")
+        super().__init__(app_env=app_env)
+
+    def _require_non_prod_env(self, order_id: UUID | None = None) -> None:
+        if self._app_env != "local":
+            details = [{"order_id": str(order_id)}] if order_id is not None else []
+            raise ExternalServiceUnavailableError(
+                "Local payment simulation is forbidden outside APP_ENV='local'.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+                details=details,
+            )
+
+    async def initiate_payment(
+        self,
+        *,
+        order_id: UUID,
+        order_number: str,
+        amount_eur: Decimal,
+        amount_cents: int,
+        currency: str,
+        idempotency_key: str,
+    ) -> PaymentInitiationResult:
+        _ = (order_number, amount_eur)
+        self._require_non_prod_env(order_id)
+        suffix = idempotency_key.removeprefix("pi_create_")
+        intent_id = f"pi_sim_{suffix}"
+        existing = self._intents.get(intent_id)
+        if existing is not None:
+            status_map = {
+                "succeeded": PaymentStatus.SUCCEEDED,
+                "canceled": PaymentStatus.CANCELLED,
+            }
+            return PaymentInitiationResult(
+                payment_intent_id=intent_id,
+                client_secret=existing.client_secret or f"{intent_id}_secret_sim",
+                payment_status=status_map.get(existing.status, PaymentStatus.REQUIRES_PAYMENT),
+            )
+        secret = f"{intent_id}_secret_sim"
+        self._intents[intent_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=intent_id,
+            status="requires_payment_method",
+            amount_cents=amount_cents,
+            currency=currency.upper(),
+            client_secret=secret,
+            order_id_metadata=str(order_id),
+        )
+        return PaymentInitiationResult(
+            payment_intent_id=intent_id,
+            client_secret=secret,
+            payment_status=PaymentStatus.REQUIRES_PAYMENT,
+        )
+
+    def simulate_payment_outcome(
+        self,
+        *,
+        payment_intent_id: str,
+        order_id: UUID,
+        amount_cents: int,
+        outcome: Literal["succeeded", "canceled"],
+    ) -> StripePaymentIntentSnapshot:
+        """Transition a local simulated PaymentIntent to succeeded or canceled."""
+        self._require_non_prod_env(order_id)
+        if not payment_intent_id.startswith("pi_sim_"):
+            raise ValidationDomainError(
+                "Only local simulated PaymentIntents can be simulated.",
+                code="INVALID_SIMULATED_PAYMENT_INTENT",
+            )
+        existing = self._intents.get(payment_intent_id)
+        secret = (
+            existing.client_secret
+            if existing is not None and existing.client_secret
+            else f"{payment_intent_id}_secret_sim"
+        )
+        snapshot = StripePaymentIntentSnapshot(
+            payment_intent_id=payment_intent_id,
+            status=outcome,
+            amount_cents=amount_cents,
+            currency="EUR",
+            client_secret=secret,
+            order_id_metadata=str(order_id),
+            amount_received_cents=amount_cents if outcome == "succeeded" else None,
+        )
+        self._intents[payment_intent_id] = snapshot
+        return snapshot

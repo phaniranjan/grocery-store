@@ -756,3 +756,217 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
             assert pmt_full_row[1] == Decimal(b2_second_data["total_amount"])
             assert ref_row[0] == "SUCCEEDED"
             assert ref_row[1] == "re_pg_attr_full"
+
+        # 7. Customer POST /orders/{id}/sync-payment + concurrent webhook convergence in Postgres
+        sync_prod_id = UUID(
+            (
+                await client.post(
+                    "/api/v1/admin/products",
+                    json={
+                        "category_id": cat_id,
+                        "tax_category_id": str(std_tax_id),
+                        "sku": "SYNC-1",
+                        "name": "Irish Butter",
+                        "pricing_unit": "UNIT",
+                        "unit_display_label": "227g",
+                        "unit_price_incl_vat": "6.00",
+                        "deposit_amount_eur": "0.00",
+                        "initial_stock_qty": "5",
+                    },
+                    headers=mgr_hdr,
+                )
+            ).json()["id"]
+        )
+        sync_slot_id = UUID(
+            (
+                await client.post(
+                    "/api/v1/admin/slots",
+                    json={
+                        "slot_type": "COLLECTION",
+                        "slot_date": (now + timedelta(days=3)).date().isoformat(),
+                        "starts_at": (now + timedelta(days=3)).isoformat(),
+                        "ends_at": (now + timedelta(days=3, hours=2)).isoformat(),
+                        "cutoff_at": (now + timedelta(days=3) - timedelta(hours=2)).isoformat(),
+                        "max_orders": 5,
+                    },
+                    headers=mgr_hdr,
+                )
+            ).json()["id"]
+        )
+        _, sync_hdr = await _register_buyer("sync.pg@grocerystore.ie")
+        assert (
+            await client.post(
+                "/api/v1/cart/items",
+                json={"product_id": str(sync_prod_id), "quantity": "2"},
+                headers=sync_hdr,
+            )
+        ).status_code == 200
+        sync_conf = await client.post(
+            "/api/v1/checkout/confirm",
+            json={"fulfilment_type": "COLLECTION", "slot_id": str(sync_slot_id)},
+            headers={**sync_hdr, "Idempotency-Key": "pg-sync-confirm-1"},
+        )
+        assert sync_conf.status_code == 201
+        sync_data = sync_conf.json()
+        sync_oid = sync_data["order_id"]
+        sync_pi = sync_data["payment_intent_id"]
+        sync_cents = to_stripe_cents(Decimal(sync_data["total_amount"]))
+
+        # Processing state keeps order PENDING_PAYMENT
+        gateway.intents[sync_pi] = StripePaymentIntentSnapshot(
+            payment_intent_id=sync_pi,
+            status="processing",
+            amount_cents=sync_cents,
+            currency="EUR",
+            client_secret=sync_data["client_secret"],
+            order_id_metadata=sync_oid,
+        )
+        proc_sync = await client.post(f"/api/v1/orders/{sync_oid}/sync-payment", headers=sync_hdr)
+        assert proc_sync.status_code == 200
+        assert proc_sync.json()["status"] == "PENDING_PAYMENT"
+
+        # Stripe succeeds; concurrent sync-payment + webhook converge cleanly to CONFIRMED
+        gateway.intents[sync_pi] = StripePaymentIntentSnapshot(
+            payment_intent_id=sync_pi,
+            status="succeeded",
+            amount_cents=sync_cents,
+            currency="EUR",
+            client_secret=sync_data["client_secret"],
+            order_id_metadata=sync_oid,
+            amount_received_cents=sync_cents,
+        )
+        sync_wh_raw = json.dumps(
+            {
+                "id": "evt_pg_sync_race",
+                "type": "payment_intent.succeeded",
+                "data": {
+                    "object": {
+                        "id": sync_pi,
+                        "amount": sync_cents,
+                        "amount_received": sync_cents,
+                        "currency": "eur",
+                        "metadata": {"order_id": sync_oid},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        res_sync, res_wh = await asyncio.gather(
+            client.post(f"/api/v1/orders/{sync_oid}/sync-payment", headers=sync_hdr),
+            client.post(
+                "/api/v1/webhooks/stripe",
+                content=sync_wh_raw,
+                headers={
+                    "Stripe-Signature": _sign_stripe_event(
+                        sync_wh_raw, ts=int(datetime.now(UTC).timestamp())
+                    )
+                },
+            ),
+        )
+        assert res_sync.status_code == 200
+        assert res_wh.status_code == 200
+
+        async with engine.connect() as conn:
+            final_order_status = await conn.scalar(
+                text("SELECT status FROM orders WHERE id = :oid"),
+                {"oid": UUID(sync_oid)},
+            )
+            inv_row = (
+                await conn.execute(
+                    text(
+                        "SELECT on_hand_qty, reserved_qty "
+                        "FROM inventory_items WHERE product_id = :pid"
+                    ),
+                    {"pid": sync_prod_id},
+                )
+            ).one()
+            assert final_order_status == "CONFIRMED"
+            assert inv_row[0] == Decimal("3.000")
+            assert inv_row[1] == Decimal("0.000")
+
+
+@pytest.mark.integration
+async def test_postgres_local_simulation_and_seed_idempotency(
+    migrated_db: Settings,
+) -> None:
+    from scripts.seed_local_dev import LOCAL_SEED_CREDENTIALS, seed_local_database
+
+    local_settings = Settings(
+        app_env="local",
+        enable_local_payment_simulation=True,
+        database_url=migrated_db.database_url,
+    )
+    first_seed = await seed_local_database(local_settings)
+    second_seed = await seed_local_database(local_settings)
+    assert first_seed["products_seeded"] == 6
+    assert second_seed["products_seeded"] == 6
+    assert first_seed["slots_ensured"] == 18
+
+    app = create_app(local_settings)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": LOCAL_SEED_CREDENTIALS["customer_email"],
+                "password": LOCAL_SEED_CREDENTIALS["customer_password"],
+            },
+        )
+        assert login.status_code == 200
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        cfg = await client.get("/api/v1/checkout/config", headers=hdr)
+        assert cfg.status_code == 200
+        assert cfg.json()["payment_mode"] == "LOCAL_SIMULATED"
+        assert cfg.json()["local_simulation_enabled"] is True
+
+        prods = await client.get("/api/v1/catalogue/products")
+        assert prods.status_code == 200
+        milk_id = prods.json()["items"][0]["id"]
+        assert (
+            await client.post(
+                "/api/v1/cart/items",
+                json={"product_id": milk_id, "quantity": "8"},
+                headers=hdr,
+            )
+        ).status_code == 200
+
+        addrs = await client.get("/api/v1/customers/me/addresses", headers=hdr)
+        slots = await client.get("/api/v1/slots?type=DELIVERY", headers=hdr)
+        addr_id = addrs.json()[0]["id"]
+        slot_id = slots.json()["items"][0]["id"]
+
+        conf = await client.post(
+            "/api/v1/checkout/confirm",
+            json={"fulfilment_type": "DELIVERY", "slot_id": slot_id, "address_id": addr_id},
+            headers={**hdr, "Idempotency-Key": "pg-local-sim-1"},
+        )
+        assert conf.status_code == 201
+        order_id = conf.json()["order_id"]
+        assert conf.json()["payment_intent_id"].startswith("pi_sim_")
+
+        sim = await client.post(
+            f"/api/v1/orders/{order_id}/simulate-payment",
+            json={"outcome": "succeeded"},
+            headers=hdr,
+        )
+        assert sim.status_code == 200
+        sim_data = sim.json()
+        assert sim_data["status"] == "CONFIRMED"
+        assert sim_data["payment"]["status"] == "SUCCEEDED"
+        assert sim_data["payment"]["stripe_payment_intent_id"].startswith("pi_sim_")
+
+        engine = app.state.db_engine
+        async with engine.connect() as conn:
+            sim_audits = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM audit_logs "
+                    "WHERE entity_id = :oid AND action = 'LOCAL_SIMULATED_PAYMENT_EXECUTED'"
+                ),
+                {"oid": UUID(order_id)},
+            )
+            assert sim_audits == 1

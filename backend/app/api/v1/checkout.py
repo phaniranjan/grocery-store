@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Request, status
 
 from app.modules.auth.dependencies import get_current_user
 from app.modules.auth.schemas import AuthenticatedUserResponse
@@ -8,12 +8,44 @@ from app.modules.checkout.dependencies import get_checkout_service
 from app.modules.checkout.schemas import (
     CheckoutConfirmRequest,
     CheckoutConfirmResponse,
+    CheckoutPaymentConfigResponse,
     CheckoutPreviewRequest,
     CheckoutPreviewResponse,
 )
 from app.modules.checkout.service import CheckoutService
 
 router = APIRouter(prefix="/api/v1/checkout", tags=["checkout"])
+
+
+@router.get(
+    "/config",
+    response_model=CheckoutPaymentConfigResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Return non-secret runtime checkout payment configuration for storefront clients",
+)
+async def get_checkout_payment_config(
+    request: Request,
+    _: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
+) -> CheckoutPaymentConfigResponse:
+    settings = request.app.state.settings
+    if settings.stripe_secret_key.strip():
+        pub_key = settings.stripe_publishable_key.strip() or None
+        return CheckoutPaymentConfigResponse(
+            payment_mode="STRIPE",
+            stripe_publishable_key=pub_key,
+            local_simulation_enabled=False,
+        )
+    if settings.app_env == "local" and settings.enable_local_payment_simulation:
+        return CheckoutPaymentConfigResponse(
+            payment_mode="LOCAL_SIMULATED",
+            stripe_publishable_key=None,
+            local_simulation_enabled=True,
+        )
+    return CheckoutPaymentConfigResponse(
+        payment_mode="UNCONFIGURED",
+        stripe_publishable_key=None,
+        local_simulation_enabled=False,
+    )
 
 
 @router.post(

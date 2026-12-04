@@ -4,16 +4,20 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
+from app.core.money import to_stripe_cents
 from app.core.security import UserRole, create_access_token
 from app.main import create_app
 from app.modules.auth.dependencies import get_auth_service
 from app.modules.auth.models import UserModel
 from app.modules.catalogue.models import PricingUnit, ProductModel
+from app.modules.checkout.gateway import StripePaymentIntentSnapshot
 from app.modules.inventory.models import InventoryItemModel
 from app.modules.orders.dependencies import get_orders_service
 from app.modules.orders.models import OrderStatus, PickStatus
 from app.modules.orders.service import OrdersService
+from app.modules.payments.dependencies import get_payment_lifecycle_service
 from app.modules.payments.models import PaymentStatus
+from app.modules.payments.service import PaymentLifecycleService
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -41,7 +45,15 @@ def _build_orders_app(
         repo_factory=lambda _s: _MemoryOrdersRepo(state),
         now_fn=lambda: state.now,
     )
+    pay_svc = PaymentLifecycleService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        gateway=gw,
+        webhook_secret="whsec_api_orders_test_1234",
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
     app.dependency_overrides[get_orders_service] = lambda: svc
+    app.dependency_overrides[get_payment_lifecycle_service] = lambda: pay_svc
     app.dependency_overrides[get_auth_service] = lambda: _FakeAuthService(users)
     return app, settings, gw
 
@@ -252,3 +264,301 @@ async def test_customer_self_cancel_endpoint_returns_200_with_full_refund() -> N
         payload = resp.json()
         assert payload["status"] == OrderStatus.CANCELLED.value
         assert payload["payment"]["status"] == PaymentStatus.REFUNDED.value
+
+
+@pytest.mark.api
+async def test_customer_order_sync_payment_endpoint_contract_idor_and_idempotency() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    cust_user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    # Put order & payment back into PENDING_PAYMENT to simulate post-Stripe-Elements state
+    state.orders[order_id].status = OrderStatus.PENDING_PAYMENT.value
+    payment = state.payments[order_id]
+    payment.status = PaymentStatus.REQUIRES_PAYMENT.value
+    payment.amount_captured = Decimal("0.00")
+    for res in state.stock_reservations:
+        if res.order_id == order_id:
+            res.status = "ACTIVE"
+            inv = state.inventory[res.product_id]
+            inv.on_hand_qty += res.qty
+            inv.reserved_qty += res.qty
+
+    other_cust_id = uuid4()
+    users = {
+        cust_user_id: UserModel(
+            id=cust_user_id,
+            email="shopper@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+        other_cust_id: UserModel(
+            id=other_cust_id,
+            email="other@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+    }
+    app, settings, gw = _build_orders_app(state, users)
+    cust_token = create_access_token(
+        subject=str(cust_user_id), role=UserRole.CUSTOMER, settings=settings
+    )
+    other_token = create_access_token(
+        subject=str(other_cust_id), role=UserRole.CUSTOMER, settings=settings
+    )
+    expected_cents = to_stripe_cents(state.orders[order_id].total_amount)
+    gw.intents[payment.stripe_payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=payment.stripe_payment_intent_id,
+        status="processing",
+        amount_cents=expected_cents,
+        currency="EUR",
+        order_id_metadata=str(order_id),
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        unauth = await client.post(f"/api/v1/orders/{order_id}/sync-payment")
+        assert unauth.status_code == 401
+
+        idor = await client.post(
+            f"/api/v1/orders/{order_id}/sync-payment",
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        assert idor.status_code == 404
+
+        # Processing stays PENDING_PAYMENT; forged browser body is ignored
+        proc = await client.post(
+            f"/api/v1/orders/{order_id}/sync-payment",
+            json={"status": "CONFIRMED", "amount": "0.01"},
+            headers={"Authorization": f"Bearer {cust_token}"},
+        )
+        assert proc.status_code == 200
+        assert proc.json()["status"] == OrderStatus.PENDING_PAYMENT.value
+        assert proc.json()["payment"]["status"] == PaymentStatus.AUTHORIZED.value
+
+        # Server confirms only when Stripe reports succeeded with matching received amount
+        gw.intents[payment.stripe_payment_intent_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=payment.stripe_payment_intent_id,
+            status="succeeded",
+            amount_cents=expected_cents,
+            currency="EUR",
+            order_id_metadata=str(order_id),
+            amount_received_cents=expected_cents,
+        )
+        confirmed = await client.post(
+            f"/api/v1/orders/{order_id}/sync-payment",
+            headers={"Authorization": f"Bearer {cust_token}"},
+        )
+        assert confirmed.status_code == 200
+        assert confirmed.json()["status"] == OrderStatus.CONFIRMED.value
+        assert confirmed.json()["payment"]["status"] == PaymentStatus.SUCCEEDED.value
+        assert (
+            Decimal(confirmed.json()["payment"]["amount_captured"])
+            == state.orders[order_id].total_amount
+        )
+
+        # Idempotent repeat call keeps CONFIRMED
+        repeat = await client.post(
+            f"/api/v1/orders/{order_id}/sync-payment",
+            headers={"Authorization": f"Bearer {cust_token}"},
+        )
+        assert repeat.status_code == 200
+        assert repeat.json()["status"] == OrderStatus.CONFIRMED.value
+
+
+@pytest.mark.api
+async def test_local_payment_simulation_endpoint_guards_lifecycle_and_audit_logs() -> None:
+    from app.modules.checkout.dependencies import get_checkout_service, get_payment_gateway
+    from app.modules.checkout.gateway import LocalSimulatedPaymentGateway
+    from app.modules.checkout.service import CheckoutService
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    cust_user_id, _addr, deliv_slot_id, coll_slot_id, prod_a_id, _pb = _seed_checkout_world(state)
+    users = {
+        cust_user_id: UserModel(
+            id=cust_user_id,
+            email="shopper@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
+    }
+
+    # 1. With enable_local_payment_simulation=False, config reports disabled & simulate returns 404
+    from app.modules.checkout.gateway import DeferredPaymentGateway
+
+    disabled_settings = Settings(app_env="local", enable_local_payment_simulation=False)
+    disabled_app = create_app(disabled_settings)
+    deferred_gw = DeferredPaymentGateway(app_env="local")
+    disabled_orders_svc = OrdersService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=deferred_gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    disabled_pay_svc = PaymentLifecycleService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        gateway=deferred_gw,
+        webhook_secret="whsec_local_disabled_1234",
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    disabled_app.dependency_overrides[get_orders_service] = lambda: disabled_orders_svc
+    disabled_app.dependency_overrides[get_payment_lifecycle_service] = lambda: disabled_pay_svc
+    disabled_app.dependency_overrides[get_auth_service] = lambda: _FakeAuthService(users)
+    disabled_token = create_access_token(
+        subject=str(cust_user_id), role=UserRole.CUSTOMER, settings=disabled_settings
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=disabled_app), base_url="http://testserver"
+    ) as client:
+        cfg = await client.get(
+            "/api/v1/checkout/config",
+            headers={"Authorization": f"Bearer {disabled_token}"},
+        )
+        assert cfg.status_code == 200
+        assert cfg.json()["local_simulation_enabled"] is False
+        assert cfg.json()["payment_mode"] == "UNCONFIGURED"
+
+        blocked = await client.post(
+            f"/api/v1/orders/{uuid4()}/simulate-payment",
+            json={"outcome": "succeeded"},
+            headers={"Authorization": f"Bearer {disabled_token}"},
+        )
+        assert blocked.status_code == 404
+        assert blocked.json()["error"]["code"] == "SIMULATION_DISABLED"
+
+    # 2. Explicitly enabled in APP_ENV=local exercises full real checkout & confirmation lifecycle
+    sim_settings = Settings(app_env="local", enable_local_payment_simulation=True)
+    sim_app = create_app(sim_settings)
+    sim_gw = LocalSimulatedPaymentGateway(app_env="local")
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=sim_gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    orders_svc = OrdersService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=sim_gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    pay_svc = PaymentLifecycleService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        gateway=sim_gw,
+        webhook_secret="whsec_local_sim_1234",
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    sim_app.dependency_overrides[get_payment_gateway] = lambda: sim_gw
+    sim_app.dependency_overrides[get_checkout_service] = lambda: checkout_svc
+    sim_app.dependency_overrides[get_orders_service] = lambda: orders_svc
+    sim_app.dependency_overrides[get_payment_lifecycle_service] = lambda: pay_svc
+    sim_app.dependency_overrides[get_auth_service] = lambda: _FakeAuthService(users)
+    sim_token = create_access_token(
+        subject=str(cust_user_id), role=UserRole.CUSTOMER, settings=sim_settings
+    )
+    sim_hdr = {"Authorization": f"Bearer {sim_token}"}
+
+    # Cart initially holds prod_a + prod_b; checkout Collection -> simulate
+    initial_on_hand_a = state.inventory[prod_a_id].on_hand_qty
+    async with AsyncClient(
+        transport=ASGITransport(app=sim_app), base_url="http://testserver"
+    ) as client:
+        cfg_sim = await client.get("/api/v1/checkout/config", headers=sim_hdr)
+        assert cfg_sim.status_code == 200
+        assert cfg_sim.json()["local_simulation_enabled"] is True
+        assert cfg_sim.json()["payment_mode"] == "LOCAL_SIMULATED"
+
+        conf = await client.post(
+            "/api/v1/checkout/confirm",
+            json={"fulfilment_type": "COLLECTION", "slot_id": str(coll_slot_id)},
+            headers={**sim_hdr, "Idempotency-Key": "sim-flow-1"},
+        )
+        assert conf.status_code == 201
+        conf_data = conf.json()
+        assert conf_data["status"] == OrderStatus.PENDING_PAYMENT.value
+        assert conf_data["payment_intent_id"].startswith("pi_sim_")
+        assert state.inventory[prod_a_id].reserved_qty > Decimal("0.000")
+
+        sim_ok = await client.post(
+            f"/api/v1/orders/{conf_data['order_id']}/simulate-payment",
+            json={"outcome": "succeeded"},
+            headers=sim_hdr,
+        )
+        assert sim_ok.status_code == 200
+        sim_body = sim_ok.json()
+        assert sim_body["status"] == OrderStatus.CONFIRMED.value
+        assert sim_body["payment"]["status"] == PaymentStatus.SUCCEEDED.value
+        assert sim_body["payment"]["stripe_payment_intent_id"].startswith("pi_sim_")
+        assert state.inventory[prod_a_id].reserved_qty == Decimal("0.000")
+        assert state.inventory[prod_a_id].on_hand_qty < initial_on_hand_a
+        assert any(
+            log.action == "LOCAL_SIMULATED_PAYMENT_EXECUTED"
+            and log.after_state is not None
+            and log.after_state.get("payment_mode") == "LOCAL_SIMULATED"
+            for log in state.audit_logs
+        )
+        assert any(
+            "LOCAL_SIMULATED" in (hist.reason or "")
+            for hist in state.status_history
+            if hist.order_id == UUID(conf_data["order_id"])
+        )
+
+        # Simulated canceled failure releases slot & stock holds via release_pending_order_holds
+        from app.modules.cart.models import CartItemModel
+        from app.modules.customers.models import SubstitutionPreference
+
+        cart_id = next(iter(state.carts.values())).id
+        state.cart_items[(cart_id, prod_a_id)] = CartItemModel(
+            id=uuid4(),
+            cart_id=cart_id,
+            product_id=prod_a_id,
+            quantity=Decimal("2.000"),
+            substitution_pref=SubstitutionPreference.ALLOW_SIMILAR.value,
+            unit_price_snapshot_eur=state.products[prod_a_id].unit_price_incl_vat,
+            deposit_snapshot_eur=state.products[prod_a_id].deposit_amount_eur,
+            tax_rate_snapshot=Decimal("0.2300"),
+        )
+        reserved_slots_before = state.slots[deliv_slot_id].reserved_count
+        addr_id = next(iter(state.addresses.keys()))
+        conf2 = await client.post(
+            "/api/v1/checkout/confirm",
+            json={
+                "fulfilment_type": "DELIVERY",
+                "slot_id": str(deliv_slot_id),
+                "address_id": str(addr_id),
+            },
+            headers={**sim_hdr, "Idempotency-Key": "sim-flow-2"},
+        )
+        assert conf2.status_code == 201
+        conf2_id = conf2.json()["order_id"]
+        assert state.slots[deliv_slot_id].reserved_count == reserved_slots_before + 1
+
+        sim_cancel = await client.post(
+            f"/api/v1/orders/{conf2_id}/simulate-payment",
+            json={"outcome": "canceled"},
+            headers=sim_hdr,
+        )
+        assert sim_cancel.status_code == 200
+        assert sim_cancel.json()["status"] == OrderStatus.CANCELLED.value
+        assert sim_cancel.json()["payment"]["status"] == PaymentStatus.CANCELLED.value
+        assert state.slots[deliv_slot_id].reserved_count == reserved_slots_before
+        assert state.inventory[prod_a_id].reserved_qty == Decimal("0.000")

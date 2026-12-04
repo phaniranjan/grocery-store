@@ -1,5 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -50,6 +51,14 @@ class CheckoutPreviewRequest(_BaseCheckoutRequest):
 
 class CheckoutConfirmRequest(_BaseCheckoutRequest):
     """Customer request payload to create a PENDING_PAYMENT order and lock holds."""
+
+
+class CheckoutPaymentConfigResponse(BaseModel):
+    """Non-secret runtime checkout payment configuration exposed to authenticated clients."""
+
+    payment_mode: Literal["STRIPE", "LOCAL_SIMULATED", "UNCONFIGURED"]
+    stripe_publishable_key: str | None = None
+    local_simulation_enabled: bool = False
 
 
 class CheckoutLinePreviewResponse(BaseModel):
