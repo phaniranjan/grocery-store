@@ -617,3 +617,142 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
                 text("SELECT status FROM refunds WHERE id = :rid"), {"rid": stuck_refund_id}
             )
             assert rec_status == "SUCCEEDED"
+
+        # 6. charge.refunded partial vs attributed reconciliation in Postgres
+        b2_second_oid = UUID(b2_second_data["order_id"])
+        wh_pending_ref_id = uuid4()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE payments SET status = 'SUCCEEDED', amount_refunded = 0.00 "
+                    "WHERE order_id = :oid"
+                ),
+                {"oid": b2_second_oid},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO refunds (id, payment_id, order_id, stripe_refund_id, amount, "
+                    "reason, status, created_at) "
+                    "VALUES (:rid, (SELECT id FROM payments WHERE order_id = :oid), :oid, "
+                    "NULL, :amt, 'EXPIRY_RACE_AUTO_REFUND', 'PENDING', :ts)"
+                ),
+                {
+                    "rid": wh_pending_ref_id,
+                    "oid": b2_second_oid,
+                    "amt": Decimal(b2_second_data["total_amount"]),
+                    "ts": datetime.now(UTC),
+                },
+            )
+
+        b2_cents = to_stripe_cents(Decimal(b2_second_data["total_amount"]))
+        partial_chg_raw = json.dumps(
+            {
+                "id": "evt_pg_chg_partial",
+                "type": "charge.refunded",
+                "data": {
+                    "object": {
+                        "payment_intent": b2_second_data["payment_intent_id"],
+                        "amount": b2_cents,
+                        "amount_captured": b2_cents,
+                        "amount_refunded": 200,
+                        "currency": "eur",
+                        "refunds": {
+                            "data": [
+                                {
+                                    "id": "re_pg_manual_200",
+                                    "amount": 200,
+                                    "currency": "eur",
+                                    "status": "succeeded",
+                                    "payment_intent": b2_second_data["payment_intent_id"],
+                                }
+                            ]
+                        },
+                        "metadata": {"order_id": b2_second_data["order_id"]},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        partial_chg_resp = await client.post(
+            "/api/v1/webhooks/stripe",
+            content=partial_chg_raw,
+            headers={
+                "Stripe-Signature": _sign_stripe_event(
+                    partial_chg_raw, ts=int(datetime.now(UTC).timestamp())
+                )
+            },
+        )
+        assert partial_chg_resp.status_code == 200
+
+        async with engine.connect() as conn:
+            pmt_partial_row = (
+                await conn.execute(
+                    text("SELECT status, amount_refunded FROM payments WHERE order_id = :oid"),
+                    {"oid": b2_second_oid},
+                )
+            ).one()
+            ref_still_pending = await conn.scalar(
+                text("SELECT status FROM refunds WHERE id = :rid"), {"rid": wh_pending_ref_id}
+            )
+            assert pmt_partial_row[0] == "PARTIALLY_REFUNDED"
+            assert pmt_partial_row[1] == Decimal("2.00")
+            assert ref_still_pending == "PENDING"
+
+        full_chg_raw = json.dumps(
+            {
+                "id": "evt_pg_chg_full",
+                "type": "charge.refunded",
+                "data": {
+                    "object": {
+                        "payment_intent": b2_second_data["payment_intent_id"],
+                        "amount": b2_cents,
+                        "amount_captured": b2_cents,
+                        "amount_refunded": b2_cents,
+                        "currency": "eur",
+                        "refunds": {
+                            "data": [
+                                {
+                                    "id": "re_pg_attr_full",
+                                    "amount": b2_cents,
+                                    "currency": "eur",
+                                    "status": "succeeded",
+                                    "payment_intent": b2_second_data["payment_intent_id"],
+                                    "metadata": {
+                                        "idempotency_key": f"refund_expiry_{b2_second_oid}",
+                                        "system_reason": "EXPIRY_RACE_AUTO_REFUND",
+                                    },
+                                }
+                            ]
+                        },
+                        "metadata": {"order_id": b2_second_data["order_id"]},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        full_chg_resp = await client.post(
+            "/api/v1/webhooks/stripe",
+            content=full_chg_raw,
+            headers={
+                "Stripe-Signature": _sign_stripe_event(
+                    full_chg_raw, ts=int(datetime.now(UTC).timestamp())
+                )
+            },
+        )
+        assert full_chg_resp.status_code == 200
+
+        async with engine.connect() as conn:
+            pmt_full_row = (
+                await conn.execute(
+                    text("SELECT status, amount_refunded FROM payments WHERE order_id = :oid"),
+                    {"oid": b2_second_oid},
+                )
+            ).one()
+            ref_row = (
+                await conn.execute(
+                    text("SELECT status, stripe_refund_id FROM refunds WHERE id = :rid"),
+                    {"rid": wh_pending_ref_id},
+                )
+            ).one()
+            assert pmt_full_row[0] == "REFUNDED"
+            assert pmt_full_row[1] == Decimal(b2_second_data["total_amount"])
+            assert ref_row[0] == "SUCCEEDED"
+            assert ref_row[1] == "re_pg_attr_full"

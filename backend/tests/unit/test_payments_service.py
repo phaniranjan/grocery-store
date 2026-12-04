@@ -803,7 +803,7 @@ async def test_pending_refund_reconciled_by_recovery_and_charge_refunded_webhook
     assert pmt.status == PaymentStatus.REFUNDED.value
     assert len(state.outbox_jobs) == 1
 
-    # Path B: charge.refunded webhook also resolves a PENDING refund when arriving first
+    # Path B: charge.refunded reconciliation strictly verifies identity, status, and exact amount
     stuck_refund2 = RefundModel(
         id=uuid4(),
         payment_id=pmt.id,
@@ -816,10 +816,85 @@ async def test_pending_refund_reconciled_by_recovery_and_charge_refunded_webhook
     )
     state.refunds.append(stuck_refund2)
     pmt.status = PaymentStatus.SUCCEEDED.value
-    pmt.amount_refunded = ZERO_EUR = Decimal("0.00")
-    _ = ZERO_EUR
+    pmt.amount_refunded = Decimal("0.00")
     cents = to_stripe_cents(order.total_amount)
-    charge_evt = json.dumps(
+
+    # B1: Manual partial refund (no idempotency_key) leaves local PENDING untouched
+    partial_evt = json.dumps(
+        {
+            "id": "evt_chg_partial_1",
+            "type": "charge.refunded",
+            "data": {
+                "object": {
+                    "payment_intent": pmt.stripe_payment_intent_id,
+                    "amount": cents,
+                    "amount_captured": cents,
+                    "amount_refunded": 300,
+                    "currency": "eur",
+                    "refunds": {
+                        "data": [
+                            {
+                                "id": "re_manual_partial",
+                                "amount": 300,
+                                "currency": "eur",
+                                "status": "succeeded",
+                                "payment_intent": pmt.stripe_payment_intent_id,
+                                "metadata": {},
+                            }
+                        ]
+                    },
+                    "metadata": {"order_id": str(order.id)},
+                }
+            },
+        }
+    ).encode("utf-8")
+    partial_ack = await payment_svc.process_stripe_webhook(
+        raw_body=partial_evt,
+        signature_header=_sign_payload(partial_evt, timestamp=int(now.timestamp())),
+    )
+    assert partial_ack.outcome == "refund_synced"
+    assert pmt.status == PaymentStatus.PARTIALLY_REFUNDED.value
+    assert pmt.amount_refunded == Decimal("3.00")
+    assert stuck_refund2.status == RefundStatus.PENDING.value
+
+    # B2: Full amount_refunded without matching idempotency_key/stripe_refund_id leaves PENDING
+    unattributed_full = json.dumps(
+        {
+            "id": "evt_chg_unattr_1",
+            "type": "charge.refunded",
+            "data": {
+                "object": {
+                    "payment_intent": pmt.stripe_payment_intent_id,
+                    "amount": cents,
+                    "amount_captured": cents,
+                    "amount_refunded": cents,
+                    "currency": "eur",
+                    "refunds": {
+                        "data": [
+                            {
+                                "id": "re_manual_other",
+                                "amount": cents,
+                                "currency": "eur",
+                                "status": "succeeded",
+                                "payment_intent": pmt.stripe_payment_intent_id,
+                                "metadata": {},
+                            }
+                        ]
+                    },
+                    "metadata": {"order_id": str(order.id)},
+                }
+            },
+        }
+    ).encode("utf-8")
+    await payment_svc.process_stripe_webhook(
+        raw_body=unattributed_full,
+        signature_header=_sign_payload(unattributed_full, timestamp=int(now.timestamp())),
+    )
+    assert stuck_refund2.status == RefundStatus.PENDING.value
+    assert stuck_refund2.stripe_refund_id is None
+
+    # B3: Attributed charge.refunded matching PI + idempotency_key + exact amount reconciles PENDING
+    attributed_evt = json.dumps(
         {
             "id": "evt_chg_ref_1",
             "type": "charge.refunded",
@@ -830,20 +905,79 @@ async def test_pending_refund_reconciled_by_recovery_and_charge_refunded_webhook
                     "amount_captured": cents,
                     "amount_refunded": cents,
                     "currency": "eur",
-                    "refunds": {"data": [{"id": "re_from_charge_wh"}]},
+                    "refunds": {
+                        "data": [
+                            {
+                                "id": "re_from_charge_wh",
+                                "amount": cents,
+                                "currency": "eur",
+                                "status": "succeeded",
+                                "payment_intent": pmt.stripe_payment_intent_id,
+                                "metadata": {
+                                    "idempotency_key": f"refund_expiry_{order.id}",
+                                    "system_reason": "EXPIRY_RACE_AUTO_REFUND",
+                                },
+                            }
+                        ]
+                    },
                     "metadata": {"order_id": str(order.id)},
                 }
             },
         }
     ).encode("utf-8")
     ack = await payment_svc.process_stripe_webhook(
-        raw_body=charge_evt,
-        signature_header=_sign_payload(charge_evt, timestamp=int(now.timestamp())),
+        raw_body=attributed_evt,
+        signature_header=_sign_payload(attributed_evt, timestamp=int(now.timestamp())),
     )
     assert ack.outcome == "refund_synced"
     assert stuck_refund2.status == RefundStatus.SUCCEEDED.value
     assert stuck_refund2.stripe_refund_id == "re_from_charge_wh"
     assert pmt.status == PaymentStatus.REFUNDED.value
+
+    # B4: Stored stripe_refund_id on PENDING refund reconciles on matching status & exact amount
+    stored_pending = RefundModel(
+        id=uuid4(),
+        payment_id=pmt.id,
+        order_id=order.id,
+        stripe_refund_id="re_stored_1",
+        amount=Decimal("2.00"),
+        reason="ADMIN_MANUAL_REFUND",
+        status=RefundStatus.PENDING.value,
+        created_at=now,
+    )
+    state.refunds.append(stored_pending)
+    stored_evt = json.dumps(
+        {
+            "id": "evt_chg_stored_1",
+            "type": "charge.refunded",
+            "data": {
+                "object": {
+                    "payment_intent": pmt.stripe_payment_intent_id,
+                    "amount": cents,
+                    "amount_captured": cents,
+                    "amount_refunded": cents,
+                    "currency": "eur",
+                    "refunds": {
+                        "data": [
+                            {
+                                "id": "re_stored_1",
+                                "amount": 200,
+                                "currency": "eur",
+                                "status": "succeeded",
+                                "payment_intent": pmt.stripe_payment_intent_id,
+                            }
+                        ]
+                    },
+                    "metadata": {"order_id": str(order.id)},
+                }
+            },
+        }
+    ).encode("utf-8")
+    await payment_svc.process_stripe_webhook(
+        raw_body=stored_evt,
+        signature_header=_sign_payload(stored_evt, timestamp=int(now.timestamp())),
+    )
+    assert stored_pending.status == RefundStatus.SUCCEEDED.value
 
 
 @pytest.mark.unit

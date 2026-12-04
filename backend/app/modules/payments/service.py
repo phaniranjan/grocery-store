@@ -58,6 +58,17 @@ _EXPIRY_RACE_REASON = "EXPIRY_RACE_AUTO_REFUND"
 
 
 @dataclass(frozen=True)
+class _ExtractedStripeRefund:
+    stripe_refund_id: str
+    amount_cents: int | None
+    currency: str | None
+    status: str | None
+    payment_intent_id: str | None
+    idempotency_key: str | None
+    system_reason: str | None
+
+
+@dataclass(frozen=True)
 class _ExtractedStripeEvent:
     payment_intent_id: str | None
     meta_order_id: UUID | None
@@ -65,7 +76,7 @@ class _ExtractedStripeEvent:
     intent_amount_cents: int | None
     received_amount_cents: int | None
     refunded_amount_cents: int | None
-    refund_ids: tuple[str, ...]
+    refunds: tuple[_ExtractedStripeRefund, ...]
 
 
 def _utc_now() -> datetime:
@@ -112,7 +123,7 @@ def _extract_event_details(
             intent_amount_cents=_parse_non_bool_int(event_obj.get("amount")),
             received_amount_cents=_parse_non_bool_int(event_obj.get("amount_received")),
             refunded_amount_cents=None,
-            refund_ids=(),
+            refunds=(),
         )
 
     if event_type == "charge.refunded":
@@ -122,11 +133,42 @@ def _extract_event_details(
         if captured_cents is None:
             captured_cents = _parse_non_bool_int(event_obj.get("amount"))
         refunds_container = event_obj.get("refunds")
-        refund_ids: list[str] = []
+        extracted_refunds: list[_ExtractedStripeRefund] = []
         if isinstance(refunds_container, dict) and isinstance(refunds_container.get("data"), list):
             for entry in refunds_container["data"]:
-                if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]:
-                    refund_ids.append(entry["id"])
+                if not isinstance(entry, dict):
+                    continue
+                raw_rid = entry.get("id")
+                if not isinstance(raw_rid, str) or not raw_rid:
+                    continue
+                r_currency = entry.get("currency")
+                r_status = entry.get("status")
+                r_pi = entry.get("payment_intent")
+                raw_r_meta = entry.get("metadata")
+                r_meta = raw_r_meta if isinstance(raw_r_meta, dict) else {}
+                r_idem = r_meta.get("idempotency_key")
+                r_reason = r_meta.get("system_reason")
+                extracted_refunds.append(
+                    _ExtractedStripeRefund(
+                        stripe_refund_id=raw_rid,
+                        amount_cents=_parse_non_bool_int(entry.get("amount")),
+                        currency=(
+                            r_currency.upper()
+                            if isinstance(r_currency, str) and r_currency
+                            else None
+                        ),
+                        status=(
+                            r_status.strip().lower()
+                            if isinstance(r_status, str) and r_status
+                            else None
+                        ),
+                        payment_intent_id=(r_pi if isinstance(r_pi, str) and r_pi else None),
+                        idempotency_key=(r_idem if isinstance(r_idem, str) and r_idem else None),
+                        system_reason=(
+                            r_reason if isinstance(r_reason, str) and r_reason else None
+                        ),
+                    )
+                )
         return _ExtractedStripeEvent(
             payment_intent_id=pi_id,
             meta_order_id=meta_order_id,
@@ -134,7 +176,7 @@ def _extract_event_details(
             intent_amount_cents=captured_cents,
             received_amount_cents=None,
             refunded_amount_cents=_parse_non_bool_int(event_obj.get("amount_refunded")),
-            refund_ids=tuple(refund_ids),
+            refunds=tuple(extracted_refunds),
         )
 
     return _ExtractedStripeEvent(
@@ -144,7 +186,7 @@ def _extract_event_details(
         intent_amount_cents=None,
         received_amount_cents=None,
         refunded_amount_cents=None,
-        refund_ids=(),
+        refunds=(),
     )
 
 
@@ -234,11 +276,41 @@ def _validate_webhook_event_against_order(
             code="PAYMENT_AMOUNT_MISMATCH",
         )
 
-    if event_type == "charge.refunded" and extracted.currency != "EUR":
-        raise ValidationDomainError(
-            "charge.refunded event must declare EUR currency.",
-            code="PAYMENT_CURRENCY_MISMATCH",
-        )
+    if event_type == "charge.refunded":
+        if extracted.currency != "EUR":
+            raise ValidationDomainError(
+                "charge.refunded event must declare EUR currency.",
+                code="PAYMENT_CURRENCY_MISMATCH",
+            )
+        if extracted.intent_amount_cents is None or extracted.refunded_amount_cents is None:
+            raise ValidationDomainError(
+                "charge.refunded event must include amount_captured/amount and amount_refunded.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+        if extracted.intent_amount_cents > expected_cents:
+            raise ValidationDomainError(
+                "charge.refunded captured amount exceeds order total.",
+                code="PAYMENT_AMOUNT_MISMATCH",
+            )
+        if extracted.refunded_amount_cents > extracted.intent_amount_cents:
+            raise ValidationDomainError(
+                "charge.refunded cumulative amount_refunded exceeds captured amount.",
+                code="PAYMENT_AMOUNT_MISMATCH",
+            )
+        for refund_item in extracted.refunds:
+            if refund_item.currency is not None and refund_item.currency != "EUR":
+                raise ValidationDomainError(
+                    f"Unsupported Stripe refund currency '{refund_item.currency}'; expected EUR.",
+                    code="PAYMENT_CURRENCY_MISMATCH",
+                )
+            if (
+                refund_item.payment_intent_id is not None
+                and refund_item.payment_intent_id != extracted.payment_intent_id
+            ):
+                raise ConflictError(
+                    "Stripe refund PaymentIntent ID does not match charge PaymentIntent.",
+                    code="PAYMENT_INTENT_MISMATCH",
+                )
     return _cents_to_eur(extracted.intent_amount_cents)
 
 
@@ -513,17 +585,18 @@ class PaymentLifecycleService:
                 payment = await repo.get_payment_by_order_id(resolved_order_id, for_update=True)
                 if payment is not None:
                     refunded_eur = _cents_to_eur(extracted.refunded_amount_cents)
+                    assert refunded_eur is not None
                     captured_floor = max(
                         payment.amount_captured,
                         validated_amount_eur if validated_amount_eur is not None else ZERO_EUR,
                     )
                     payment.amount_captured = captured_floor
-                    target_refunded = refunded_eur if refunded_eur is not None else captured_floor
-                    new_refunded = min(
-                        captured_floor, max(payment.amount_refunded, target_refunded)
-                    )
+                    new_refunded = min(captured_floor, max(payment.amount_refunded, refunded_eur))
                     payment.amount_refunded = quantize_eur(new_refunded)
-                    if captured_floor > ZERO_EUR and payment.amount_refunded >= captured_floor:
+                    if (
+                        payment.amount_captured > ZERO_EUR
+                        and payment.amount_refunded >= payment.amount_captured
+                    ):
                         payment.status = PaymentStatus.REFUNDED.value
                     elif payment.amount_refunded > ZERO_EUR:
                         payment.status = PaymentStatus.PARTIALLY_REFUNDED.value
@@ -970,15 +1043,63 @@ class PaymentLifecycleService:
         now: datetime,
     ) -> None:
         refunds = await repo.list_refunds_for_order(order.id, for_update=True)
-        matched_stripe_refund_id = extracted.refund_ids[0] if extracted.refund_ids else None
+        bound_refund_ids: set[str] = {
+            r.stripe_refund_id
+            for r in refunds
+            if r.stripe_refund_id is not None and r.status == RefundStatus.SUCCEEDED.value
+        }
+
         for entry in refunds:
             if entry.status != RefundStatus.PENDING.value:
                 continue
-            if payment.amount_refunded < entry.amount:
+
+            expected_cents = to_stripe_cents(entry.amount)
+            expected_idem_key = (
+                f"refund_expiry_{order.id}"
+                if entry.reason == _EXPIRY_RACE_REASON
+                else f"refund_{entry.id}"
+            )
+
+            # Match strictly by stored stripe_refund_id OR (PaymentIntent + idempotency_key)
+            if entry.stripe_refund_id is not None:
+                id_matches = [
+                    r for r in extracted.refunds if r.stripe_refund_id == entry.stripe_refund_id
+                ]
+                if len(id_matches) != 1:
+                    continue
+                matched = id_matches[0]
+                if matched.status in ("failed", "canceled"):
+                    entry.status = RefundStatus.FAILED.value
+                    continue
+            else:
+                idem_matches = [
+                    r
+                    for r in extracted.refunds
+                    if r.stripe_refund_id not in bound_refund_ids
+                    and r.idempotency_key == expected_idem_key
+                    and (r.system_reason is None or r.system_reason == entry.reason)
+                    and r.payment_intent_id in (None, payment.stripe_payment_intent_id)
+                ]
+                if len(idem_matches) != 1:
+                    continue
+                matched = idem_matches[0]
+                if matched.status in ("failed", "canceled"):
+                    entry.status = RefundStatus.FAILED.value
+                    continue
+
+            # Must be succeeded, EUR, exact amount match, and covered by cumulative refunded total
+            if (
+                matched.status != "succeeded"
+                or matched.currency not in (None, "EUR")
+                or matched.amount_cents != expected_cents
+                or payment.amount_refunded < entry.amount
+            ):
                 continue
+
+            bound_refund_ids.add(matched.stripe_refund_id)
+            entry.stripe_refund_id = matched.stripe_refund_id
             entry.status = RefundStatus.SUCCEEDED.value
-            if entry.stripe_refund_id is None and matched_stripe_refund_id is not None:
-                entry.stripe_refund_id = matched_stripe_refund_id
+
             if entry.reason == _EXPIRY_RACE_REASON:
                 await repo.enqueue_outbox_job_idempotent(
                     OutboxJobModel(
@@ -991,7 +1112,7 @@ class PaymentLifecycleService:
                             "order_number": order.order_number,
                             "customer_id": str(order.customer_id),
                             "refund_amount": f"{entry.amount:.2f}",
-                            "stripe_refund_id": entry.stripe_refund_id or stripe_event_id,
+                            "stripe_refund_id": matched.stripe_refund_id or stripe_event_id,
                         },
                         next_retry_at=now,
                         status="PENDING",

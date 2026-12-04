@@ -379,6 +379,7 @@ class StripeHttpPaymentGateway:
                 "payment_intent": payment_intent_id,
                 "amount": str(amount_cents),
                 "metadata[system_reason]": reason[:200],
+                "metadata[idempotency_key]": idempotency_key[:500],
             },
         )
         if response.status_code == 200:
