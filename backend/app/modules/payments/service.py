@@ -40,6 +40,7 @@ from app.modules.payments.schemas import (
     StripeWebhookAckResponse,
 )
 from app.modules.payments.transitions import (
+    classify_stripe_refund_result,
     confirm_pending_order_payment,
     recompute_payment_refund_totals,
     release_pending_order_holds,
@@ -1228,6 +1229,15 @@ class PaymentLifecycleService:
             reason=reason,
             idempotency_key=idempotency_key,
         )
+        classification = classify_stripe_refund_result(
+            refund_result,
+            expected_amount_eur=refund_amount_eur,
+        )
+        if classification == "FAILED":
+            raise PaymentRejectedError(
+                f"Stripe refund returned terminal status '{refund_result.status}'.",
+                code="REFUND_REJECTED",
+            )
 
         now = self._now_fn()
         transitioned = False
@@ -1249,6 +1259,24 @@ class PaymentLifecycleService:
                 ):
                     target_refund = entry
                     break
+
+            if classification == "AMOUNT_MISMATCH":
+                if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
+                    target_refund.locked_by = None
+                    target_refund.lease_expires_at = None
+                await uow.commit()
+                raise ExternalServiceUnavailableError(
+                    "Stripe refund amount did not match expected pending amount.",
+                    code="REFUND_AMOUNT_MISMATCH",
+                )
+
+            if classification == "PENDING":
+                if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
+                    target_refund.stripe_refund_id = refund_result.stripe_refund_id
+                    target_refund.locked_by = None
+                    target_refund.lease_expires_at = None
+                await uow.commit()
+                return False
 
             if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
                 target_refund.stripe_refund_id = refund_result.stripe_refund_id

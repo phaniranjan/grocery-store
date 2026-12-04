@@ -281,3 +281,153 @@ async def test_postgres_admin_manual_refund_concurrency_idempotency_and_recovery
             assert outbox_count == 3  # All 3 refunds (incl. recovery-finalized €5) notified cleanly
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_admin_manual_refund_pending_status_and_active_lease_guard(
+    admin_refund_migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine, create_session_factory
+    from app.core.exceptions import IdempotencyInProgressError
+
+    engine = create_db_engine(admin_refund_migrated_db)
+    session_factory = create_session_factory(engine)
+    clock = {"now": datetime.now(UTC)}
+
+    class _StatusControllingPgGateway(_PostgresOrdersGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.return_pending = False
+            self.block_event: asyncio.Event | None = None
+            self.entered_event: asyncio.Event | None = None
+
+        async def create_refund(
+            self,
+            *,
+            payment_intent_id: str,
+            amount_cents: int,
+            reason: str,
+            idempotency_key: str,
+        ) -> StripeRefundResult:
+            if self.entered_event is not None:
+                self.entered_event.set()
+            if self.block_event is not None:
+                await self.block_event.wait()
+            if self.return_pending:
+                self.refund_calls += 1
+                return StripeRefundResult(
+                    stripe_refund_id=f"re_pending_{idempotency_key}",
+                    status="pending",
+                    amount_cents=amount_cents,
+                )
+            return await super().create_refund(
+                payment_intent_id=payment_intent_id,
+                amount_cents=amount_cents,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+    gw = _StatusControllingPgGateway()
+    try:
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ids = await _seed_postgres_world(uow.session, clock["now"])
+            await uow.commit()
+
+        checkout_svc = CheckoutService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            payment_gateway=gw,
+            now_fn=lambda: clock["now"],
+        )
+        confirm = await checkout_svc.confirm_checkout(
+            user_id=ids["cust_user_id"],
+            payload=CheckoutConfirmRequest(
+                fulfilment_type=FulfilmentType.DELIVERY,
+                slot_id=ids["slot_id"],
+                address_id=ids["addr_id"],
+            ),
+            idempotency_key=f"checkout-pend-{uuid4()}",
+        )
+        order_id = confirm.order_id
+        pi_id = confirm.payment_intent_id
+        gw.intents[pi_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi_id,
+            status="succeeded",
+            amount_cents=to_stripe_cents(confirm.total_amount),
+            currency="EUR",
+            order_id_metadata=str(order_id),
+        )
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyPaymentWebhookRepository(uow.session)
+            await confirm_pending_order_payment(
+                repo,
+                order_id=order_id,
+                payment_intent_id=pi_id,
+                now=clock["now"],
+                history_reason="PG payment confirmed",
+                amount_captured_eur=confirm.total_amount,
+            )
+            await uow.commit()
+
+        svc = AdminRefundService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            payment_gateway=gw,
+            now_fn=lambda: clock["now"],
+        )
+
+        # 1. Stripe status="pending" preserves PENDING in PostgreSQL and is later reconciled
+        gw.return_pending = True
+        pend_resp = await svc.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("5.00"), reason="Pending pg"),
+            idempotency_key="pg-pending-k1",
+            actor_user_id=ids["picker_user_id"],
+            actor_role="STORE_MANAGER",
+        )
+        assert pend_resp.status == RefundStatus.PENDING
+        assert pend_resp.amount_refunded == Decimal("0.00")
+
+        lifecycle = PaymentLifecycleService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            gateway=gw,
+            webhook_secret=admin_refund_migrated_db.stripe_webhook_secret,
+            now_fn=lambda: clock["now"] + timedelta(minutes=2),
+        )
+        # While Stripe is still pending, recovery preserves PENDING (0 reconciled)
+        res_still_pending = await lifecycle.recover_stale_payments()
+        assert res_still_pending.reconciled_pending_refunds == 0
+
+        # Once Stripe flips to succeeded, recovery reconciles PENDING -> SUCCEEDED
+        gw.return_pending = False
+        res_settled = await lifecycle.recover_stale_payments()
+        assert res_settled.reconciled_pending_refunds == 1
+
+        # 2. Active 120s lease is NOT bypassed by retry at +45s
+        gw.entered_event = asyncio.Event()
+        gw.block_event = asyncio.Event()
+        in_flight = asyncio.create_task(
+            svc.issue_manual_refund(
+                order_id=order_id,
+                payload=AdminManualRefundRequest(amount=Decimal("2.00"), reason="Slow pg"),
+                idempotency_key="pg-lease-k2",
+                actor_user_id=ids["picker_user_id"],
+                actor_role="STORE_MANAGER",
+            )
+        )
+        await gw.entered_event.wait()
+
+        clock["now"] = clock["now"] + timedelta(seconds=45)
+        with pytest.raises(IdempotencyInProgressError):
+            await svc.issue_manual_refund(
+                order_id=order_id,
+                payload=AdminManualRefundRequest(amount=Decimal("2.00"), reason="Slow pg"),
+                idempotency_key="pg-lease-k2",
+                actor_user_id=ids["picker_user_id"],
+                actor_role="STORE_MANAGER",
+            )
+
+        gw.block_event.set()
+        done_resp = await in_flight
+        assert done_resp.status == RefundStatus.SUCCEEDED
+        assert done_resp.amount_refunded == Decimal("7.00")
+    finally:
+        await engine.dispose()

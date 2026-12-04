@@ -410,3 +410,189 @@ async def test_admin_manual_refund_provider_succeeds_before_db_finalization_reco
     assert replay.status == RefundStatus.SUCCEEDED
     assert replay.amount_refunded == Decimal("25.00")
     assert gateway.refund_calls == 1
+
+
+@pytest.mark.unit
+async def test_admin_manual_refund_handles_pending_failed_and_mismatched_amount() -> None:
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    order_id, _ = _seed_captured_order(
+        state,
+        amount_captured=Decimal("40.00"),
+        amount_refunded=Decimal("0.00"),
+    )
+
+    class _ConfigurableStatusGateway(_RefundTestGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.next_status = "succeeded"
+            self.override_amount_cents: int | None = None
+
+        async def create_refund(
+            self,
+            *,
+            payment_intent_id: str,
+            amount_cents: int,
+            reason: str,
+            idempotency_key: str,
+        ) -> StripeRefundResult:
+            _ = (payment_intent_id, reason)
+            self.refund_calls += 1
+            return StripeRefundResult(
+                stripe_refund_id=f"re_{self.refund_calls}_{idempotency_key}",
+                status=self.next_status,
+                amount_cents=(
+                    self.override_amount_cents
+                    if self.override_amount_cents is not None
+                    else amount_cents
+                ),
+            )
+
+    gw = _ConfigurableStatusGateway()
+    service = AdminRefundService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    manager_id = uuid4()
+
+    # 1. Stripe status="pending" preserves PENDING & leaves payment totals/outbox untouched
+    gw.next_status = "pending"
+    pending_resp = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Pending check"),
+        idempotency_key="ref-pending-1",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert pending_resp.status == RefundStatus.PENDING
+    assert pending_resp.amount_refunded == Decimal("0.00")
+    assert pending_resp.payment_status == PaymentStatus.SUCCEEDED
+    assert state.payments[order_id].amount_refunded == Decimal("0.00")
+    assert not any(a.action == "ADMIN_MANUAL_REFUND_SUCCEEDED" for a in state.audit_logs)
+    assert not any(j.payload.get("event") == "ORDER_MANUAL_REFUND" for j in state.outbox_jobs)
+
+    # Retrying once Stripe finishes with "succeeded" promotes the same pending refund cleanly
+    gw.next_status = "succeeded"
+    settled_resp = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("15.00"), reason="Pending check"),
+        idempotency_key="ref-pending-1",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert settled_resp.refund_id == pending_resp.refund_id
+    assert settled_resp.status == RefundStatus.SUCCEEDED
+    assert settled_resp.amount_refunded == Decimal("15.00")
+    assert state.payments[order_id].amount_refunded == Decimal("15.00")
+
+    # 2. Terminal "failed" and "canceled" statuses mark local refund FAILED & raise error
+    for terminal in ("failed", "canceled"):
+        gw.next_status = terminal
+        with pytest.raises(PaymentRejectedError):
+            await service.issue_manual_refund(
+                order_id=order_id,
+                payload=AdminManualRefundRequest(amount=Decimal("10.00"), reason=f"Try {terminal}"),
+                idempotency_key=f"ref-term-{terminal}",
+                actor_user_id=manager_id,
+                actor_role="STORE_MANAGER",
+            )
+    assert sum(1 for r in state.refunds if r.status == RefundStatus.FAILED.value) == 2
+    assert state.payments[order_id].amount_refunded == Decimal("15.00")
+
+    # 3. Mismatched returned amount raises ConflictError (REFUND_AMOUNT_MISMATCH) without finalizing
+    gw.next_status = "succeeded"
+    gw.override_amount_cents = 999  # Requested 10.00 (1000 cents), provider returned 999
+    with pytest.raises(ConflictError) as mismatch_exc:
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("10.00"), reason="Mismatch check"),
+            idempotency_key="ref-mismatch-1",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert mismatch_exc.value.code == "REFUND_AMOUNT_MISMATCH"
+    assert state.payments[order_id].amount_refunded == Decimal("15.00")
+    assert any(a.action == "ADMIN_MANUAL_REFUND_AMOUNT_MISMATCH" for a in state.audit_logs)
+    mismatched_row = next(r for r in state.refunds if r.reason == "Mismatch check")
+    assert mismatched_row.status == RefundStatus.PENDING.value
+    assert mismatched_row.locked_by is None
+
+
+@pytest.mark.unit
+async def test_admin_manual_refund_retry_cannot_bypass_active_lease_after_30s() -> None:
+    now = datetime(2026, 12, 4, 18, 30, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    order_id, _ = _seed_captured_order(
+        state,
+        amount_captured=Decimal("30.00"),
+        amount_refunded=Decimal("0.00"),
+    )
+
+    entered_stripe = asyncio.Event()
+    release_stripe = asyncio.Event()
+
+    class _SlowInFlightGateway(_RefundTestGateway):
+        async def create_refund(
+            self,
+            *,
+            payment_intent_id: str,
+            amount_cents: int,
+            reason: str,
+            idempotency_key: str,
+        ) -> StripeRefundResult:
+            entered_stripe.set()
+            await release_stripe.wait()
+            return await super().create_refund(
+                payment_intent_id=payment_intent_id,
+                amount_cents=amount_cents,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+    gw = _SlowInFlightGateway()
+    service = AdminRefundService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    manager_id = uuid4()
+
+    first_task = asyncio.create_task(
+        service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("10.00"), reason="Slow Stripe"),
+            idempotency_key="ref-active-lease",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    )
+    await entered_stripe.wait()
+
+    # Advance clock past 30s (but well within 120s active lease) and retry with SAME key
+    state.now = now + timedelta(seconds=45)
+    with pytest.raises(IdempotencyInProgressError):
+        await service.issue_manual_refund(
+            order_id=order_id,
+            payload=AdminManualRefundRequest(amount=Decimal("10.00"), reason="Slow Stripe"),
+            idempotency_key="ref-active-lease",
+            actor_user_id=manager_id,
+            actor_role="STORE_MANAGER",
+        )
+    assert gw.refund_calls == 0  # Second request never reached Stripe
+
+    # Allow in-flight Stripe call to finish; replay returns completed SUCCEEDED response
+    release_stripe.set()
+    first_resp = await first_task
+    assert first_resp.status == RefundStatus.SUCCEEDED
+    replay = await service.issue_manual_refund(
+        order_id=order_id,
+        payload=AdminManualRefundRequest(amount=Decimal("10.00"), reason="Slow Stripe"),
+        idempotency_key="ref-active-lease",
+        actor_user_id=manager_id,
+        actor_role="STORE_MANAGER",
+    )
+    assert replay.refund_id == first_resp.refund_id
+    assert gw.refund_calls == 1

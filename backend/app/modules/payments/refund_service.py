@@ -31,13 +31,13 @@ from app.modules.payments.repository import (
 )
 from app.modules.payments.schemas import AdminManualRefundRequest, AdminManualRefundResponse
 from app.modules.payments.transitions import (
+    classify_stripe_refund_result,
     compute_committed_refunds,
     recompute_payment_refund_totals,
 )
 
 _IDEMPOTENCY_TTL = timedelta(hours=24)
 _REFUND_LEASE_TTL = timedelta(seconds=120)
-_STALE_IN_PROGRESS_AGE = timedelta(seconds=30)
 
 
 def _utc_now() -> datetime:
@@ -261,16 +261,10 @@ class AdminRefundService:
                                     code="REFUND_REJECTED",
                                 )
 
-                            stale = (
-                                existing.created_at is not None
-                                and now >= existing.created_at + _STALE_IN_PROGRESS_AGE
-                            )
                             lease_free = target.lease_expires_at is None or (
                                 target.lease_expires_at <= now
                             )
-                            if (
-                                existing.response_status == 503 or stale or lease_free
-                            ) and order is not None:
+                            if lease_free and order is not None:
                                 lease_token = f"direct:{uuid4()}"
                                 target.locked_by = lease_token
                                 target.lease_expires_at = now + _REFUND_LEASE_TTL
@@ -460,6 +454,26 @@ class AdminRefundService:
                 code="REFUND_STATUS_UNCERTAIN",
             ) from exc
 
+        classification = classify_stripe_refund_result(
+            stripe_result,
+            expected_amount_eur=task.amount_eur,
+        )
+        if classification == "FAILED":
+            rejection_msg = f"Stripe refund returned terminal status '{stripe_result.status}'."
+            await self._record_rejected_refund(
+                task,
+                key=key,
+                endpoint=endpoint,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                error_code="REFUND_REJECTED",
+                error_message=rejection_msg,
+                stripe_refund_id=stripe_result.stripe_refund_id,
+                ip_address=ip_address,
+                request_id=request_id,
+            )
+            raise PaymentRejectedError(rejection_msg, code="REFUND_REJECTED")
+
         now = self._now_fn()
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
@@ -476,6 +490,74 @@ class AdminRefundService:
             if target_refund is None or payment is None:
                 await uow.rollback()
                 raise NotFoundError("Refund record not found.", code="REFUND_NOT_FOUND")
+
+            if classification == "AMOUNT_MISMATCH":
+                if target_refund.status == RefundStatus.PENDING.value:
+                    target_refund.locked_by = None
+                    target_refund.lease_expires_at = None
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=actor_user_id,
+                                actor_role=actor_role,
+                                action="ADMIN_MANUAL_REFUND_AMOUNT_MISMATCH",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state={
+                                    "expected_amount_cents": to_stripe_cents(task.amount_eur),
+                                },
+                                after_state={
+                                    "refund_id": str(target_refund.id),
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                    "returned_amount_cents": stripe_result.amount_cents,
+                                    "returned_status": stripe_result.status,
+                                },
+                                ip_address=ip_address,
+                                request_id=request_id,
+                                created_at=now,
+                            )
+                        )
+                if idem is not None and idem.status == IdempotencyStatus.IN_PROGRESS.value:
+                    idem.response_status = 503
+                await uow.commit()
+                raise ConflictError(
+                    "Stripe refund amount did not match requested amount; "
+                    "refund preserved pending for reconciliation.",
+                    code="REFUND_AMOUNT_MISMATCH",
+                )
+
+            if classification == "PENDING":
+                if target_refund.status == RefundStatus.PENDING.value:
+                    target_refund.stripe_refund_id = stripe_result.stripe_refund_id
+                    target_refund.locked_by = None
+                    target_refund.lease_expires_at = None
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=actor_user_id,
+                                actor_role=actor_role,
+                                action="ADMIN_MANUAL_REFUND_PENDING",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state={"refund_status": RefundStatus.PENDING.value},
+                                after_state={
+                                    "refund_id": str(target_refund.id),
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                    "provider_status": stripe_result.status,
+                                    "amount": f"{task.amount_eur:.2f}",
+                                },
+                                ip_address=ip_address,
+                                request_id=request_id,
+                                created_at=now,
+                            )
+                        )
+                if idem is not None and idem.status == IdempotencyStatus.IN_PROGRESS.value:
+                    idem.response_status = 202
+                response = _build_response(refund=target_refund, payment=payment, refunds=refunds)
+                await uow.commit()
+                return response
 
             before_state = {
                 "payment_status": payment.status,
@@ -569,6 +651,7 @@ class AdminRefundService:
         error_message: str,
         ip_address: str | None,
         request_id: str | None,
+        stripe_refund_id: str | None = None,
     ) -> None:
         now = self._now_fn()
         async with self._uow_factory() as uow:
@@ -583,6 +666,8 @@ class AdminRefundService:
             refunds = await repo.list_refunds_for_order(task.order_id, for_update=True)
             target = next((r for r in refunds if r.id == task.refund_id), None)
             if target is not None and target.status == RefundStatus.PENDING.value:
+                if stripe_refund_id is not None:
+                    target.stripe_refund_id = stripe_refund_id
                 target.status = RefundStatus.FAILED.value
                 target.locked_by = None
                 target.lease_expires_at = None
