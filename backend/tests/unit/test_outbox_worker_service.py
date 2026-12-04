@@ -99,7 +99,6 @@ class _MemoryOutboxRepo:
         claimed: list[OutboxJobModel] = []
         for job in candidates[:batch_size]:
             job.status = OutboxJobStatus.PROCESSING.value
-            job.attempts += 1
             job.locked_by = worker_id
             job.locked_at = now
             job.lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
@@ -115,6 +114,7 @@ class _MemoryOutboxRepo:
         ):
             return False
         job.status = OutboxJobStatus.SENT.value
+        job.attempts += 1
         job.locked_by = None
         job.locked_at = None
         job.lease_expires_at = None
@@ -137,6 +137,7 @@ class _MemoryOutboxRepo:
             or job.locked_by != worker_id
         ):
             return "STALE_LOCK"
+        job.attempts += 1
         job.last_error = error_message[:2000]
         job.locked_by = None
         job.locked_at = None
@@ -161,6 +162,7 @@ class _MemoryOutboxRepo:
         reclaimed = 0
         dead_lettered = 0
         for job in expired[:limit]:
+            job.attempts += 1
             job.locked_by = None
             job.locked_at = None
             job.lease_expires_at = None
@@ -538,7 +540,7 @@ async def test_lease_reaper_reclaims_or_dead_letters_expired_processing_jobs() -
         dedupe_key="stuck:2",
         payload={"event": "ORDER_CONFIRMED"},
         status=OutboxJobStatus.PROCESSING.value,
-        attempts=5,
+        attempts=4,
         max_attempts=5,
         locked_by="crashed-worker",
         locked_at=now - timedelta(seconds=180),
@@ -578,10 +580,13 @@ async def test_lease_reaper_reclaims_or_dead_letters_expired_processing_jobs() -
     assert reap_res.reclaimed_to_pending == 1
     assert reap_res.moved_to_dead_letter == 1
     assert reclaimable.status == OutboxJobStatus.PENDING.value
+    assert reclaimable.attempts == 3
     assert reclaimable.locked_by is None
     assert exhausted.status == OutboxJobStatus.DEAD_LETTER.value
+    assert exhausted.attempts == 5
     assert exhausted.dead_lettered_at == now
     assert still_healthy.status == OutboxJobStatus.PROCESSING.value
+    assert still_healthy.attempts == 1
 
 
 @pytest.mark.unit
@@ -809,3 +814,77 @@ async def test_outbox_stale_lock_skips_status_overwrite_and_worker_run_once_exec
     assert recovery_runs == 1
     metrics = await worker_processor.get_health_metrics()
     assert metrics.sent == 1
+
+
+@pytest.mark.unit
+async def test_outbox_mixed_crashes_and_retries_never_double_count_attempts() -> None:
+    now = datetime(2026, 12, 4, 16, 0, tzinfo=UTC)
+    state = _NotificationsMemoryState(now)
+    customer_id = uuid4()
+    state.customer_emails[customer_id] = ("mix@example.ie", True)
+
+    job = OutboxJobModel(
+        id=uuid4(),
+        job_type="SEND_EMAIL",
+        dedupe_key=f"mix:{uuid4()}",
+        payload={
+            "event": "ORDER_CONFIRMED",
+            "order_id": str(uuid4()),
+            "order_number": "ORD-MIX-1",
+            "customer_id": str(customer_id),
+            "total_amount": "19.00",
+        },
+        status=OutboxJobStatus.PENDING.value,
+        attempts=0,
+        max_attempts=5,
+        next_retry_at=now,
+        created_at=now,
+    )
+    state.jobs[job.id] = job
+
+    processor = OutboxProcessorService(
+        uow_factory=lambda: _MemoryUoW(state),
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(state),
+        device_repo_factory=lambda _s: _MemoryDeviceTokenRepo(state),
+        email_dispatcher=_SpyEmailDispatcher(fail_times=2),
+        push_dispatcher=_SpyPushDispatcher(),
+        outbox_encryption_key="dev-insecure-outbox-key-change-in-production-32",
+        now_fn=lambda: state.now,
+        jitter_fn=lambda _base: 0.0,
+    )
+
+    # 1. Normal transient failure -> attempts increments 0 -> 1 (not double-counted)
+    res1 = await processor.process_next_batch(worker_id="w-1", batch_size=5)
+    assert res1.retried == 1
+    assert job.attempts == 1
+    assert job.next_retry_at == now + timedelta(seconds=15)
+
+    # 2. Simulated worker crash after claim -> reaper increments 1 -> 2
+    state.now = job.next_retry_at
+    repo = _MemoryOutboxRepo(state)
+    claimed = await repo.claim_pending_jobs(
+        worker_id="crashed-w",
+        now=state.now,
+        batch_size=5,
+        lease_ttl_seconds=120,
+    )
+    assert len(claimed) == 1
+    assert job.attempts == 1  # Claim itself does not consume budget before outcome/reap
+    state.now = state.now + timedelta(seconds=121)
+    reap = await processor.reap_stuck_leases()
+    assert reap.reclaimed_to_pending == 1
+    assert job.attempts == 2
+    assert job.status == OutboxJobStatus.PENDING.value
+
+    # 3. Normal transient failure #2 -> attempts increments 2 -> 3 (60s backoff)
+    res3 = await processor.process_next_batch(worker_id="w-2", batch_size=5)
+    assert res3.retried == 1
+    assert job.attempts == 3
+    assert job.next_retry_at == state.now + timedelta(seconds=60)
+
+    # 4. Succeeds on 4th attempt -> attempts == 4, SENT
+    state.now = job.next_retry_at
+    res4 = await processor.process_next_batch(worker_id="w-2", batch_size=5)
+    assert res4.sent == 1
+    assert job.attempts == 4
+    assert job.status == OutboxJobStatus.SENT.value

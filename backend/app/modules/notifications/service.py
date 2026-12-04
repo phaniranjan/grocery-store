@@ -404,9 +404,10 @@ class OutboxProcessorService:
         error_message: str,
     ) -> str:
         now = self._now_fn()
-        base_delay = 15.0 * (2 ** max(0, job.attempts - 1))
+        attempt_number = job.attempts + 1
+        base_delay = 15.0 * (2 ** max(0, attempt_number - 1))
         jitter = self._jitter_fn(base_delay) if self._jitter_fn is not None else None
-        delay = calculate_retry_delay_seconds(job.attempts, jitter_seconds=jitter)
+        delay = calculate_retry_delay_seconds(attempt_number, jitter_seconds=jitter)
         next_retry_at = now + delay
         async with self._uow_factory() as uow:
             repo = self._outbox_repo_factory(uow.session)
@@ -421,7 +422,7 @@ class OutboxProcessorService:
         if outcome == "DEAD_LETTER":
             logger.error(
                 "outbox.job.dead_lettered",
-                extra={"job_id": str(job.id), "job_type": job.job_type, "attempts": job.attempts},
+                extra={"job_id": str(job.id), "job_type": job.job_type, "attempts": attempt_number},
             )
         return outcome
 

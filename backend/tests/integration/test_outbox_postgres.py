@@ -257,7 +257,7 @@ async def test_postgres_outbox_skip_locked_lease_reaper_dlq_and_device_tokens(
                         "total_amount": "10.00",
                     },
                     status=OutboxJobStatus.PROCESSING.value,
-                    attempts=5,
+                    attempts=4,
                     max_attempts=5,
                     locked_by="crashed-pod",
                     locked_at=now - timedelta(minutes=5),
@@ -287,5 +287,99 @@ async def test_postgres_outbox_skip_locked_lease_reaper_dlq_and_device_tokens(
         assert post_metrics.stuck_processing == 0
         assert post_metrics.dead_letter == 1
         assert post_metrics.sent == 6
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_repeated_lease_expiry_cycles_exhaust_budget_to_dead_letter(
+    outbox_migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine, create_session_factory
+
+    engine = create_db_engine(outbox_migrated_db)
+    session_factory = create_session_factory(engine)
+    now = datetime.now(UTC)
+
+    try:
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ids = await _seed_postgres_world(uow.session, now)
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            job_id = uuid4()
+            await repo.add_job(
+                OutboxJobModel(
+                    id=job_id,
+                    job_type=OutboxJobType.SEND_EMAIL.value,
+                    dedupe_key=f"pg-crash-loop-{job_id}",
+                    payload={
+                        "event": "ORDER_CONFIRMED",
+                        "order_id": str(uuid4()),
+                        "order_number": "ORD-CRASH-LOOP",
+                        "customer_id": str(ids["profile_id"]),
+                        "total_amount": "12.50",
+                    },
+                    status=OutboxJobStatus.PENDING.value,
+                    attempts=0,
+                    max_attempts=5,
+                    next_retry_at=now,
+                    created_at=now,
+                )
+            )
+            await uow.commit()
+
+        # Simulate 5 consecutive worker crashes after claim, waiting for each 120s lease to expire
+        for attempt in range(1, 6):
+            claim_time = now + timedelta(minutes=3 * (attempt - 1))
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                repo = SqlAlchemyOutboxRepository(uow.session)
+                claimed = await repo.claim_pending_jobs(
+                    worker_id=f"crashed-worker-{attempt}",
+                    now=claim_time,
+                    batch_size=10,
+                    lease_ttl_seconds=120,
+                )
+                assert [j.id for j in claimed] == [job_id]
+                await uow.commit()
+
+            # Worker crashes without calling mark_sent or mark_failed_attempt; reaper runs at +121s
+            reap_time = claim_time + timedelta(seconds=121)
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                repo = SqlAlchemyOutboxRepository(uow.session)
+                reap_res = await repo.reap_expired_leases(now=reap_time)
+                await uow.commit()
+
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                row = (
+                    await uow.session.execute(
+                        text(
+                            "SELECT status, attempts, dead_lettered_at, locked_by "
+                            "FROM outbox_jobs WHERE id = :id"
+                        ),
+                        {"id": job_id},
+                    )
+                ).one()
+                assert row.locked_by is None
+                assert row.attempts == attempt
+                if attempt < 5:
+                    assert reap_res.reclaimed_to_pending == 1
+                    assert reap_res.moved_to_dead_letter == 0
+                    assert row.status == OutboxJobStatus.PENDING.value
+                    assert row.dead_lettered_at is None
+                else:
+                    assert reap_res.reclaimed_to_pending == 0
+                    assert reap_res.moved_to_dead_letter == 1
+                    assert row.status == OutboxJobStatus.DEAD_LETTER.value
+                    assert row.dead_lettered_at == reap_time
+
+        # Once DEAD_LETTER, subsequent worker polls do not claim the job again
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            claimed_after_dlq = await repo.claim_pending_jobs(
+                worker_id="healthy-worker",
+                now=now + timedelta(hours=1),
+                batch_size=10,
+                lease_ttl_seconds=120,
+            )
+            assert claimed_after_dlq == []
     finally:
         await engine.dispose()

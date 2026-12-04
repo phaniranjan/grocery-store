@@ -143,7 +143,6 @@ class SqlAlchemyOutboxRepository:
         lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
         for job in jobs:
             job.status = OutboxJobStatus.PROCESSING.value
-            job.attempts += 1
             job.locked_by = worker_id
             job.locked_at = now
             job.lease_expires_at = lease_expires_at
@@ -162,6 +161,7 @@ class SqlAlchemyOutboxRepository:
             )
             .values(
                 status=OutboxJobStatus.SENT.value,
+                attempts=OutboxJobModel.attempts + 1,
                 locked_by=None,
                 locked_at=None,
                 lease_expires_at=None,
@@ -195,6 +195,7 @@ class SqlAlchemyOutboxRepository:
         if job is None:
             return "STALE_LOCK"
 
+        job.attempts += 1
         job.last_error = error_message[:2000]
         job.locked_by = None
         job.locked_at = None
@@ -226,6 +227,7 @@ class SqlAlchemyOutboxRepository:
         reclaimed = 0
         dead_lettered = 0
         for job in stuck_jobs:
+            job.attempts += 1
             job.locked_by = None
             job.locked_at = None
             job.lease_expires_at = None
