@@ -255,12 +255,11 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
             "/api/v1/admin/slots",
             json={
                 "slot_type": "COLLECTION",
-                "service_date": (now + timedelta(days=2)).date().isoformat(),
-                "start_time": "10:00:00",
-                "end_time": "12:00:00",
-                "cutoff_at": (now + timedelta(days=1)).isoformat(),
+                "slot_date": (now + timedelta(days=2)).date().isoformat(),
+                "starts_at": (now + timedelta(days=2)).isoformat(),
+                "ends_at": (now + timedelta(days=2, hours=2)).isoformat(),
+                "cutoff_at": (now + timedelta(days=2) - timedelta(hours=2)).isoformat(),
                 "max_orders": 1,
-                "is_active": True,
             },
             headers=mgr_hdr,
         )
