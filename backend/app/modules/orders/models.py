@@ -404,3 +404,52 @@ class CollectionFulfilmentModel(Base):
         nullable=True,
         default=None,
     )
+
+
+class SubstitutionRecordModel(Base):
+    """Picker-approved item substitution and price-delta record."""
+
+    __tablename__ = "substitution_records"
+    __table_args__ = (
+        UniqueConstraint("order_item_id", name="uq_substitution_records_order_item_id"),
+        CheckConstraint("refund_delta_eur >= 0", name="refund_delta"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    order_item_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("order_items.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    original_product_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("products.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    substitute_product_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("products.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    substitute_name_snapshot: Mapped[str] = mapped_column(String(200), nullable=False)
+    original_unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    substitute_unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    refund_delta_eur: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        server_default=text("0.00"),
+    )
+    picker_user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
