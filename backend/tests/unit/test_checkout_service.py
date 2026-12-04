@@ -12,9 +12,11 @@ from app.core.exceptions import (
     IdempotencyConflictError,
     IdempotencyInProgressError,
     InsufficientStockError,
+    PaymentRejectedError,
     TaxConfigurationUnconfirmedError,
     ValidationDomainError,
 )
+from app.modules.audit.models import AuditLogModel
 from app.modules.cart.models import CartItemModel, CartModel
 from app.modules.cart.repository import HydratedCartRow
 from app.modules.catalogue.models import CategoryModel, PricingUnit, ProductModel
@@ -27,7 +29,8 @@ from app.modules.customers.models import (
     CustomerProfileModel,
     SubstitutionPreference,
 )
-from app.modules.inventory.models import InventoryItemModel
+from app.modules.inventory.models import InventoryItemModel, InventoryMovementModel
+from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import (
     CollectionFulfilmentModel,
     DeliveryFulfilmentModel,
@@ -38,7 +41,12 @@ from app.modules.orders.models import (
     StockReservationModel,
     StockReservationStatus,
 )
-from app.modules.payments.models import PaymentModel, PaymentStatus
+from app.modules.payments.models import (
+    PaymentModel,
+    PaymentStatus,
+    RefundModel,
+    WebhookEventModel,
+)
 from app.modules.pricing_vat.models import (
     DeliveryVatMode,
     StoreSettingsModel,
@@ -74,6 +82,11 @@ class _MemoryState:
         self.delivery_fulfilments: dict[UUID, DeliveryFulfilmentModel] = {}
         self.collection_fulfilments: dict[UUID, CollectionFulfilmentModel] = {}
         self.payments: dict[UUID, PaymentModel] = {}
+        self.refunds: list[RefundModel] = []
+        self.webhook_events: dict[str, WebhookEventModel] = {}
+        self.inventory_movements: list[InventoryMovementModel] = []
+        self.outbox_jobs: list[OutboxJobModel] = []
+        self.audit_logs: list[AuditLogModel] = []
 
 
 class _SnapshotUoW:
@@ -113,6 +126,11 @@ class _SnapshotUoW:
         self._state.delivery_fulfilments = self._snapshot.delivery_fulfilments
         self._state.collection_fulfilments = self._snapshot.collection_fulfilments
         self._state.payments = self._snapshot.payments
+        self._state.refunds = self._snapshot.refunds
+        self._state.webhook_events = self._snapshot.webhook_events
+        self._state.inventory_movements = self._snapshot.inventory_movements
+        self._state.outbox_jobs = self._snapshot.outbox_jobs
+        self._state.audit_logs = self._snapshot.audit_logs
 
 
 class _MemoryCheckoutRepo:
@@ -133,6 +151,49 @@ class _MemoryCheckoutRepo:
         self, *, user_id: UUID, endpoint: str, key: str
     ) -> IdempotencyKeyModel | None:
         return self._state.idempotency.get((user_id, endpoint, key))
+
+    async def get_idempotency_by_order_id_in_progress(
+        self,
+        order_id: UUID,
+        *,
+        endpoint: str,
+        for_update: bool = False,
+    ) -> IdempotencyKeyModel | None:
+        _ = for_update
+        for entry in self._state.idempotency.values():
+            if (
+                entry.endpoint == endpoint
+                and entry.status == IdempotencyStatus.IN_PROGRESS.value
+                and isinstance(entry.response_body, dict)
+                and entry.response_body.get("order_id") == str(order_id)
+            ):
+                return entry
+        return None
+
+    async def cleanup_expired_idempotency_keys(self, now: datetime) -> int:
+        to_delete: list[tuple[UUID, str, str]] = []
+        for k, entry in self._state.idempotency.items():
+            if entry.expires_at > now:
+                continue
+            oid_str = (
+                entry.response_body.get("order_id")
+                if isinstance(entry.response_body, dict)
+                else None
+            )
+            linked_pending = False
+            if isinstance(oid_str, str):
+                try:
+                    order = self._state.orders.get(UUID(oid_str))
+                    linked_pending = (
+                        order is not None and order.status == OrderStatus.PENDING_PAYMENT.value
+                    )
+                except ValueError:
+                    linked_pending = False
+            if not linked_pending:
+                to_delete.append(k)
+        for k in to_delete:
+            del self._state.idempotency[k]
+        return len(to_delete)
 
     async def get_customer_profile_by_user_id(self, user_id: UUID) -> CustomerProfileModel | None:
         return self._state.profiles.get(user_id)
@@ -200,12 +261,28 @@ class _MemoryCheckoutRepo:
             self._state.lock_trace.append("lock_promo")
         return self._state.promos.get(code.strip().upper())
 
+    async def get_promotion_by_id(
+        self, promotion_id: UUID, *, for_update: bool = False
+    ) -> PromotionModel | None:
+        if for_update:
+            self._state.lock_trace.append("lock_promo")
+        return next((p for p in self._state.promos.values() if p.id == promotion_id), None)
+
     async def count_customer_redemptions(self, promotion_id: UUID, customer_id: UUID) -> int:
         return sum(
             1
             for r in self._state.redemptions
             if r.promotion_id == promotion_id and r.customer_id == customer_id
         )
+
+    async def get_promotion_redemption_by_order_id(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> PromotionRedemptionModel | None:
+        _ = for_update
+        return next((r for r in self._state.redemptions if r.order_id == order_id), None)
+
+    async def delete_promotion_redemption(self, redemption: PromotionRedemptionModel) -> None:
+        self._state.redemptions = [r for r in self._state.redemptions if r.id != redemption.id]
 
     async def add_promotion_redemption(
         self, redemption: PromotionRedemptionModel
@@ -250,10 +327,20 @@ class _MemoryCheckoutRepo:
     async def get_stock_reservations_for_order(
         self, order_id: UUID, *, for_update: bool = False
     ) -> list[StockReservationModel]:
-        _ = for_update
-        return sorted(
+        rows = sorted(
             [r for r in self._state.stock_reservations if r.order_id == order_id],
             key=lambda r: r.product_id,
+        )
+        if for_update:
+            for r in rows:
+                self._state.lock_trace.append(f"lock_reservation:{r.product_id}")
+        return rows
+
+    async def list_active_reservation_product_ids(self, order_id: UUID) -> list[UUID]:
+        return sorted(
+            r.product_id
+            for r in self._state.stock_reservations
+            if r.order_id == order_id and r.status == StockReservationStatus.ACTIVE.value
         )
 
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None:
@@ -293,6 +380,115 @@ class _MemoryCheckoutRepo:
     async def add_payment(self, payment: PaymentModel) -> PaymentModel:
         self._state.payments[payment.order_id] = payment
         return payment
+
+    async def add_audit_log(self, entry: AuditLogModel) -> AuditLogModel:
+        self._state.audit_logs.append(entry)
+        return entry
+
+    async def try_insert_webhook_event(self, event: WebhookEventModel) -> bool:
+        if event.stripe_event_id in self._state.webhook_events:
+            return False
+        self._state.webhook_events[event.stripe_event_id] = event
+        return True
+
+    async def get_webhook_event_for_update(self, stripe_event_id: str) -> WebhookEventModel | None:
+        self._state.lock_trace.append("lock_webhook")
+        return self._state.webhook_events.get(stripe_event_id)
+
+    async def get_payment_by_stripe_intent_id(
+        self, payment_intent_id: str, *, for_update: bool = False
+    ) -> PaymentModel | None:
+        _ = for_update
+        return next(
+            (
+                p
+                for p in self._state.payments.values()
+                if p.stripe_payment_intent_id == payment_intent_id
+            ),
+            None,
+        )
+
+    async def list_refunds_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[RefundModel]:
+        _ = for_update
+        return [r for r in self._state.refunds if r.order_id == order_id]
+
+    async def add_refund(self, refund: RefundModel) -> RefundModel:
+        self._state.refunds.append(refund)
+        return refund
+
+    async def add_inventory_movements(self, movements: list[InventoryMovementModel]) -> None:
+        self._state.inventory_movements.extend(movements)
+
+    async def enqueue_outbox_job_idempotent(self, job: OutboxJobModel) -> bool:
+        if job.dedupe_key is not None and any(
+            j.dedupe_key == job.dedupe_key for j in self._state.outbox_jobs
+        ):
+            return False
+        self._state.outbox_jobs.append(job)
+        return True
+
+    async def list_stale_pending_order_candidates(
+        self,
+        *,
+        stale_created_before: datetime,
+        now: datetime,
+        limit: int,
+    ) -> list[tuple[UUID, str, Decimal, str | None, datetime | None]]:
+        results: list[tuple[datetime, tuple[UUID, str, Decimal, str | None, datetime | None]]] = []
+        for order in self._state.orders.values():
+            if order.status != OrderStatus.PENDING_PAYMENT.value:
+                continue
+            active_res = [
+                r
+                for r in self._state.stock_reservations
+                if r.order_id == order.id and r.status == StockReservationStatus.ACTIVE.value
+            ]
+            min_exp = min((r.expires_at for r in active_res), default=None)
+            is_stale = order.created_at <= stale_created_before or (
+                min_exp is not None and min_exp <= now
+            )
+            if not is_stale:
+                continue
+            pmt = self._state.payments.get(order.id)
+            pi_id = pmt.stripe_payment_intent_id if pmt is not None else None
+            results.append(
+                (
+                    order.created_at,
+                    (order.id, order.order_number, order.total_amount, pi_id, min_exp),
+                )
+            )
+        results.sort(key=lambda pair: pair[0])
+        return [item for _, item in results[:limit]]
+
+    async def list_pending_refund_candidates(
+        self,
+        *,
+        stale_before: datetime,
+        limit: int,
+    ) -> list[tuple[UUID, UUID, str, Decimal, str]]:
+        candidates: list[tuple[datetime, tuple[UUID, UUID, str, Decimal, str]]] = []
+        for refund in self._state.refunds:
+            if refund.status != "PENDING" or refund.created_at > stale_before:
+                continue
+            payment = self._state.payments.get(refund.order_id)
+            if payment is None:
+                continue
+            candidates.append(
+                (
+                    refund.created_at,
+                    (
+                        refund.id,
+                        refund.order_id,
+                        payment.stripe_payment_intent_id,
+                        refund.amount,
+                        refund.reason,
+                    ),
+                )
+            )
+        candidates.sort(key=lambda pair: pair[0])
+        return [item for _, item in candidates[:limit]]
 
 
 class _ControllableGateway:
@@ -660,3 +856,124 @@ async def test_checkout_guards_tax_confirmation_and_rolls_back_tx1_on_stock_shor
     assert len(state.orders) == 0
     assert len(state.idempotency) == 0
     assert len(gateway.calls) == 0
+
+
+@pytest.mark.unit
+async def test_phase_b_definitive_rejection_compensates_holds_promo_and_caches_422() -> None:
+    class _RejectingGateway(_ControllableGateway):
+        async def initiate_payment(
+            self,
+            *,
+            order_id: UUID,
+            order_number: str,
+            amount_eur: Decimal,
+            amount_cents: int,
+            currency: str,
+            idempotency_key: str,
+        ) -> PaymentInitiationResult:
+            self.calls.append((order_id, idempotency_key, amount_cents))
+            _ = (order_number, amount_eur, currency)
+            raise PaymentRejectedError(
+                "Your card was declined.",
+                details=[{"order_id": str(order_id), "stripe_code": "card_declined"}],
+            )
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, address_id, deliv_slot_id, _coll_slot_id, id_a, id_b = _seed_checkout_world(state)
+    gateway = _RejectingGateway()
+    service = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    state.lock_trace.clear()
+    req = CheckoutConfirmRequest(
+        fulfilment_type=FulfilmentType.DELIVERY,
+        slot_id=deliv_slot_id,
+        address_id=address_id,
+    )
+    with pytest.raises(PaymentRejectedError) as exc_info:
+        await service.confirm_checkout(user_id, req, idempotency_key="reject-key-1")
+    assert exc_info.value.code == "PAYMENT_REJECTED"
+
+    # Stock, slot capacity, and promo redemption are all compensated exactly once
+    assert state.slots[deliv_slot_id].reserved_count == 0
+    assert state.inventory[id_a].reserved_qty == Decimal("0.000")
+    assert state.inventory[id_b].reserved_qty == Decimal("0.000")
+    assert state.promos["SAVE2"].current_uses == 0
+    assert len(state.redemptions) == 0
+
+    order = next(iter(state.orders.values()))
+    assert order.status == OrderStatus.CANCELLED.value
+    assert all(r.status == StockReservationStatus.RELEASED.value for r in state.stock_reservations)
+    assert any(log.action == "PAYMENT_PHASE_B_COMPENSATED" for log in state.audit_logs)
+
+    # Verify Tx_Compensate global lock order:
+    # Order -> Slot -> Inventory ASC -> Reservations -> Promo
+    comp_trace = state.lock_trace[state.lock_trace.index("lock_order") :]
+    assert comp_trace.index("lock_order") < comp_trace.index("lock_slot")
+    assert comp_trace.index("lock_slot") < comp_trace.index(f"lock_inventory:{id_a}")
+    assert comp_trace.index(f"lock_inventory:{id_a}") < comp_trace.index(f"lock_inventory:{id_b}")
+    assert comp_trace.index(f"lock_inventory:{id_b}") < comp_trace.index(f"lock_reservation:{id_a}")
+    assert comp_trace.index(f"lock_reservation:{id_b}") < comp_trace.index("lock_promo")
+
+    # Deterministic replay with same key returns cached 422 rejection without extra Stripe calls
+    with pytest.raises(PaymentRejectedError) as replay_exc:
+        await service.confirm_checkout(user_id, req, idempotency_key="reject-key-1")
+    assert replay_exc.value.code == "PAYMENT_REJECTED"
+    assert len(gateway.calls) == 1
+
+
+@pytest.mark.unit
+async def test_idempotency_expiry_and_safe_cleanup_protect_pending_orders() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv_slot_id, coll_slot_id, id_a, id_b = _seed_checkout_world(state)
+    gateway = _ControllableGateway(fail_uncertain=True)
+    service = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    # Uncertain Phase B leaves IN_PROGRESS key with 503 + PENDING_PAYMENT order
+    req = CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id)
+    with pytest.raises(ExternalServiceUnavailableError):
+        await service.confirm_checkout(user_id, req, idempotency_key="key-ttl")
+
+    repo = _MemoryCheckoutRepo(state)
+    state.now = now + timedelta(hours=25)
+    # Must NEVER delete IN_PROGRESS record pointing to PENDING_PAYMENT order even past expires_at
+    assert await repo.cleanup_expired_idempotency_keys(state.now) == 0
+    assert (user_id, CHECKOUT_CONFIRM_ENDPOINT, "key-ttl") in state.idempotency
+
+    # Retry recovers and marks key COMPLETED with new 24h TTL
+    gateway.fail_uncertain = False
+    confirmed = await service.confirm_checkout(user_id, req, idempotency_key="key-ttl")
+    assert confirmed.payment_status == PaymentStatus.REQUIRES_PAYMENT
+
+    # Mark linked order non-pending & advance past COMPLETED TTL -> cleanup deletes, or reuse resets
+    state.orders[confirmed.order_id].status = OrderStatus.CONFIRMED.value
+    state.now = now + timedelta(hours=60)
+    state.slots[coll_slot_id].cutoff_at = state.now + timedelta(hours=2)
+    state.slots[coll_slot_id].starts_at = state.now + timedelta(hours=4)
+    state.slots[coll_slot_id].ends_at = state.now + timedelta(hours=6)
+    # Re-seed cart to exercise expired key reuse before cleanup
+    cart = next(iter(state.carts.values()))
+    state.cart_items[(cart.id, id_a)] = CartItemModel(
+        id=uuid4(), cart_id=cart.id, product_id=id_a, quantity=Decimal("1.000")
+    )
+    state.cart_items[(cart.id, id_b)] = CartItemModel(
+        id=uuid4(), cart_id=cart.id, product_id=id_b, quantity=Decimal("1.000")
+    )
+    reused = await service.confirm_checkout(user_id, req, idempotency_key="key-ttl")
+    assert reused.order_id != confirmed.order_id
+
+    # Advance past the new COMPLETED key TTL with non-pending order -> cleanup removes 1 row
+    state.orders[reused.order_id].status = OrderStatus.CONFIRMED.value
+    state.now = state.now + timedelta(hours=25)
+    assert await repo.cleanup_expired_idempotency_keys(state.now) == 1

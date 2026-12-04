@@ -19,6 +19,7 @@ from app.api.v1.promotions import admin_router as promotions_admin_v1_router
 from app.api.v1.promotions import router as promotions_v1_router
 from app.api.v1.slots import admin_router as slots_admin_v1_router
 from app.api.v1.slots import router as slots_v1_router
+from app.api.v1.webhooks import router as webhooks_v1_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging, request_id_ctx
@@ -84,6 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(slots_admin_v1_router)
     app.include_router(cart_v1_router)
     app.include_router(checkout_v1_router)
+    app.include_router(webhooks_v1_router)
     return app
 
 

@@ -1,10 +1,19 @@
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
-from app.core.exceptions import ExternalServiceUnavailableError
+import httpx
+
+from app.core.exceptions import (
+    ExternalServiceUnavailableError,
+    PaymentRejectedError,
+    ValidationDomainError,
+)
 from app.modules.payments.models import PaymentStatus
+
+_TERMINAL_DEFINITIVE_REJECTION_HTTP_CODES = frozenset({400, 402})
+_RETRYABLE_UNCERTAIN_HTTP_CODES = frozenset({408, 409, 429})
 
 
 @dataclass(frozen=True)
@@ -14,6 +23,28 @@ class PaymentInitiationResult:
     payment_intent_id: str
     client_secret: str
     payment_status: PaymentStatus
+
+
+@dataclass(frozen=True)
+class StripePaymentIntentSnapshot:
+    """Authoritative PaymentIntent state retrieved from Stripe."""
+
+    payment_intent_id: str
+    status: str
+    amount_cents: int
+    currency: str
+    client_secret: str | None = None
+    order_id_metadata: str | None = None
+    amount_received_cents: int | None = None
+
+
+@dataclass(frozen=True)
+class StripeRefundResult:
+    """Authoritative Refund state returned by Stripe."""
+
+    stripe_refund_id: str
+    status: str
+    amount_cents: int
 
 
 class PaymentInitiationGateway(Protocol):
@@ -31,17 +62,151 @@ class PaymentInitiationGateway(Protocol):
     ) -> PaymentInitiationResult: ...
 
 
-class DeferredPaymentGateway:
-    """Local/test deterministic gateway placeholder before Stripe Task 1.11 integration.
+class StripeOperationsGateway(PaymentInitiationGateway, Protocol):
+    """Extended payment gateway port supporting Stripe retrieval, cancel, and refunds."""
 
-    In `local` and `test` environments, creates a deterministic pending PaymentIntent token
-    derived from the checkout `idempotency_key` (`pi_create_{order_id}`) so `Tx1 -> Phase B -> Tx2`
-    transaction boundaries can be exercised end-to-end. In `staging` and `production`, fails
-    closed with `PAYMENT_STATUS_UNCERTAIN` so real Stripe wiring is mandatory before go-live.
-    """
+    async def retrieve_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+    ) -> StripePaymentIntentSnapshot | None: ...
 
-    def __init__(self, *, app_env: str) -> None:
-        self._app_env = app_env
+    async def cancel_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripePaymentIntentSnapshot: ...
+
+    async def create_refund(
+        self,
+        *,
+        payment_intent_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> StripeRefundResult: ...
+
+
+def map_stripe_intent_status(stripe_status: str) -> PaymentStatus:
+    """Map Stripe PaymentIntent lifecycle status into local PaymentStatus."""
+    normalized = stripe_status.strip().lower()
+    if normalized == "succeeded":
+        return PaymentStatus.SUCCEEDED
+    if normalized in ("processing", "requires_capture"):
+        return PaymentStatus.AUTHORIZED
+    if normalized == "canceled":
+        return PaymentStatus.CANCELLED
+    return PaymentStatus.REQUIRES_PAYMENT
+
+
+def _parse_stripe_error(response: httpx.Response) -> tuple[str | None, str]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, response.text or f"Stripe returned HTTP {response.status_code}"
+    if not isinstance(payload, dict):
+        return None, f"Stripe returned HTTP {response.status_code}"
+    error_obj = payload.get("error")
+    if isinstance(error_obj, dict):
+        code = error_obj.get("code")
+        msg = error_obj.get("message")
+        return (
+            str(code) if isinstance(code, str) else None,
+            str(msg) if isinstance(msg, str) and msg else f"Stripe HTTP {response.status_code}",
+        )
+    return None, f"Stripe returned HTTP {response.status_code}"
+
+
+def _snapshot_from_pi_payload(payload: dict[str, Any]) -> StripePaymentIntentSnapshot:
+    pi_id = payload.get("id")
+    pi_status = payload.get("status")
+    amount = payload.get("amount")
+    currency = payload.get("currency")
+    if (
+        not isinstance(pi_id, str)
+        or not pi_id
+        or not isinstance(pi_status, str)
+        or not isinstance(amount, int)
+        or isinstance(amount, bool)
+        or not isinstance(currency, str)
+    ):
+        raise ExternalServiceUnavailableError(
+            "Stripe returned an incomplete PaymentIntent payload.",
+            code="PAYMENT_STATUS_UNCERTAIN",
+        )
+    metadata = payload.get("metadata")
+    order_id_meta = None
+    if isinstance(metadata, dict) and isinstance(metadata.get("order_id"), str):
+        order_id_meta = metadata["order_id"]
+    raw_received = payload.get("amount_received")
+    amount_received_cents = (
+        raw_received
+        if isinstance(raw_received, int)
+        and not isinstance(raw_received, bool)
+        and raw_received >= 0
+        else None
+    )
+    client_secret = payload.get("client_secret")
+    return StripePaymentIntentSnapshot(
+        payment_intent_id=pi_id,
+        status=pi_status,
+        amount_cents=amount,
+        currency=currency.upper(),
+        client_secret=client_secret if isinstance(client_secret, str) else None,
+        order_id_metadata=order_id_meta,
+        amount_received_cents=amount_received_cents,
+    )
+
+
+class StripeHttpPaymentGateway:
+    """Async httpx-backed Stripe REST API gateway executing outside database locks."""
+
+    def __init__(
+        self,
+        *,
+        secret_key: str,
+        base_url: str = "https://api.stripe.com",
+        timeout_seconds: float = 10.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._secret_key = secret_key
+        self._base_url = base_url.rstrip("/")
+        self._timeout_seconds = timeout_seconds
+        self._transport = transport
+
+    def _build_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=self._timeout_seconds,
+            headers={"Authorization": f"Bearer {self._secret_key}"},
+            transport=self._transport,
+        )
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: dict[str, str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> httpx.Response:
+        if not self._secret_key:
+            raise ExternalServiceUnavailableError(
+                "Stripe API key is not configured.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+        headers: dict[str, str] = {}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        try:
+            async with self._build_client() as client:
+                return await client.request(method, path, data=data, headers=headers)
+        except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+            raise ExternalServiceUnavailableError(
+                "Unable to confirm payment status with Stripe.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            ) from exc
 
     async def initiate_payment(
         self,
@@ -53,17 +218,304 @@ class DeferredPaymentGateway:
         currency: str,
         idempotency_key: str,
     ) -> PaymentInitiationResult:
-        _ = (order_number, amount_eur, amount_cents, currency)
+        _ = amount_eur
+        response = await self._request(
+            "POST",
+            "/v1/payment_intents",
+            idempotency_key=idempotency_key,
+            data={
+                "amount": str(amount_cents),
+                "currency": currency.lower(),
+                "automatic_payment_methods[enabled]": "true",
+                "metadata[order_id]": str(order_id),
+                "metadata[order_number]": order_number,
+            },
+        )
+        if response.status_code == 200:
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise ExternalServiceUnavailableError(
+                    "Invalid JSON response from Stripe PaymentIntent creation.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                ) from exc
+            if not isinstance(payload, dict):
+                raise ExternalServiceUnavailableError(
+                    "Unexpected Stripe PaymentIntent response structure.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            snapshot = _snapshot_from_pi_payload(payload)
+            if not snapshot.client_secret:
+                raise ExternalServiceUnavailableError(
+                    "Stripe PaymentIntent response omitted client_secret.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            if (
+                snapshot.amount_cents != amount_cents
+                or snapshot.currency != currency.upper()
+                or (
+                    snapshot.order_id_metadata is not None
+                    and snapshot.order_id_metadata != str(order_id)
+                )
+                or (
+                    snapshot.status.strip().lower() == "succeeded"
+                    and snapshot.amount_received_cents is not None
+                    and snapshot.amount_received_cents != amount_cents
+                )
+            ):
+                raise ExternalServiceUnavailableError(
+                    "Stripe PaymentIntent response did not match order amount, currency, or "
+                    "metadata.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                    details=[{"order_id": str(order_id)}],
+                )
+            return PaymentInitiationResult(
+                payment_intent_id=snapshot.payment_intent_id,
+                client_secret=snapshot.client_secret,
+                payment_status=map_stripe_intent_status(snapshot.status),
+            )
+
+        stripe_code, message = _parse_stripe_error(response)
+        if (
+            response.status_code in _TERMINAL_DEFINITIVE_REJECTION_HTTP_CODES
+            and stripe_code != "lock_timeout"
+        ):
+            raise PaymentRejectedError(
+                message,
+                details=[
+                    {
+                        "order_id": str(order_id),
+                        **({"stripe_code": stripe_code} if stripe_code else {}),
+                    }
+                ],
+            )
+        raise ExternalServiceUnavailableError(
+            "Stripe payment initiation status is uncertain.",
+            code="PAYMENT_STATUS_UNCERTAIN",
+            details=[{"order_id": str(order_id)}],
+        )
+
+    async def retrieve_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+    ) -> StripePaymentIntentSnapshot | None:
+        response = await self._request("GET", f"/v1/payment_intents/{payment_intent_id}")
+        if response.status_code == 404:
+            return None
+        if (
+            response.status_code in _RETRYABLE_UNCERTAIN_HTTP_CODES
+            or response.status_code >= 500
+            or response.status_code != 200
+        ):
+            raise ExternalServiceUnavailableError(
+                "Unable to retrieve authoritative PaymentIntent state from Stripe.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ExternalServiceUnavailableError(
+                "Invalid JSON response from Stripe PaymentIntent retrieve.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ExternalServiceUnavailableError(
+                "Unexpected Stripe PaymentIntent response structure.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+        return _snapshot_from_pi_payload(payload)
+
+    async def cancel_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripePaymentIntentSnapshot:
+        response = await self._request(
+            "POST",
+            f"/v1/payment_intents/{payment_intent_id}/cancel",
+            idempotency_key=idempotency_key,
+        )
+        if response.status_code == 200:
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise ExternalServiceUnavailableError(
+                    "Invalid JSON response from Stripe PaymentIntent cancel.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                ) from exc
+            if isinstance(payload, dict):
+                return _snapshot_from_pi_payload(payload)
+            raise ExternalServiceUnavailableError(
+                "Unexpected Stripe PaymentIntent cancel response structure.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+
+        stripe_code, _msg = _parse_stripe_error(response)
+        if stripe_code == "payment_intent_unexpected_state":
+            latest = await self.retrieve_payment_intent(payment_intent_id=payment_intent_id)
+            if latest is not None:
+                return latest
+
+        raise ExternalServiceUnavailableError(
+            "Unable to confirm PaymentIntent cancellation with Stripe.",
+            code="PAYMENT_STATUS_UNCERTAIN",
+        )
+
+    async def create_refund(
+        self,
+        *,
+        payment_intent_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> StripeRefundResult:
+        response = await self._request(
+            "POST",
+            "/v1/refunds",
+            idempotency_key=idempotency_key,
+            data={
+                "payment_intent": payment_intent_id,
+                "amount": str(amount_cents),
+                "metadata[system_reason]": reason[:200],
+                "metadata[idempotency_key]": idempotency_key[:500],
+            },
+        )
+        if response.status_code == 200:
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise ExternalServiceUnavailableError(
+                    "Invalid JSON response from Stripe Refund creation.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                ) from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
+                raise ExternalServiceUnavailableError(
+                    "Unexpected Stripe Refund response structure.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            raw_status = payload.get("status")
+            raw_amount = payload.get("amount")
+            return StripeRefundResult(
+                stripe_refund_id=payload["id"],
+                status=str(raw_status) if isinstance(raw_status, str) else "pending",
+                amount_cents=raw_amount if isinstance(raw_amount, int) else amount_cents,
+            )
+
+        stripe_code, message = _parse_stripe_error(response)
+        if (
+            response.status_code in _TERMINAL_DEFINITIVE_REJECTION_HTTP_CODES
+            and stripe_code
+            not in (
+                None,
+                "lock_timeout",
+            )
+        ):
+            raise ValidationDomainError(
+                message,
+                code="STRIPE_REFUND_REJECTED",
+            )
+        raise ExternalServiceUnavailableError(
+            "Stripe refund status is uncertain.",
+            code="PAYMENT_STATUS_UNCERTAIN",
+        )
+
+
+class DeferredPaymentGateway:
+    """Local/test deterministic gateway placeholder when STRIPE_SECRET_KEY is unset.
+
+    In `local` and `test` environments, creates deterministic pending PaymentIntents, cancellations,
+    and refunds so end-to-end workflows can execute without network calls. In `staging` and
+    `production`, fails closed with `PAYMENT_STATUS_UNCERTAIN` so real Stripe wiring is mandatory.
+    """
+
+    def __init__(self, *, app_env: str) -> None:
+        self._app_env = app_env
+        self._intents: dict[str, StripePaymentIntentSnapshot] = {}
+
+    def _require_non_prod_env(self, order_id: UUID | None = None) -> None:
         if self._app_env not in ("local", "test"):
+            details = [{"order_id": str(order_id)}] if order_id is not None else []
             raise ExternalServiceUnavailableError(
                 "Payment gateway integration is not configured for this environment.",
                 code="PAYMENT_STATUS_UNCERTAIN",
-                details=[{"order_id": str(order_id)}],
+                details=details,
             )
+
+    async def initiate_payment(
+        self,
+        *,
+        order_id: UUID,
+        order_number: str,
+        amount_eur: Decimal,
+        amount_cents: int,
+        currency: str,
+        idempotency_key: str,
+    ) -> PaymentInitiationResult:
+        _ = (order_number, amount_eur)
+        self._require_non_prod_env(order_id)
         suffix = idempotency_key.removeprefix("pi_create_")
         intent_id = f"pi_pending_{suffix}"
+        secret = f"{intent_id}_secret_local"
+        self._intents[intent_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=intent_id,
+            status="requires_payment_method",
+            amount_cents=amount_cents,
+            currency=currency.upper(),
+            client_secret=secret,
+            order_id_metadata=str(order_id),
+        )
         return PaymentInitiationResult(
             payment_intent_id=intent_id,
-            client_secret=f"{intent_id}_secret_local",
+            client_secret=secret,
             payment_status=PaymentStatus.REQUIRES_PAYMENT,
+        )
+
+    async def retrieve_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+    ) -> StripePaymentIntentSnapshot | None:
+        self._require_non_prod_env()
+        return self._intents.get(payment_intent_id)
+
+    async def cancel_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripePaymentIntentSnapshot:
+        _ = idempotency_key
+        self._require_non_prod_env()
+        existing = self._intents.get(payment_intent_id)
+        canceled = StripePaymentIntentSnapshot(
+            payment_intent_id=payment_intent_id,
+            status="canceled",
+            amount_cents=existing.amount_cents if existing is not None else 0,
+            currency=existing.currency if existing is not None else "EUR",
+            client_secret=(
+                existing.client_secret
+                if existing is not None
+                else f"{payment_intent_id}_secret_local"
+            ),
+            order_id_metadata=existing.order_id_metadata if existing is not None else None,
+        )
+        self._intents[payment_intent_id] = canceled
+        return canceled
+
+    async def create_refund(
+        self,
+        *,
+        payment_intent_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> StripeRefundResult:
+        _ = (payment_intent_id, reason)
+        self._require_non_prod_env()
+        return StripeRefundResult(
+            stripe_refund_id=f"re_local_{idempotency_key}",
+            status="succeeded",
+            amount_cents=amount_cents,
         )

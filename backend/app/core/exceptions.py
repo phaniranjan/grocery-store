@@ -75,6 +75,11 @@ class TaxConfigurationUnconfirmedError(ValidationDomainError):
     default_message = "Store tax configuration must be confirmed before checkout."
 
 
+class PaymentRejectedError(ValidationDomainError):
+    default_code = "PAYMENT_REJECTED"
+    default_message = "Payment was rejected by the payment provider."
+
+
 class ExternalServiceUnavailableError(DomainException):
     default_code = "EXTERNAL_SERVICE_UNAVAILABLE"
     default_message = "An external service dependency is temporarily unavailable."

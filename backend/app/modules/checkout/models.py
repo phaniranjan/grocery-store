@@ -28,6 +28,9 @@ class IdempotencyStatus(StrEnum):
     COMPLETED = "COMPLETED"
 
 
+CHECKOUT_CONFIRM_ENDPOINT = "POST /api/v1/checkout/confirm"
+
+
 class IdempotencyKeyModel(Base):
     """Scoped API idempotency state record mapped to the idempotency_keys table."""
 

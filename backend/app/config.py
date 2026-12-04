@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     password_reset_rate_limit_window_seconds: int = 900
     login_rate_limit_requests: int = 10
     login_rate_limit_window_seconds: int = 900
+    stripe_secret_key: str = ""
+    stripe_webhook_secret: str = ""
+    stripe_api_base_url: str = "https://api.stripe.com"
+    stripe_timeout_seconds: float = 10.0
+    stripe_webhook_tolerance_seconds: int = 300
 
     @field_validator("database_url")
     @classmethod

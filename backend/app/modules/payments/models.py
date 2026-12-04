@@ -95,3 +95,106 @@ class PaymentModel(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class RefundStatus(StrEnum):
+    """Refund lifecycle statuses mapped to refunds.status."""
+
+    PENDING = "PENDING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+
+
+class RefundModel(Base):
+    """Stripe refund ledger record mapped to the refunds table."""
+
+    __tablename__ = "refunds"
+    __table_args__ = (
+        UniqueConstraint("stripe_refund_id", name="uq_refunds_stripe_refund_id"),
+        CheckConstraint("amount > 0", name="amount"),
+        CheckConstraint(
+            "status IN ('PENDING', 'SUCCEEDED', 'FAILED')",
+            name="status",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    payment_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("payments.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    order_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    stripe_refund_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    reason: Mapped[str] = mapped_column(String(200), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=RefundStatus.PENDING.value,
+    )
+    initiated_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+        default=None,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class WebhookEventStatus(StrEnum):
+    """Webhook event deduplication states mapped to webhook_events.status."""
+
+    RECEIVED = "RECEIVED"
+    PROCESSED = "PROCESSED"
+    FAILED = "FAILED"
+
+
+class WebhookEventModel(Base):
+    """Idempotent Stripe webhook receipt log mapped to the webhook_events table."""
+
+    __tablename__ = "webhook_events"
+    __table_args__ = (
+        UniqueConstraint("stripe_event_id", name="uq_webhook_events_stripe_event_id"),
+        CheckConstraint(
+            "status IN ('RECEIVED', 'PROCESSED', 'FAILED')",
+            name="status",
+        ),
+        CheckConstraint(
+            "(status = 'PROCESSED' AND processed_at IS NOT NULL) OR (status <> 'PROCESSED')",
+            name="processed_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    stripe_event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=WebhookEventStatus.RECEIVED.value,
+        server_default=text("'RECEIVED'"),
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )

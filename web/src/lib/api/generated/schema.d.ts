@@ -696,6 +696,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/webhooks/stripe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify Stripe-Signature on raw body and process Stripe payment/refund webhooks */
+        post: operations["handle_stripe_webhook_api_v1_webhooks_stripe_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health/live": {
         parameters: {
             query?: never;
@@ -2339,6 +2356,25 @@ export interface components {
             /** Tax Config Confirmed */
             tax_config_confirmed?: boolean | null;
             vat_rounding_mode?: components["schemas"]["VatRoundingMode"] | null;
+        };
+        /**
+         * StripeWebhookAckResponse
+         * @description Standard acknowledgement returned to Stripe webhook deliveries.
+         */
+        StripeWebhookAckResponse: {
+            /** Event Id */
+            event_id: string;
+            /** Event Type */
+            event_type: string;
+            /** Order Id */
+            order_id?: string | null;
+            /** Outcome */
+            outcome: string;
+            /**
+             * Received
+             * @default true
+             */
+            received: boolean;
         };
         /**
          * SubstitutionPreference
@@ -4082,6 +4118,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FulfilmentQuoteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    handle_stripe_webhook_api_v1_webhooks_stripe_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Stripe-Signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StripeWebhookAckResponse"];
                 };
             };
             /** @description Validation Error */

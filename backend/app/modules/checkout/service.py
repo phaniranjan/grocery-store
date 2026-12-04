@@ -16,6 +16,7 @@ from app.core.exceptions import (
     IdempotencyInProgressError,
     InsufficientStockError,
     NotFoundError,
+    PaymentRejectedError,
     ValidationDomainError,
 )
 from app.core.money import ZERO_EUR, quantize_eur, to_stripe_cents
@@ -23,7 +24,13 @@ from app.core.uow import UnitOfWork
 from app.modules.cart.repository import HydratedCartRow
 from app.modules.catalogue.models import PricingUnit
 from app.modules.checkout.gateway import PaymentInitiationGateway
-from app.modules.checkout.models import IdempotencyKeyModel, IdempotencyStatus
+from app.modules.checkout.models import (
+    CHECKOUT_CONFIRM_ENDPOINT as CHECKOUT_CONFIRM_ENDPOINT,
+)
+from app.modules.checkout.models import (
+    IdempotencyKeyModel,
+    IdempotencyStatus,
+)
 from app.modules.checkout.repository import CheckoutRepository, SqlAlchemyCheckoutRepository
 from app.modules.checkout.schemas import (
     CheckoutConfirmRequest,
@@ -52,6 +59,10 @@ from app.modules.orders.models import (
     StockReservationStatus,
 )
 from app.modules.payments.models import PaymentModel, PaymentStatus
+from app.modules.payments.transitions import (
+    build_confirm_response_for_order,
+    release_pending_order_holds,
+)
 from app.modules.pricing_vat.calculator import (
     BasketPriceBreakdown,
     PricableLineInput,
@@ -65,7 +76,6 @@ from app.modules.promotions.models import PromotionRedemptionModel
 from app.modules.slots.calculator import assert_slot_bookable, evaluate_serviceability_and_fees
 from app.modules.slots.models import FulfilmentType
 
-CHECKOUT_CONFIRM_ENDPOINT = "POST /api/v1/checkout/confirm"
 _QTY_SCALE = Decimal("0.001")
 _ZERO_QTY = Decimal("0.000")
 _RESERVATION_TTL = timedelta(minutes=15)
@@ -439,6 +449,7 @@ class CheckoutService:
                     endpoint=CHECKOUT_CONFIRM_ENDPOINT,
                     request_hash=request_hash,
                     status=IdempotencyStatus.IN_PROGRESS.value,
+                    created_at=now,
                     expires_at=now + _IDEMPOTENCY_TTL,
                 )
             )
@@ -449,47 +460,133 @@ class CheckoutService:
                     key=idempotency_key,
                 )
                 assert existing is not None
-                if existing.request_hash != request_hash:
-                    await uow.rollback()
-                    raise IdempotencyConflictError()
 
                 if existing.status == IdempotencyStatus.COMPLETED.value:
-                    return CheckoutConfirmResponse.model_validate(existing.response_body)
-
-                # IN_PROGRESS state: distinguish live concurrent request vs. 503 uncertain retry
-                if (
-                    existing.response_status == 503
-                    and existing.response_body is not None
-                    and "order_id" in existing.response_body
-                ):
-                    order_id = UUID(str(existing.response_body["order_id"]))
-                    existing.response_status = None
-                    order = await repo.get_order_by_id(order_id)
-                    if order is None:
+                    if existing.expires_at <= now:
+                        # Reset expired COMPLETED idempotency record in-place for key reuse
+                        existing.request_hash = request_hash
+                        existing.status = IdempotencyStatus.IN_PROGRESS.value
+                        existing.response_status = None
+                        existing.response_body = None
+                        existing.created_at = now
+                        existing.expires_at = now + _IDEMPOTENCY_TTL
+                    else:
+                        if existing.request_hash != request_hash:
+                            await uow.rollback()
+                            raise IdempotencyConflictError()
+                        if (
+                            existing.response_status in (402, 422)
+                            and isinstance(existing.response_body, dict)
+                            and isinstance(existing.response_body.get("error"), dict)
+                        ):
+                            err_obj = existing.response_body["error"]
+                            await uow.commit()
+                            raise PaymentRejectedError(
+                                str(err_obj.get("message") or "Payment was rejected."),
+                                code=str(err_obj.get("code") or "PAYMENT_REJECTED"),
+                                details=(
+                                    list(err_obj["details"])
+                                    if isinstance(err_obj.get("details"), list)
+                                    else []
+                                ),
+                            )
+                        await uow.commit()
+                        return CheckoutConfirmResponse.model_validate(existing.response_body)
+                else:
+                    if existing.request_hash != request_hash:
                         await uow.rollback()
-                        raise ExternalServiceUnavailableError(
-                            "Pending order could not be located for recovery.",
-                            code="PAYMENT_STATUS_UNCERTAIN",
-                        )
-                    reservations = await repo.get_stock_reservations_for_order(order_id)
-                    expires_at = reservations[0].expires_at if reservations else order.created_at
-                    ctx = _PendingOrderContext(
-                        order=order,
-                        address_id=(
-                            UUID(str(existing.response_body["address_id"]))
-                            if existing.response_body.get("address_id")
-                            else None
-                        ),
-                        normalized_eircode=existing.response_body.get("normalized_eircode"),
-                        pickup_code=existing.response_body.get("pickup_code"),
-                        promo_code=existing.response_body.get("promo_code"),
-                        reservation_expires_at=expires_at,
-                    )
-                    await uow.commit()
-                    return ctx
+                        raise IdempotencyConflictError()
 
-                await uow.rollback()
-                raise IdempotencyInProgressError()
+                    # IN_PROGRESS: check order outcome (confirmed/cancelled/uncertain/stale)
+                    has_order = (
+                        existing.response_body is not None and "order_id" in existing.response_body
+                    )
+                    if has_order:
+                        assert existing.response_body is not None
+                        order_id = UUID(str(existing.response_body["order_id"]))
+                        order = await repo.get_order_by_id(order_id)
+                        if order is None:
+                            await uow.rollback()
+                            raise ExternalServiceUnavailableError(
+                                "Pending order could not be located for recovery.",
+                                code="PAYMENT_STATUS_UNCERTAIN",
+                            )
+                        if order.status == OrderStatus.CANCELLED.value:
+                            err_payload: dict[str, Any] = {
+                                "error": {
+                                    "code": "PAYMENT_REJECTED",
+                                    "message": (
+                                        "Order payment failed or expired; holds were released."
+                                    ),
+                                    "details": [{"order_id": str(order_id)}],
+                                }
+                            }
+                            existing.status = IdempotencyStatus.COMPLETED.value
+                            existing.response_status = 422
+                            existing.response_body = err_payload
+                            await uow.commit()
+                            raise PaymentRejectedError(
+                                err_payload["error"]["message"],
+                                details=[{"order_id": str(order_id)}],
+                            )
+                        if order.status != OrderStatus.PENDING_PAYMENT.value:
+                            payment = await repo.get_payment_by_order_id(order_id)
+                            if payment is not None:
+                                reservations = await repo.get_stock_reservations_for_order(order_id)
+                                addr_raw = existing.response_body.get("address_id")
+                                recovered_resp = await build_confirm_response_for_order(
+                                    repo,
+                                    order=order,
+                                    payment=payment,
+                                    reservations=reservations,
+                                    client_secret=f"{payment.stripe_payment_intent_id}_recovered",
+                                    address_id=UUID(str(addr_raw)) if addr_raw else None,
+                                )
+                                existing.status = IdempotencyStatus.COMPLETED.value
+                                existing.response_status = 201
+                                existing.response_body = recovered_resp.model_dump(mode="json")
+                                await uow.commit()
+                                return recovered_resp
+
+                        stale_crash = (
+                            existing.created_at is not None
+                            and now >= existing.created_at + timedelta(seconds=30)
+                        )
+                        if existing.response_status == 503 or stale_crash:
+                            existing.response_status = None
+                            reservations = await repo.get_stock_reservations_for_order(order_id)
+                            expires_at = (
+                                reservations[0].expires_at if reservations else order.created_at
+                            )
+                            ctx = _PendingOrderContext(
+                                order=order,
+                                address_id=(
+                                    UUID(str(existing.response_body["address_id"]))
+                                    if existing.response_body.get("address_id")
+                                    else None
+                                ),
+                                normalized_eircode=existing.response_body.get("normalized_eircode"),
+                                pickup_code=existing.response_body.get("pickup_code"),
+                                promo_code=existing.response_body.get("promo_code"),
+                                reservation_expires_at=expires_at,
+                            )
+                            await uow.commit()
+                            return ctx
+
+                        await uow.rollback()
+                        raise IdempotencyInProgressError()
+
+                    if existing.expires_at <= now:
+                        # Orphan expired IN_PROGRESS key with no linked pending order
+                        existing.request_hash = request_hash
+                        existing.status = IdempotencyStatus.IN_PROGRESS.value
+                        existing.response_status = None
+                        existing.response_body = None
+                        existing.created_at = now
+                        existing.expires_at = now + _IDEMPOTENCY_TTL
+                    else:
+                        await uow.rollback()
+                        raise IdempotencyInProgressError()
 
             prepared = await self._prepare_checkout(
                 repo,
@@ -732,6 +829,40 @@ class CheckoutService:
                 reservation_expires_at=reservation_expires_at,
             )
 
+    async def _run_compensate_phase_b_tx(
+        self,
+        *,
+        user_id: UUID,
+        idempotency_key: str,
+        order_id: UUID,
+        error: PaymentRejectedError,
+        now: datetime,
+    ) -> None:
+        err_body: dict[str, Any] = {
+            "error": {
+                "code": error.code,
+                "message": error.message,
+                "details": error.details or [{"order_id": str(order_id)}],
+            }
+        }
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            await release_pending_order_holds(
+                repo,
+                order_id=order_id,
+                now=now,
+                target_reservation_status=StockReservationStatus.RELEASED,
+                target_payment_status=PaymentStatus.FAILED,
+                payment_intent_id=None,
+                history_reason=f"Definitive payment rejection in checkout Phase B: {error.message}",
+                audit_action="PAYMENT_PHASE_B_COMPENSATED",
+                actor_user_id=user_id,
+                idempotency_key=idempotency_key,
+                idempotency_user_id=user_id,
+                idempotency_error_response=(422, err_body),
+            )
+            await uow.commit()
+
     async def _mark_phase_b_uncertain(
         self,
         *,
@@ -863,6 +994,15 @@ class CheckoutService:
                 currency="EUR",
                 idempotency_key=f"pi_create_{ctx.order.id}",
             )
+        except PaymentRejectedError as exc:
+            await self._run_compensate_phase_b_tx(
+                user_id=user_id,
+                idempotency_key=clean_key,
+                order_id=ctx.order.id,
+                error=exc,
+                now=self._now_fn(),
+            )
+            raise
         except ExternalServiceUnavailableError as exc:
             await self._mark_phase_b_uncertain(
                 user_id=user_id,
