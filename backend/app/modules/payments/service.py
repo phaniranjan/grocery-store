@@ -437,30 +437,30 @@ class PaymentLifecycleService:
             )
             if isinstance(snapshot, str):
                 if snapshot == "REJECTED":
-                    await self._release_with_uow(
+                    if await self._release_with_uow(
                         order_id=order_id,
                         target_reservation_status=StockReservationStatus.RELEASED,
                         target_payment_status=PaymentStatus.FAILED,
                         payment_intent_id=existing_pi_id,
                         history_reason="Payment rejected during stale recovery; released holds.",
                         audit_action="RECOVER_STALE_PAYMENT_REJECTED",
-                    )
-                    summary.expired_released += 1
+                    ):
+                        summary.expired_released += 1
                 else:
                     summary.preserved_uncertain += 1
                 continue
 
             if snapshot is None:
                 if min_expires_at is None or self._now_fn() >= min_expires_at:
-                    await self._release_with_uow(
+                    if await self._release_with_uow(
                         order_id=order_id,
                         target_reservation_status=StockReservationStatus.EXPIRED,
                         target_payment_status=PaymentStatus.CANCELLED,
                         payment_intent_id=existing_pi_id,
                         history_reason="Reservation expired without Stripe PaymentIntent.",
                         audit_action="RECOVER_STALE_PAYMENT_EXPIRED",
-                    )
-                    summary.expired_released += 1
+                    ):
+                        summary.expired_released += 1
                 else:
                     summary.preserved_unexpired += 1
                 continue
@@ -487,15 +487,15 @@ class PaymentLifecycleService:
                 continue
 
             if pi_status == "canceled":
-                await self._release_with_uow(
+                if await self._release_with_uow(
                     order_id=order_id,
                     target_reservation_status=StockReservationStatus.EXPIRED,
                     target_payment_status=PaymentStatus.CANCELLED,
                     payment_intent_id=snapshot.payment_intent_id,
                     history_reason="Stripe PaymentIntent already canceled; expired holds released.",
                     audit_action="RECOVER_STALE_PAYMENT_CANCELED",
-                )
-                summary.expired_released += 1
+                ):
+                    summary.expired_released += 1
                 continue
 
             # Active awaiting customer payment (requires_payment_method / action / confirmation)
@@ -530,7 +530,7 @@ class PaymentLifecycleService:
                 elif outcome == "AUTO_REFUNDED":
                     summary.auto_refunded += 1
             elif cancel_status == "canceled":
-                await self._release_with_uow(
+                if await self._release_with_uow(
                     order_id=order_id,
                     target_reservation_status=StockReservationStatus.EXPIRED,
                     target_payment_status=PaymentStatus.CANCELLED,
@@ -539,8 +539,8 @@ class PaymentLifecycleService:
                         "Reservation expired and PaymentIntent canceled; released holds."
                     ),
                     audit_action="RECOVER_STALE_PAYMENT_EXPIRED",
-                )
-                summary.expired_released += 1
+                ):
+                    summary.expired_released += 1
             else:
                 summary.preserved_uncertain += 1
 
