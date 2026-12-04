@@ -294,7 +294,7 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
         assert (
             await client.post(
                 "/api/v1/cart/promo",
-                json={"promo_code": "LAST1"},
+                json={"code": "LAST1"},
                 headers=buyer1_hdr,
             )
         ).status_code == 200
@@ -346,7 +346,7 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
         assert (
             await client.post(
                 "/api/v1/cart/promo",
-                json={"promo_code": "LAST1"},
+                json={"code": "LAST1"},
                 headers=buyer2_hdr,
             )
         ).status_code == 200
