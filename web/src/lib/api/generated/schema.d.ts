@@ -798,6 +798,40 @@ export interface paths {
         patch: operations["update_my_address_api_v1_customers_me_addresses__address_id__patch"];
         trace?: never;
     };
+    "/api/v1/notifications/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register or refresh an FCM device token */
+        post: operations["register_device_token_api_v1_notifications_devices_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/devices/{token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deregister an FCM device token on logout */
+        delete: operations["deregister_device_token_api_v1_notifications_devices__token__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orders": {
         parameters: {
             query?: never;
@@ -2040,6 +2074,31 @@ export interface components {
          */
         DeliveryVatMode: "STANDARD_23" | "PROPORTIONAL" | "ZERO_OR_EXEMPT";
         /**
+         * DevicePlatform
+         * @description Supported mobile push platforms.
+         * @enum {string}
+         */
+        DevicePlatform: "ANDROID" | "IOS";
+        /**
+         * DeviceTokenResponse
+         * @description Public representation of a registered FCM device token.
+         */
+        DeviceTokenResponse: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /**
+             * Last Seen At
+             * Format: date-time
+             */
+            last_seen_at: string;
+            platform: components["schemas"]["DevicePlatform"];
+        };
+        /**
          * DiscountType
          * @description Supported promotional discount calculation modes.
          * @enum {string}
@@ -3033,6 +3092,15 @@ export interface components {
          * @enum {string}
          */
         RefundStatus: "PENDING" | "SUCCEEDED" | "FAILED";
+        /**
+         * RegisterDeviceTokenRequest
+         * @description Request body for registering or refreshing an FCM device token.
+         */
+        RegisterDeviceTokenRequest: {
+            /** Fcm Token */
+            fcm_token: string;
+            platform: components["schemas"]["DevicePlatform"];
+        };
         /**
          * RegisterRequest
          * @description Customer registration payload.
@@ -5239,6 +5307,68 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CustomerAddressResponse"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_device_token_api_v1_notifications_devices_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterDeviceTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceTokenResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deregister_device_token_api_v1_notifications_devices__token__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

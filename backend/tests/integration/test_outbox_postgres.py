@@ -1,0 +1,291 @@
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from app.config import Settings
+from app.core.uow import SqlAlchemyUnitOfWork
+from app.modules.notifications.dispatchers import OutboxDispatchError
+from app.modules.notifications.models import OutboxJobModel
+from app.modules.notifications.repository import SqlAlchemyOutboxRepository
+from app.modules.notifications.schemas import (
+    DevicePlatform,
+    OutboxJobStatus,
+    OutboxJobType,
+    RegisterDeviceTokenRequest,
+)
+from app.modules.notifications.service import (
+    DeviceNotificationService,
+    OutboxProcessorService,
+)
+from sqlalchemy import text
+
+from tests.integration.test_orders_postgres import _seed_postgres_world
+from tests.integration.test_payments_postgres import _run_alembic
+
+
+class _PgSpyEmailDispatcher:
+    def __init__(self, *, fail_prefix: str | None = None, delay: float = 0.02) -> None:
+        self.fail_prefix = fail_prefix
+        self.delay = delay
+        self.deliveries: list[tuple[str, str, str]] = []
+        self._lock = asyncio.Lock()
+
+    async def send_email(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        body_text: str,
+        body_html: str | None = None,
+    ) -> None:
+        del body_html
+        await asyncio.sleep(self.delay)
+        if self.fail_prefix and self.fail_prefix in subject:
+            raise OutboxDispatchError("Simulated SES outage")
+        async with self._lock:
+            self.deliveries.append((to_email, subject, body_text))
+
+
+class _PgSpyPushDispatcher:
+    def __init__(self, *, invalid_token: str) -> None:
+        self.invalid_token = invalid_token
+        self.deliveries: list[tuple[list[str], str]] = []
+
+    async def send_push(
+        self,
+        *,
+        tokens: Sequence[str],
+        title: str,
+        body: str,
+        data: dict[str, str],
+    ) -> list[str]:
+        del body, data
+        self.deliveries.append((list(tokens), title))
+        return [t for t in tokens if t == self.invalid_token]
+
+
+@pytest.fixture
+async def outbox_migrated_db() -> AsyncIterator[Settings]:
+    """Reset and upgrade PostgreSQL 16 schema cleanly for outbox integration tests."""
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "head")
+    try:
+        yield Settings()
+    finally:
+        _run_alembic("downgrade", "base")
+
+
+@pytest.mark.integration
+async def test_postgres_outbox_skip_locked_lease_reaper_dlq_and_device_tokens(
+    outbox_migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine, create_session_factory
+
+    engine = create_db_engine(outbox_migrated_db)
+    session_factory = create_session_factory(engine)
+    now = datetime.now(UTC)
+
+    try:
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ids = await _seed_postgres_world(uow.session, now)
+            other_user_id = uuid4()
+            await uow.session.execute(
+                text(
+                    """
+                    INSERT INTO users (
+                        id, email, password_hash, role, is_active, created_at, updated_at
+                    )
+                    VALUES (:id, 'other@example.ie', 'hash', 'CUSTOMER', TRUE, :now, :now)
+                    """
+                ),
+                {"id": other_user_id, "now": now},
+            )
+            await uow.commit()
+
+        # 1. Device token upsert, ownership reassignment, and IDOR-safe deregistration
+        device_svc = DeviceNotificationService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            now_fn=lambda: now,
+        )
+        valid_token = "fcm-valid-token-pg-111"
+        stale_token = "fcm-stale-token-pg-222"
+        await device_svc.register_device(
+            ids["cust_user_id"],
+            RegisterDeviceTokenRequest(platform=DevicePlatform.IOS, fcm_token=valid_token),
+        )
+        await device_svc.register_device(
+            other_user_id,
+            RegisterDeviceTokenRequest(platform=DevicePlatform.ANDROID, fcm_token=stale_token),
+        )
+        # Reassign stale_token onto primary customer user cleanly via ON CONFLICT
+        await device_svc.register_device(
+            ids["cust_user_id"],
+            RegisterDeviceTokenRequest(platform=DevicePlatform.IOS, fcm_token=stale_token),
+        )
+        # Other user cannot deactivate primary user's reassigned token
+        await device_svc.deregister_device(other_user_id, stale_token)
+
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            token_count = (
+                await uow.session.execute(
+                    text("SELECT COUNT(*) FROM device_tokens WHERE is_active = TRUE")
+                )
+            ).scalar_one()
+            assert token_count == 2
+
+        # 2. Enqueue 4 email jobs + 1 push job + 2 stuck leases
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            for idx in range(4):
+                await repo.add_job(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type=OutboxJobType.SEND_EMAIL.value,
+                        dedupe_key=f"pg-email-{idx}",
+                        payload={
+                            "event": "ORDER_CONFIRMED",
+                            "order_id": str(uuid4()),
+                            "order_number": f"ORD-PG-{idx}",
+                            "customer_id": str(ids["profile_id"]),
+                            "total_amount": "19.99",
+                        },
+                        status=OutboxJobStatus.PENDING.value,
+                        attempts=0,
+                        max_attempts=5,
+                        next_retry_at=now - timedelta(seconds=10 - idx),
+                        created_at=now,
+                    )
+                )
+            await repo.add_job(
+                OutboxJobModel(
+                    id=uuid4(),
+                    job_type=OutboxJobType.SEND_PUSH.value,
+                    dedupe_key="pg-push-1",
+                    payload={
+                        "customer_id": str(ids["profile_id"]),
+                        "title": "Packed",
+                        "body": "Ready soon",
+                        "data": {"order_number": "ORD-PG-0"},
+                    },
+                    status=OutboxJobStatus.PENDING.value,
+                    attempts=0,
+                    max_attempts=5,
+                    next_retry_at=now,
+                    created_at=now,
+                )
+            )
+            await uow.commit()
+
+        # Concurrent FOR UPDATE SKIP LOCKED workers claim distinct jobs with zero duplicates
+        email_spy = _PgSpyEmailDispatcher()
+        push_spy = _PgSpyPushDispatcher(invalid_token=stale_token)
+        proc_a = OutboxProcessorService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            email_dispatcher=email_spy,
+            push_dispatcher=push_spy,
+            outbox_encryption_key=outbox_migrated_db.outbox_encryption_key,
+            now_fn=lambda: now,
+        )
+        proc_b = OutboxProcessorService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            email_dispatcher=email_spy,
+            push_dispatcher=push_spy,
+            outbox_encryption_key=outbox_migrated_db.outbox_encryption_key,
+            now_fn=lambda: now,
+        )
+
+        res_a, res_b = await asyncio.gather(
+            proc_a.process_next_batch(worker_id="worker-a", batch_size=3),
+            proc_b.process_next_batch(worker_id="worker-b", batch_size=3),
+        )
+        assert res_a.claimed + res_b.claimed == 5
+        assert res_a.sent + res_b.sent == 5
+        assert len(email_spy.deliveries) == 4
+        assert len({d[1] for d in email_spy.deliveries}) == 4
+
+        # Unregistered token from FCM push response was automatically deactivated in Postgres
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            rows = (
+                await uow.session.execute(
+                    text("SELECT fcm_token, is_active FROM device_tokens ORDER BY fcm_token")
+                )
+            ).all()
+            assert {str(tok): bool(active) for tok, active in rows} == {
+                stale_token: False,
+                valid_token: True,
+            }
+
+        # 3. Seed expired leases & verify 60s reaper recovers retryable and dead-letters exhausted
+        reclaim_id = uuid4()
+        exhausted_id = uuid4()
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            await repo.add_job(
+                OutboxJobModel(
+                    id=reclaim_id,
+                    job_type=OutboxJobType.SEND_EMAIL.value,
+                    dedupe_key="pg-stuck-reclaim",
+                    payload={
+                        "event": "ORDER_CONFIRMED",
+                        "order_id": str(uuid4()),
+                        "order_number": "ORD-RECLAIM",
+                        "customer_id": str(ids["profile_id"]),
+                        "total_amount": "10.00",
+                    },
+                    status=OutboxJobStatus.PROCESSING.value,
+                    attempts=2,
+                    max_attempts=5,
+                    locked_by="crashed-pod",
+                    locked_at=now - timedelta(minutes=5),
+                    lease_expires_at=now - timedelta(seconds=30),
+                    next_retry_at=now - timedelta(minutes=5),
+                    created_at=now - timedelta(minutes=6),
+                )
+            )
+            await repo.add_job(
+                OutboxJobModel(
+                    id=exhausted_id,
+                    job_type=OutboxJobType.SEND_EMAIL.value,
+                    dedupe_key="pg-stuck-dlq",
+                    payload={
+                        "event": "ORDER_CONFIRMED",
+                        "order_id": str(uuid4()),
+                        "order_number": "ORD-DLQ",
+                        "customer_id": str(ids["profile_id"]),
+                        "total_amount": "10.00",
+                    },
+                    status=OutboxJobStatus.PROCESSING.value,
+                    attempts=5,
+                    max_attempts=5,
+                    locked_by="crashed-pod",
+                    locked_at=now - timedelta(minutes=5),
+                    lease_expires_at=now - timedelta(seconds=30),
+                    next_retry_at=now - timedelta(minutes=5),
+                    created_at=now - timedelta(minutes=6),
+                )
+            )
+            await uow.commit()
+
+        pre_metrics = await proc_a.get_health_metrics()
+        assert pre_metrics.stuck_processing == 2
+
+        reap = await proc_a.reap_stuck_leases()
+        assert reap.reclaimed_to_pending == 1
+        assert reap.moved_to_dead_letter == 1
+
+        # Reclaimed job is processed and delivered cleanly on next poll
+        after_reap = await proc_a.process_next_batch(worker_id="worker-a", batch_size=5)
+        assert after_reap.sent == 1
+
+        # Periodic stale recovery enqueue is idempotent within the same bucket
+        assert await proc_a.schedule_periodic_stale_payment_recovery(interval_seconds=60) is True
+        assert await proc_b.schedule_periodic_stale_payment_recovery(interval_seconds=60) is False
+
+        post_metrics = await proc_a.get_health_metrics()
+        assert post_metrics.stuck_processing == 0
+        assert post_metrics.dead_letter == 1
+        assert post_metrics.sent == 6
+    finally:
+        await engine.dispose()

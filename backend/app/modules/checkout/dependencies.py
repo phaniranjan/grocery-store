@@ -2,6 +2,7 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 
+from app.config import Settings
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.checkout.gateway import (
     DeferredPaymentGateway,
@@ -11,9 +12,8 @@ from app.modules.checkout.gateway import (
 from app.modules.checkout.service import CheckoutService
 
 
-def get_payment_gateway(request: Request) -> StripeOperationsGateway:
+def build_payment_gateway(settings: Settings) -> StripeOperationsGateway:
     """Resolve the Stripe REST gateway when configured, or DeferredPaymentGateway otherwise."""
-    settings = request.app.state.settings
     if settings.stripe_secret_key:
         return StripeHttpPaymentGateway(
             secret_key=settings.stripe_secret_key,
@@ -21,6 +21,11 @@ def get_payment_gateway(request: Request) -> StripeOperationsGateway:
             timeout_seconds=settings.stripe_timeout_seconds,
         )
     return DeferredPaymentGateway(app_env=settings.app_env)
+
+
+def get_payment_gateway(request: Request) -> StripeOperationsGateway:
+    """Resolve the Stripe REST gateway for an HTTP request."""
+    return build_payment_gateway(request.app.state.settings)
 
 
 def get_checkout_service(

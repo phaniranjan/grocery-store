@@ -47,6 +47,21 @@ class Settings(BaseSettings):
     stripe_api_base_url: str = "https://api.stripe.com"
     stripe_timeout_seconds: float = 10.0
     stripe_webhook_tolerance_seconds: int = 300
+    outbox_poll_interval_seconds: float = 2.0
+    outbox_batch_size: int = 20
+    outbox_lease_ttl_seconds: int = 120
+    outbox_execution_timeout_seconds: float = 30.0
+    outbox_reap_interval_seconds: float = 60.0
+    outbox_stale_recovery_interval_seconds: int = 60
+    ses_enabled: bool = False
+    ses_region: str = "eu-west-1"
+    ses_from_email: str = ""
+    ses_access_key_id: str = ""
+    ses_secret_access_key: str = ""
+    ses_endpoint_url: str | None = None
+    fcm_enabled: bool = False
+    fcm_project_id: str = ""
+    fcm_access_token: str = ""
 
     @field_validator("database_url")
     @classmethod
