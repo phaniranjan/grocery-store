@@ -812,3 +812,176 @@ async def test_partial_pick_and_substitute_quantity_override_preserve_exact_refu
     assert packed.payment.amount_refunded == Decimal("6.00")
     assert packed.payment.status == PaymentStatus.PARTIALLY_REFUNDED
     assert gw.refunds_created[0]["amount_cents"] == 600
+
+
+@pytest.mark.unit
+async def test_discounted_drs_short_pick_and_substitution_reconcile_to_captured_payment() -> None:
+    from app.modules.inventory.models import InventoryItemModel
+
+    state = _OrdersMemoryState(datetime(2026, 12, 4, 10, 0, tzinfo=UTC))
+    _user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, item_a_id, item_b_id = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    # Reconfigure order lines with promo discounts + DRS deposits to test full accounting:
+    # Line A: 3 units @ €5.00 = €15.00 gross, €3.00 promo discount, €0.45 DRS (€0.15/unit) -> €12.45
+    # Line B: 2 units @ €6.00 = €12.00 gross, €2.00 promo discount, €0.50 DRS (€0.25/unit) -> €10.50
+    # Delivery fee = €4.99 -> total captured = €27.94.
+    by_item = {i.id: i for i in state.order_items if i.order_id == order_id}
+    item_a = by_item[item_a_id]
+    item_b = by_item[item_b_id]
+    item_a.ordered_qty = Decimal("3.000")
+    item_a.discount_allocated = Decimal("3.00")
+    item_a.deposit_amount = Decimal("0.45")
+    item_a.line_total = Decimal("12.45")
+    item_b.ordered_qty = Decimal("2.000")
+    item_b.discount_allocated = Decimal("2.00")
+    item_b.deposit_amount = Decimal("0.50")
+    item_b.line_total = Decimal("10.50")
+    order = state.orders[order_id]
+    order.subtotal_incl_vat = Decimal("27.00")
+    order.discount_amount = Decimal("5.00")
+    order.deposit_total = Decimal("0.95")
+    order.total_amount = Decimal("27.94")
+    state.payments[order_id].amount_authorized = Decimal("27.94")
+    state.payments[order_id].amount_captured = Decimal("27.94")
+    for res in state.stock_reservations:
+        if res.product_id == prod_a_id:
+            res.qty = Decimal("3.000")
+        elif res.product_id == prod_b_id:
+            res.qty = Decimal("2.000")
+
+    # Add DRS-bearing cheaper substitute (€4.00/unit + €0.15 DRS -> qty 2 gross = €8.30)
+    sub_drs_id = uuid4()
+    cat_id = next(iter(state.categories.keys()))
+    tax_id = next(iter(state.tax_categories.keys()))
+    state.products[sub_drs_id] = ProductModel(
+        id=sub_drs_id,
+        category_id=cat_id,
+        tax_category_id=tax_id,
+        sku="DRS-SUB",
+        name="Alt Cola 2pk (DRS)",
+        slug="alt-cola-2pk-drs",
+        pricing_unit=PricingUnit.UNIT.value,
+        unit_display_label="each",
+        unit_price_incl_vat=Decimal("4.00"),
+        deposit_amount_eur=Decimal("0.15"),
+        is_active=True,
+    )
+    state.inventory[sub_drs_id] = InventoryItemModel(
+        product_id=sub_drs_id,
+        on_hand_qty=Decimal("10.000"),
+        reserved_qty=Decimal("0.000"),
+        low_stock_threshold=Decimal("1.000"),
+        version=1,
+        updated_at=state.now,
+    )
+
+    staff_id = uuid4()
+    svc, _ = _build_service(state)
+    await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.PICKING),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+
+    # Short-pick item_a (2 of 3): fulfilled €8.30 (2x(€4.00+€0.15)), refund €4.15
+    await svc.pick_order_item(
+        order_id,
+        item_a_id,
+        OrderItemPickRequest(action=OrderItemPickAction.PICKED, picked_qty=Decimal("2.000")),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    # Substitute item_b (net paid €10.50 incl €0.50 DRS & €2.00 promo) with DRS sub (€8.30) -> €2.20
+    await svc.substitute_order_item(
+        order_id,
+        item_b_id,
+        OrderItemSubstituteRequest(substitute_product_id=sub_drs_id),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+
+    packed = await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.PACKED),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    assert packed.payment is not None
+    # Total refund = €4.15 + €2.20 = €6.35; never exceeds lines charged; remaining = €21.59
+    # Reconciles: fulfilled A (€8.30) + fulfilled sub B (€8.30) + delivery (€4.99) = €21.59!
+    assert packed.payment.amount_refunded == Decimal("6.35")
+    assert (packed.payment.amount_captured - packed.payment.amount_refunded) == Decimal("21.59")
+    sub_audit = next(a for a in state.audit_logs if a.action == "ORDER_ITEM_SUBSTITUTED")
+    assert sub_audit.after_state is not None
+    assert sub_audit.after_state["pricing_policy"] == "NET_PAID_VS_SUBSTITUTE_GROSS"
+    assert sub_audit.after_state["substitute_deposit_eur"] == "0.30"
+    assert sub_audit.after_state["retained_line_charge_eur"] == "8.30"
+
+
+@pytest.mark.unit
+async def test_customer_cancel_rejects_missing_slot_and_refund_lease_prevents_race() -> None:
+    from app.modules.payments.service import PaymentLifecycleService
+
+    state = _OrdersMemoryState(datetime(2026, 12, 4, 10, 0, tzinfo=UTC))
+    user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    svc, _ = _build_service(state)
+
+    # Missing slot must raise controlled conflict error rather than bypassing cutoff
+    saved_slot = state.slots.pop(deliv_slot_id)
+    with pytest.raises(ConflictError) as missing_exc:
+        await svc.cancel_customer_order(user_id, order_id, CustomerOrderCancelRequest())
+    assert missing_exc.value.code == "FULFILMENT_SLOT_MISSING"
+    state.slots[deliv_slot_id] = saved_slot
+
+    # Cancel when Stripe fails -> refund stays PENDING with lease released -> recovery reconciles
+    gw = _RecordingStripeGateway()
+    gw.refund_uncertain = True
+    svc_fail, _ = _build_service(state, gw)
+    cancelled = await svc_fail.cancel_customer_order(
+        user_id, order_id, CustomerOrderCancelRequest()
+    )
+    refund_row = next(r for r in state.refunds if r.order_id == order_id)
+    assert refund_row.status == RefundStatus.PENDING.value
+    assert refund_row.locked_by is None
+    assert refund_row.lease_expires_at is None
+    assert cancelled.payment is not None
+    assert cancelled.payment.refunds[0].status == RefundStatus.PENDING
+
+    # Re-attach an active direct lease -> recovery worker must skip while lease is active
+    refund_row.locked_by = "direct:in-flight"
+    refund_row.lease_expires_at = state.now + timedelta(minutes=10)
+    gw.refund_uncertain = False
+    state.now = state.now + timedelta(minutes=2)
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        gateway=gw,
+        webhook_secret="whsec_test",
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    skipped_summary = await payment_svc.recover_stale_payments()
+    assert skipped_summary.reconciled_pending_refunds == 0
+
+    # Advance clock past lease expiry -> recovery claims & completes refund cleanly
+    state.now = state.now + timedelta(minutes=10)
+    ok_summary = await payment_svc.recover_stale_payments()
+    assert ok_summary.reconciled_pending_refunds == 1
+    assert state.payments[order_id].status == PaymentStatus.REFUNDED.value
+    assert refund_row.locked_by is None
+    assert refund_row.lease_expires_at is None

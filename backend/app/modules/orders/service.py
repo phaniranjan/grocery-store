@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -68,6 +68,7 @@ from app.modules.slots.models import FulfilmentSlotModel, FulfilmentType
 _QTY_SCALE = Decimal("0.001")
 _ZERO_QTY = Decimal("0.000")
 _UNIT_SCALE = Decimal("1")
+_REFUND_LEASE_TTL = timedelta(minutes=2)
 
 
 def _utc_now() -> datetime:
@@ -85,6 +86,7 @@ class _PendingRefundTask:
     reason: str
     email_event: str
     email_dedupe_key: str
+    lease_token: str
 
 
 class OrdersService:
@@ -175,7 +177,12 @@ class OrdersService:
             )
 
             slot = await repo.get_slot_by_id(order.slot_id, for_update=True)
-            if slot is not None and now >= slot.cutoff_at:
+            if slot is None:
+                raise ConflictError(
+                    "Order fulfilment slot record is missing; cannot verify cancellation cutoff.",
+                    code="FULFILMENT_SLOT_MISSING",
+                )
+            if now >= slot.cutoff_at:
                 raise ConflictError(
                     "Cancellation cutoff time has passed for this fulfilment slot.",
                     code="CANCELLATION_CUTOFF_PASSED",
@@ -281,6 +288,11 @@ class OrdersService:
                 )
             elif target_status == OrderStatus.CANCELLED:
                 slot = await repo.get_slot_by_id(order.slot_id, for_update=True)
+                if slot is None:
+                    raise ConflictError(
+                        "Order fulfilment slot record is missing; cannot cancel safely.",
+                        code="FULFILMENT_SLOT_MISSING",
+                    )
                 reason = payload.reason or "Cancelled by store operations."
                 pending_refund = await self._cancel_order_in_tx(
                     repo,
@@ -636,11 +648,20 @@ class OrdersService:
                     ]
                 )
 
+            # Explicit accounting policy ("NET_PAID_VS_SUBSTITUTE_GROSS"):
+            # Checkout promo discounts remain bound to the original checkout line snapshot
+            # (item.line_total already deducts item.discount_allocated and includes DRS deposit).
+            # The substitute is priced at its shelf gross + DRS for sub_qty, and the refund delta
+            # is capped within [0.00, item.line_total] so refunds never exceed charged amounts.
             sub_merchandise_gross = quantize_eur(sub_product.unit_price_incl_vat * sub_qty)
             sub_deposit = calculate_line_drs_deposit(sub_product.deposit_amount_eur, sub_qty)
             sub_gross_for_qty = quantize_eur(sub_merchandise_gross + sub_deposit)
             original_net_paid = quantize_eur(item.line_total)
-            refund_delta_eur = max(ZERO_EUR, quantize_eur(original_net_paid - sub_gross_for_qty))
+            refund_delta_eur = min(
+                original_net_paid,
+                max(ZERO_EUR, quantize_eur(original_net_paid - sub_gross_for_qty)),
+            )
+            retained_line_charge = quantize_eur(original_net_paid - refund_delta_eur)
 
             item.pick_status = PickStatus.SUBSTITUTED.value
             item.picked_qty = sub_qty
@@ -672,14 +693,22 @@ class OrdersService:
                         "product_id": str(item.product_id),
                         "ordered_qty": str(ordered_qty),
                         "unit_price_incl_vat": f"{item.unit_price_incl_vat:.2f}",
+                        "original_discount_allocated_eur": f"{item.discount_allocated:.2f}",
+                        "original_deposit_eur": f"{item.deposit_amount:.2f}",
+                        "original_net_paid_eur": f"{original_net_paid:.2f}",
                     },
                     after_state={
                         "order_id": str(order.id),
                         "pick_status": PickStatus.SUBSTITUTED.value,
+                        "pricing_policy": "NET_PAID_VS_SUBSTITUTE_GROSS",
                         "substitute_product_id": str(sub_product.id),
                         "substitute_qty": str(sub_qty),
                         "substitute_unit_price": f"{sub_product.unit_price_incl_vat:.2f}",
+                        "substitute_merchandise_gross_eur": f"{sub_merchandise_gross:.2f}",
+                        "substitute_deposit_eur": f"{sub_deposit:.2f}",
+                        "substitute_gross_total_eur": f"{sub_gross_for_qty:.2f}",
                         "refund_delta_eur": f"{refund_delta_eur:.2f}",
+                        "retained_line_charge_eur": f"{retained_line_charge:.2f}",
                         "reason": payload.reason,
                     },
                     ip_address=ip_address,
@@ -926,7 +955,11 @@ class OrdersService:
                 fulfilled_line = quantize_eur(
                     (item.line_total * item.picked_qty) / item.ordered_qty
                 )
-                partial_pick_refund += quantize_eur(item.line_total - fulfilled_line)
+                line_refund = min(
+                    quantize_eur(item.line_total),
+                    max(ZERO_EUR, quantize_eur(item.line_total - fulfilled_line)),
+                )
+                partial_pick_refund += line_refund
         sub_refund = sum((sub.refund_delta_eur for sub in substitutions), start=ZERO_EUR)
         refund_amount = quantize_eur(out_of_stock_refund + partial_pick_refund + sub_refund)
 
@@ -1024,6 +1057,7 @@ class OrdersService:
                 code="REFUND_EXCEEDS_CAPTURED",
             )
 
+        lease_token = f"direct:{uuid4()}"
         refund = RefundModel(
             id=uuid4(),
             payment_id=payment.id,
@@ -1033,6 +1067,8 @@ class OrdersService:
             reason=reason,
             status=RefundStatus.PENDING.value,
             initiated_by_user_id=actor_user_id,
+            locked_by=lease_token,
+            lease_expires_at=now + _REFUND_LEASE_TTL,
             created_at=now,
         )
         await repo.add_refund(refund)
@@ -1046,6 +1082,7 @@ class OrdersService:
             reason=reason,
             email_event=email_event,
             email_dedupe_key=email_dedupe_key,
+            lease_token=lease_token,
         )
 
     async def _execute_and_finalize_refund(
@@ -1075,7 +1112,14 @@ class OrdersService:
             )
             return
         except (ExternalServiceUnavailableError, TimeoutError, OSError):
-            # Refund row stays PENDING with deterministic refund_{refund_id} for recovery.
+            # Release direct execution lease cleanly so recovery worker can retry.
+            async with self._uow_factory() as release_uow:
+                release_repo = self._repo_factory(release_uow.session)
+                await release_repo.release_pending_refund_lease(
+                    refund_id=task.refund_id,
+                    lease_owner=task.lease_token,
+                )
+                await release_uow.commit()
             return
 
         now = self._now_fn()
@@ -1089,6 +1133,8 @@ class OrdersService:
             if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
                 target_refund.stripe_refund_id = stripe_result.stripe_refund_id
                 target_refund.status = RefundStatus.SUCCEEDED.value
+                target_refund.locked_by = None
+                target_refund.lease_expires_at = None
 
                 if payment is not None:
                     succeeded_sum = sum(
@@ -1169,6 +1215,8 @@ class OrdersService:
             target_refund = next((r for r in refunds if r.id == task.refund_id), None)
             if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
                 target_refund.status = RefundStatus.FAILED.value
+                target_refund.locked_by = None
+                target_refund.lease_expires_at = None
                 await repo.add_audit_log(
                     AuditLogModel(
                         id=uuid4(),

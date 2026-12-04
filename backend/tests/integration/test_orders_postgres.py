@@ -342,6 +342,31 @@ async def test_postgres_orders_picking_substitution_and_recovery_refund(
         assert packed.payment.refunds[0].amount == Decimal("7.00")
 
         gw.fail_refund_transient = False
+        # Active lease on in-flight refund prevents recovery worker from double-calling Stripe
+        refund_id = packed.payment.refunds[0].id
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(
+                text(
+                    "UPDATE refunds SET locked_by = 'direct:in-flight', "
+                    "lease_expires_at = :future WHERE id = :rid"
+                ),
+                {"future": now + timedelta(minutes=15), "rid": refund_id},
+            )
+            await uow.commit()
+
+        skipped = await payment_svc.recover_stale_payments()
+        assert skipped.reconciled_pending_refunds == 0
+
+        # Release lease cleanly -> recovery claims via SKIP LOCKED and completes once
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(
+                text(
+                    "UPDATE refunds SET locked_by = NULL, lease_expires_at = NULL WHERE id = :rid"
+                ),
+                {"rid": refund_id},
+            )
+            await uow.commit()
+
         recovery = await payment_svc.recover_stale_payments()
         assert recovery.reconciled_pending_refunds == 1
 

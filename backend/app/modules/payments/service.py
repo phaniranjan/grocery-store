@@ -665,6 +665,8 @@ class PaymentLifecycleService:
         now = self._now_fn()
         stale_created_before = now - stale_after
         stale_refund_before = now - timedelta(minutes=1)
+        refund_lease_owner = f"recovery:{uuid4()}"
+        refund_lease_expires_at = now + timedelta(minutes=2)
         summary = StalePaymentRecoverySummary()
 
         async with self._uow_factory() as uow:
@@ -674,8 +676,11 @@ class PaymentLifecycleService:
                 now=now,
                 limit=limit,
             )
-            pending_refunds = await repo.list_pending_refund_candidates(
+            pending_refunds = await repo.claim_pending_refund_candidates(
                 stale_before=stale_refund_before,
+                now=now,
+                lease_owner=refund_lease_owner,
+                lease_expires_at=refund_lease_expires_at,
                 limit=limit,
             )
             cleaned = await repo.cleanup_expired_idempotency_keys(now)
@@ -845,6 +850,13 @@ class PaymentLifecycleService:
                 ):
                     summary.failed_pending_refunds += 1
             except (ExternalServiceUnavailableError, TimeoutError, OSError):
+                async with self._uow_factory() as release_uow:
+                    release_repo = self._repo_factory(release_uow.session)
+                    await release_repo.release_pending_refund_lease(
+                        refund_id=refund_id,
+                        lease_owner=refund_lease_owner,
+                    )
+                    await release_uow.commit()
                 summary.preserved_uncertain += 1
 
         return summary
@@ -1240,12 +1252,18 @@ class PaymentLifecycleService:
             if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
                 target_refund.stripe_refund_id = refund_result.stripe_refund_id
                 target_refund.status = RefundStatus.SUCCEEDED.value
+                target_refund.locked_by = None
+                target_refund.lease_expires_at = None
                 transitioned = True
 
                 if payment is not None:
+                    succeeded_sum = sum(
+                        (r.amount for r in refunds if r.status == RefundStatus.SUCCEEDED.value),
+                        start=ZERO_EUR,
+                    )
                     payment.amount_refunded = min(
-                        payment.amount_captured,
-                        max(payment.amount_refunded, refund_amount_eur),
+                        quantize_eur(payment.amount_captured),
+                        quantize_eur(succeeded_sum),
                     )
                     if (
                         payment.amount_captured > ZERO_EUR
@@ -1341,6 +1359,8 @@ class PaymentLifecycleService:
             for entry in refunds:
                 if entry.id == refund_id and entry.status == RefundStatus.PENDING.value:
                     entry.status = RefundStatus.FAILED.value
+                    entry.locked_by = None
+                    entry.lease_expires_at = None
                     updated = True
                     break
             if updated and order is not None:

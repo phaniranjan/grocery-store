@@ -131,6 +131,13 @@ class OrdersRepository(Protocol):
 
     async def add_refund(self, refund: RefundModel) -> RefundModel: ...
 
+    async def release_pending_refund_lease(
+        self,
+        *,
+        refund_id: UUID,
+        lease_owner: str,
+    ) -> bool: ...
+
     async def add_order_status_history(self, entry: OrderStatusHistoryModel) -> None: ...
 
     async def add_audit_log(self, entry: AuditLogModel) -> AuditLogModel: ...
