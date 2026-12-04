@@ -126,7 +126,9 @@ async def test_stripe_webhook_http_signature_idempotency_and_rollback_safety() -
                 "data": {
                     "object": {
                         "id": confirm_data["payment_intent_id"],
+                        "amount": to_stripe_cents(Decimal(confirm_data["total_amount"])),
                         "amount_received": to_stripe_cents(Decimal(confirm_data["total_amount"])),
+                        "currency": "eur",
                         "metadata": {"order_id": confirm_data["order_id"]},
                     }
                 },

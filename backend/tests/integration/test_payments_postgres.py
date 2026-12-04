@@ -436,7 +436,9 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
             "data": {
                 "object": {
                     "id": b2_pi,
+                    "amount": to_stripe_cents(Decimal(b2_data["total_amount"])),
                     "amount_received": to_stripe_cents(Decimal(b2_data["total_amount"])),
+                    "currency": "eur",
                     "metadata": {"order_id": str(b2_order_id)},
                 }
             },
@@ -523,7 +525,9 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
                 "data": {
                     "object": {
                         "id": b2_second_data["payment_intent_id"],
+                        "amount": to_stripe_cents(Decimal(b2_second_data["total_amount"])),
                         "amount_received": to_stripe_cents(Decimal(b2_second_data["total_amount"])),
+                        "currency": "eur",
                         "metadata": {"order_id": b2_second_data["order_id"]},
                     }
                 },
@@ -561,3 +565,55 @@ async def test_payments_compensation_webhook_recovery_and_expiry_race_in_postgre
             assert ord_status == "CONFIRMED"
             assert mv_cnt == 1
             assert email_cnt == 1
+
+        # 5. Mismatched webhook PI / amount rejected + stuck PENDING refund reconciled in Postgres
+        bad_pi_raw = json.dumps(
+            {
+                "id": "evt_pg_bad_pi",
+                "type": "payment_intent.succeeded",
+                "data": {
+                    "object": {
+                        "id": "pi_pg_wrong_intent",
+                        "amount": to_stripe_cents(Decimal(b2_second_data["total_amount"])),
+                        "amount_received": to_stripe_cents(Decimal(b2_second_data["total_amount"])),
+                        "currency": "eur",
+                        "metadata": {"order_id": b2_second_data["order_id"]},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        bad_pi_resp = await client.post(
+            "/api/v1/webhooks/stripe",
+            content=bad_pi_raw,
+            headers={
+                "Stripe-Signature": _sign_stripe_event(
+                    bad_pi_raw, ts=int(datetime.now(UTC).timestamp())
+                )
+            },
+        )
+        assert bad_pi_resp.status_code == 409
+        assert bad_pi_resp.json()["error"]["code"] == "PAYMENT_INTENT_MISMATCH"
+
+        stuck_refund_id = uuid4()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO refunds (id, payment_id, order_id, stripe_refund_id, amount, "
+                    "reason, status, created_at) "
+                    "VALUES (:rid, (SELECT id FROM payments WHERE order_id = :oid), :oid, "
+                    "NULL, :amt, 'EXPIRY_RACE_AUTO_REFUND', 'PENDING', :ts)"
+                ),
+                {
+                    "rid": stuck_refund_id,
+                    "oid": UUID(b2_second_data["order_id"]),
+                    "amt": Decimal(b2_second_data["total_amount"]),
+                    "ts": datetime.now(UTC) - timedelta(minutes=5),
+                },
+            )
+        rec_summary = await payment_svc.recover_stale_payments()
+        assert rec_summary.reconciled_pending_refunds == 1
+        async with engine.connect() as conn:
+            rec_status = await conn.scalar(
+                text("SELECT status FROM refunds WHERE id = :rid"), {"rid": stuck_refund_id}
+            )
+            assert rec_status == "SUCCEEDED"

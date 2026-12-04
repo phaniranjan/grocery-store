@@ -13,6 +13,7 @@ from app.core.exceptions import (
     ConflictError,
     ExternalServiceUnavailableError,
     PaymentRejectedError,
+    ValidationDomainError,
 )
 from app.core.money import to_stripe_cents
 from app.modules.checkout.gateway import (
@@ -28,10 +29,15 @@ from app.modules.inventory.models import InventoryMovementReason
 from app.modules.orders.models import OrderStatus, StockReservationStatus
 from app.modules.payments.models import (
     PaymentStatus,
+    RefundModel,
     RefundStatus,
     WebhookEventStatus,
 )
 from app.modules.payments.service import PaymentLifecycleService
+from app.modules.payments.transitions import (
+    confirm_pending_order_payment,
+    release_pending_order_holds,
+)
 from app.modules.payments.webhook_signature import verify_stripe_signature
 from app.modules.slots.models import FulfilmentType
 
@@ -339,7 +345,9 @@ async def test_webhook_confirmation_dedupe_and_out_of_order_failure_safety() -> 
         "data": {
             "object": {
                 "id": confirm.payment_intent_id,
+                "amount": to_stripe_cents(confirm.total_amount),
                 "amount_received": to_stripe_cents(confirm.total_amount),
+                "currency": "eur",
                 "metadata": {"order_id": str(confirm.order_id)},
             }
         },
@@ -459,7 +467,9 @@ async def test_recover_stale_payments_preserves_uncertain_and_triggers_expiry_au
             "data": {
                 "object": {
                     "id": confirm.payment_intent_id,
+                    "amount": to_stripe_cents(confirm.total_amount),
                     "amount_received": to_stripe_cents(confirm.total_amount),
+                    "currency": "eur",
                     "metadata": {"order_id": str(confirm.order_id)},
                 }
             },
@@ -485,7 +495,9 @@ async def test_recover_stale_payments_preserves_uncertain_and_triggers_expiry_au
             "data": {
                 "object": {
                     "id": confirm.payment_intent_id,
+                    "amount": to_stripe_cents(confirm.total_amount),
                     "amount_received": to_stripe_cents(confirm.total_amount),
+                    "currency": "eur",
                     "metadata": {"order_id": str(confirm.order_id)},
                 }
             },
@@ -545,3 +557,335 @@ async def test_recover_stale_payments_recovers_crash_after_phase_b_when_succeede
     assert replayed.order_id == order.id
     assert replayed.status == OrderStatus.CONFIRMED
     assert gateway.create_calls == calls_before
+
+
+@pytest.mark.unit
+async def test_webhook_rejects_pi_mismatch_currency_mismatch_and_amount_mismatch() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _id_a, _id_b = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="validate-wh-1",
+    )
+    expected_cents = to_stripe_cents(confirm.total_amount)
+
+    bad_cases: list[tuple[str, dict[str, Any], type[Exception], str]] = [
+        (
+            "evt_bad_pi",
+            {
+                "id": "pi_unrelated_other",
+                "amount": expected_cents,
+                "amount_received": expected_cents,
+                "currency": "eur",
+                "metadata": {"order_id": str(confirm.order_id)},
+            },
+            ConflictError,
+            "PAYMENT_INTENT_MISMATCH",
+        ),
+        (
+            "evt_bad_currency",
+            {
+                "id": confirm.payment_intent_id,
+                "amount": expected_cents,
+                "amount_received": expected_cents,
+                "currency": "usd",
+                "metadata": {"order_id": str(confirm.order_id)},
+            },
+            ValidationDomainError,
+            "PAYMENT_CURRENCY_MISMATCH",
+        ),
+        (
+            "evt_bad_amount",
+            {
+                "id": confirm.payment_intent_id,
+                "amount": expected_cents - 100,
+                "amount_received": expected_cents - 100,
+                "currency": "eur",
+                "metadata": {"order_id": str(confirm.order_id)},
+            },
+            ValidationDomainError,
+            "PAYMENT_AMOUNT_MISMATCH",
+        ),
+    ]
+    for eid, obj, exc_cls, expected_code in bad_cases:
+        raw = json.dumps(
+            {"id": eid, "type": "payment_intent.succeeded", "data": {"object": obj}}
+        ).encode("utf-8")
+        with pytest.raises(exc_cls) as exc_info:
+            await payment_svc.process_stripe_webhook(
+                raw_body=raw,
+                signature_header=_sign_payload(raw, timestamp=int(now.timestamp())),
+            )
+        assert getattr(exc_info.value, "code", None) == expected_code
+        assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+        assert eid not in state.webhook_events
+
+
+@pytest.mark.unit
+async def test_already_confirmed_preserves_partial_refund_and_guards_pi_binding() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _id_a, _id_b = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="already-conf-1",
+    )
+    repo = _MemoryCheckoutRepo(state)
+
+    # Confirm normally first
+    res1 = await confirm_pending_order_payment(
+        repo,
+        order_id=confirm.order_id,
+        payment_intent_id=confirm.payment_intent_id,
+        now=now,
+        history_reason="Initial confirmation",
+        amount_captured_eur=confirm.total_amount,
+    )
+    assert res1 == "CONFIRMED"
+
+    # Partially refund the payment -> duplicate ALREADY_CONFIRMED must preserve PARTIALLY_REFUNDED
+    pmt = state.payments[confirm.order_id]
+    pmt.status = PaymentStatus.PARTIALLY_REFUNDED.value
+    pmt.amount_refunded = Decimal("2.00")
+
+    res2 = await confirm_pending_order_payment(
+        repo,
+        order_id=confirm.order_id,
+        payment_intent_id=confirm.payment_intent_id,
+        now=now,
+        history_reason="Late duplicate confirmation",
+        amount_captured_eur=confirm.total_amount,
+    )
+    assert res2 == "ALREADY_CONFIRMED"
+    assert pmt.status == PaymentStatus.PARTIALLY_REFUNDED.value
+    assert pmt.amount_refunded == Decimal("2.00")
+
+    # Wrong PaymentIntent ID on already-confirmed order must be rejected
+    with pytest.raises(ConflictError) as mismatch_exc:
+        await confirm_pending_order_payment(
+            repo,
+            order_id=confirm.order_id,
+            payment_intent_id="pi_different",
+            now=now,
+            history_reason="Mismatched PI",
+            amount_captured_eur=confirm.total_amount,
+        )
+    assert mismatch_exc.value.code == "PAYMENT_INTENT_MISMATCH"
+
+
+@pytest.mark.unit
+async def test_missing_inventory_record_aborts_commit_and_release_cleanly() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, id_a, _id_b = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="missing-inv-1",
+    )
+
+    # Remove inventory row to simulate missing inventory record
+    del state.inventory[id_a]
+    async with _SnapshotUoW(state):
+        repo = _MemoryCheckoutRepo(state)
+        with pytest.raises(ConflictError) as commit_exc:
+            await confirm_pending_order_payment(
+                repo,
+                order_id=confirm.order_id,
+                payment_intent_id=confirm.payment_intent_id,
+                now=now,
+                history_reason="Attempt commit with missing inventory",
+            )
+        assert commit_exc.value.code == "INVENTORY_RECORD_MISSING"
+
+    assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value
+    assert len(state.inventory_movements) == 0
+
+    async with _SnapshotUoW(state):
+        repo = _MemoryCheckoutRepo(state)
+        with pytest.raises(ConflictError) as rel_exc:
+            await release_pending_order_holds(
+                repo,
+                order_id=confirm.order_id,
+                now=now,
+                target_reservation_status=StockReservationStatus.RELEASED,
+                target_payment_status=PaymentStatus.FAILED,
+                payment_intent_id=confirm.payment_intent_id,
+                history_reason="Attempt release with missing inventory",
+                audit_action="TEST_MISSING_INV",
+            )
+        assert rel_exc.value.code == "INVENTORY_RECORD_MISSING"
+
+
+@pytest.mark.unit
+async def test_pending_refund_reconciled_by_recovery_and_charge_refunded_webhook() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _id_a, _id_b = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="pending-ref-1",
+    )
+    order = state.orders[confirm.order_id]
+    order.status = OrderStatus.CANCELLED.value
+    pmt = state.payments[confirm.order_id]
+    pmt.status = PaymentStatus.SUCCEEDED.value
+    pmt.amount_captured = order.total_amount
+
+    # Simulate Phase 1 RefundModel(PENDING) where Stripe succeeded before Phase 3 commit failed
+    stuck_refund = RefundModel(
+        id=uuid4(),
+        payment_id=pmt.id,
+        order_id=order.id,
+        stripe_refund_id=None,
+        amount=order.total_amount,
+        reason="EXPIRY_RACE_AUTO_REFUND",
+        status=RefundStatus.PENDING.value,
+        created_at=now - timedelta(minutes=3),
+    )
+    state.refunds.append(stuck_refund)
+
+    # Path A: RECOVER_STALE_PAYMENTS reconciles stuck PENDING refund idempotently
+    summary = await payment_svc.recover_stale_payments()
+    assert summary.reconciled_pending_refunds == 1
+    assert stuck_refund.status == RefundStatus.SUCCEEDED.value
+    assert stuck_refund.stripe_refund_id == f"re_refund_expiry_{order.id}"
+    assert pmt.status == PaymentStatus.REFUNDED.value
+    assert len(state.outbox_jobs) == 1
+
+    # Path B: charge.refunded webhook also resolves a PENDING refund when arriving first
+    stuck_refund2 = RefundModel(
+        id=uuid4(),
+        payment_id=pmt.id,
+        order_id=order.id,
+        stripe_refund_id=None,
+        amount=order.total_amount,
+        reason="EXPIRY_RACE_AUTO_REFUND",
+        status=RefundStatus.PENDING.value,
+        created_at=now,
+    )
+    state.refunds.append(stuck_refund2)
+    pmt.status = PaymentStatus.SUCCEEDED.value
+    pmt.amount_refunded = ZERO_EUR = Decimal("0.00")
+    _ = ZERO_EUR
+    cents = to_stripe_cents(order.total_amount)
+    charge_evt = json.dumps(
+        {
+            "id": "evt_chg_ref_1",
+            "type": "charge.refunded",
+            "data": {
+                "object": {
+                    "payment_intent": pmt.stripe_payment_intent_id,
+                    "amount": cents,
+                    "amount_captured": cents,
+                    "amount_refunded": cents,
+                    "currency": "eur",
+                    "refunds": {"data": [{"id": "re_from_charge_wh"}]},
+                    "metadata": {"order_id": str(order.id)},
+                }
+            },
+        }
+    ).encode("utf-8")
+    ack = await payment_svc.process_stripe_webhook(
+        raw_body=charge_evt,
+        signature_header=_sign_payload(charge_evt, timestamp=int(now.timestamp())),
+    )
+    assert ack.outcome == "refund_synced"
+    assert stuck_refund2.status == RefundStatus.SUCCEEDED.value
+    assert stuck_refund2.stripe_refund_id == "re_from_charge_wh"
+    assert pmt.status == PaymentStatus.REFUNDED.value
+
+
+@pytest.mark.unit
+async def test_recover_stale_payments_refuses_mismatched_snapshot_amount_currency_or_metadata() -> (
+    None
+):
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _id_a, _id_b = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirm = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="rec-mismatch-1",
+    )
+    state.now = now + timedelta(minutes=20)
+
+    # Corrupt Stripe snapshot with mismatched order metadata & wrong amount
+    gateway.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirm.payment_intent_id,
+        status="succeeded",
+        amount_cents=100,
+        currency="USD",
+        client_secret=confirm.client_secret,
+        order_id_metadata=str(uuid4()),
+        amount_received_cents=100,
+    )
+    summary = await payment_svc.recover_stale_payments()
+    assert summary.preserved_uncertain == 1
+    assert summary.confirmed == 0
+    assert state.orders[confirm.order_id].status == OrderStatus.PENDING_PAYMENT.value

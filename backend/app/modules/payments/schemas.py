@@ -27,3 +27,5 @@ class StalePaymentRecoverySummary(BaseModel):
     preserved_uncertain: int = 0
     preserved_unexpired: int = 0
     cleaned_idempotency_keys: int = 0
+    reconciled_pending_refunds: int = 0
+    failed_pending_refunds: int = 0

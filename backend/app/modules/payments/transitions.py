@@ -3,7 +3,8 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from app.core.money import ZERO_EUR
+from app.core.exceptions import ConflictError, ValidationDomainError
+from app.core.money import ZERO_EUR, quantize_eur
 from app.modules.audit.models import AuditLogModel
 from app.modules.checkout.models import CHECKOUT_CONFIRM_ENDPOINT, IdempotencyStatus
 from app.modules.checkout.repository import CheckoutRepository
@@ -22,7 +23,6 @@ from app.modules.payments.repository import PaymentWebhookRepository
 from app.modules.slots.models import FulfilmentType
 
 _QTY_SCALE = Decimal("0.001")
-_ZERO_QTY = Decimal("0.000")
 
 
 async def build_confirm_response_for_order(
@@ -130,10 +130,20 @@ async def release_pending_order_holds(
     for res in reservations:
         if res.status == StockReservationStatus.ACTIVE.value:
             inv = inventories.get(res.product_id)
-            if inv is not None:
-                inv.reserved_qty = max(_ZERO_QTY, (inv.reserved_qty - res.qty).quantize(_QTY_SCALE))
-                inv.version = (inv.version or 0) + 1
-                inv.updated_at = now
+            if inv is None:
+                raise ConflictError(
+                    f"Inventory record missing for reserved product {res.product_id}.",
+                    code="INVENTORY_RECORD_MISSING",
+                )
+            requested_qty = res.qty.quantize(_QTY_SCALE)
+            if inv.reserved_qty < requested_qty:
+                raise ConflictError(
+                    f"Reserved inventory underflow for product {res.product_id}.",
+                    code="INVENTORY_UNDERFLOW",
+                )
+            inv.reserved_qty = (inv.reserved_qty - requested_qty).quantize(_QTY_SCALE)
+            inv.version = (inv.version or 0) + 1
+            inv.updated_at = now
             res.status = target_reservation_status.value
 
     if order.promotion_id is not None:
@@ -258,15 +268,51 @@ async def confirm_pending_order_payment(
         return "CANCELLED_RACE"
     if order.status != OrderStatus.PENDING_PAYMENT.value:
         payment = await repo.get_payment_by_order_id(order.id, for_update=True)
-        captured = amount_captured_eur if amount_captured_eur is not None else order.total_amount
-        if payment is not None and payment.status in (
-            PaymentStatus.REQUIRES_PAYMENT.value,
-            PaymentStatus.AUTHORIZED.value,
+        if payment is None:
+            raise ConflictError(
+                "Confirmed order is missing an associated payment record.",
+                code="INVALID_PAYMENT_STATE",
+            )
+        if payment.stripe_payment_intent_id != payment_intent_id:
+            raise ConflictError(
+                "PaymentIntent does not match the order's stored payment record.",
+                code="PAYMENT_INTENT_MISMATCH",
+            )
+        if payment.status in (
+            PaymentStatus.SUCCEEDED.value,
+            PaymentStatus.PARTIALLY_REFUNDED.value,
+            PaymentStatus.REFUNDED.value,
         ):
-            payment.status = PaymentStatus.SUCCEEDED.value
-            payment.amount_captured = max(payment.amount_captured, captured)
-            payment.updated_at = now
+            return "ALREADY_CONFIRMED"
+        if order.status == OrderStatus.PARTIALLY_REFUNDED.value or payment.status in (
+            PaymentStatus.FAILED.value,
+            PaymentStatus.CANCELLED.value,
+        ):
+            raise ConflictError(
+                "Cannot mark a failed, cancelled, or partially refunded payment as SUCCEEDED.",
+                code="INVALID_PAYMENT_STATE",
+            )
+        captured = quantize_eur(
+            amount_captured_eur if amount_captured_eur is not None else order.total_amount
+        )
+        if captured != quantize_eur(order.total_amount):
+            raise ValidationDomainError(
+                "Captured payment amount does not match order total.",
+                code="PAYMENT_AMOUNT_MISMATCH",
+            )
+        payment.status = PaymentStatus.SUCCEEDED.value
+        payment.amount_captured = max(payment.amount_captured, captured)
+        payment.updated_at = now
         return "ALREADY_CONFIRMED"
+
+    captured = quantize_eur(
+        amount_captured_eur if amount_captured_eur is not None else order.total_amount
+    )
+    if captured != quantize_eur(order.total_amount):
+        raise ValidationDomainError(
+            "Captured payment amount does not match order total.",
+            code="PAYMENT_AMOUNT_MISMATCH",
+        )
 
     product_ids = await repo.list_active_reservation_product_ids(order.id)
     inventories = await repo.lock_inventory_items_ordered(product_ids)
@@ -276,17 +322,27 @@ async def confirm_pending_order_payment(
     for res in reservations:
         if res.status == StockReservationStatus.ACTIVE.value:
             inv = inventories.get(res.product_id)
-            if inv is not None:
-                inv.on_hand_qty = max(_ZERO_QTY, (inv.on_hand_qty - res.qty).quantize(_QTY_SCALE))
-                inv.reserved_qty = max(_ZERO_QTY, (inv.reserved_qty - res.qty).quantize(_QTY_SCALE))
-                inv.version = (inv.version or 0) + 1
-                inv.updated_at = now
+            if inv is None:
+                raise ConflictError(
+                    f"Inventory record missing for reserved product {res.product_id}.",
+                    code="INVENTORY_RECORD_MISSING",
+                )
+            requested_qty = res.qty.quantize(_QTY_SCALE)
+            if inv.on_hand_qty < requested_qty or inv.reserved_qty < requested_qty:
+                raise ConflictError(
+                    f"Insufficient inventory balance to commit product {res.product_id}.",
+                    code="INVENTORY_UNDERFLOW",
+                )
+            inv.on_hand_qty = (inv.on_hand_qty - requested_qty).quantize(_QTY_SCALE)
+            inv.reserved_qty = (inv.reserved_qty - requested_qty).quantize(_QTY_SCALE)
+            inv.version = (inv.version or 0) + 1
+            inv.updated_at = now
             res.status = StockReservationStatus.COMMITTED.value
             movements.append(
                 InventoryMovementModel(
                     id=uuid4(),
                     product_id=res.product_id,
-                    delta_qty=-res.qty,
+                    delta_qty=-requested_qty,
                     reason=InventoryMovementReason.ORDER_COMMIT.value,
                     reference_id=order.id,
                     note=f"Payment confirmed for order {order.order_number}",
@@ -297,7 +353,6 @@ async def confirm_pending_order_payment(
     if movements:
         await repo.add_inventory_movements(movements)
 
-    captured = amount_captured_eur if amount_captured_eur is not None else order.total_amount
     payment = await repo.get_payment_by_order_id(order.id, for_update=True)
     if payment is None:
         payment = await repo.add_payment(
@@ -315,7 +370,11 @@ async def confirm_pending_order_payment(
             )
         )
     else:
-        payment.stripe_payment_intent_id = payment_intent_id
+        if payment.stripe_payment_intent_id != payment_intent_id:
+            raise ConflictError(
+                "PaymentIntent does not match the order's stored payment record.",
+                code="PAYMENT_INTENT_MISMATCH",
+            )
         payment.status = PaymentStatus.SUCCEEDED.value
         payment.amount_captured = max(payment.amount_captured, captured)
         payment.updated_at = now

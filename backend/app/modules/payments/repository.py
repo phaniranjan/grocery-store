@@ -49,6 +49,13 @@ class PaymentWebhookRepository(CheckoutRepository, Protocol):
         limit: int,
     ) -> list[tuple[UUID, str, Decimal, str | None, datetime | None]]: ...
 
+    async def list_pending_refund_candidates(
+        self,
+        *,
+        stale_before: datetime,
+        limit: int,
+    ) -> list[tuple[UUID, UUID, str, Decimal, str]]: ...
+
 
 class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
     """Async SQLAlchemy repository for webhooks, refunds, stock commit, and recovery."""
@@ -167,6 +174,31 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
                 ),
             )
             .order_by(OrderModel.created_at.asc())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return [(row[0], row[1], row[2], row[3], row[4]) for row in rows]
+
+    async def list_pending_refund_candidates(
+        self,
+        *,
+        stale_before: datetime,
+        limit: int,
+    ) -> list[tuple[UUID, UUID, str, Decimal, str]]:
+        stmt = (
+            select(
+                RefundModel.id,
+                RefundModel.order_id,
+                PaymentModel.stripe_payment_intent_id,
+                RefundModel.amount,
+                RefundModel.reason,
+            )
+            .join(PaymentModel, PaymentModel.id == RefundModel.payment_id)
+            .where(
+                RefundModel.status == "PENDING",
+                RefundModel.created_at <= stale_before,
+            )
+            .order_by(RefundModel.created_at.asc())
             .limit(limit)
         )
         rows = (await self._session.execute(stmt)).all()

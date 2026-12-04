@@ -462,6 +462,34 @@ class _MemoryCheckoutRepo:
         results.sort(key=lambda pair: pair[0])
         return [item for _, item in results[:limit]]
 
+    async def list_pending_refund_candidates(
+        self,
+        *,
+        stale_before: datetime,
+        limit: int,
+    ) -> list[tuple[UUID, UUID, str, Decimal, str]]:
+        candidates: list[tuple[datetime, tuple[UUID, UUID, str, Decimal, str]]] = []
+        for refund in self._state.refunds:
+            if refund.status != "PENDING" or refund.created_at > stale_before:
+                continue
+            payment = self._state.payments.get(refund.order_id)
+            if payment is None:
+                continue
+            candidates.append(
+                (
+                    refund.created_at,
+                    (
+                        refund.id,
+                        refund.order_id,
+                        payment.stripe_payment_intent_id,
+                        refund.amount,
+                        refund.reason,
+                    ),
+                )
+            )
+        candidates.sort(key=lambda pair: pair[0])
+        return [item for _, item in candidates[:limit]]
+
 
 class _ControllableGateway:
     def __init__(self, *, fail_uncertain: bool = False) -> None:

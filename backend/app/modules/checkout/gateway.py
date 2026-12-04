@@ -35,6 +35,7 @@ class StripePaymentIntentSnapshot:
     currency: str
     client_secret: str | None = None
     order_id_metadata: str | None = None
+    amount_received_cents: int | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ def _snapshot_from_pi_payload(payload: dict[str, Any]) -> StripePaymentIntentSna
         or not pi_id
         or not isinstance(pi_status, str)
         or not isinstance(amount, int)
+        or isinstance(amount, bool)
         or not isinstance(currency, str)
     ):
         raise ExternalServiceUnavailableError(
@@ -137,6 +139,14 @@ def _snapshot_from_pi_payload(payload: dict[str, Any]) -> StripePaymentIntentSna
     order_id_meta = None
     if isinstance(metadata, dict) and isinstance(metadata.get("order_id"), str):
         order_id_meta = metadata["order_id"]
+    raw_received = payload.get("amount_received")
+    amount_received_cents = (
+        raw_received
+        if isinstance(raw_received, int)
+        and not isinstance(raw_received, bool)
+        and raw_received >= 0
+        else None
+    )
     client_secret = payload.get("client_secret")
     return StripePaymentIntentSnapshot(
         payment_intent_id=pi_id,
@@ -145,6 +155,7 @@ def _snapshot_from_pi_payload(payload: dict[str, Any]) -> StripePaymentIntentSna
         currency=currency.upper(),
         client_secret=client_secret if isinstance(client_secret, str) else None,
         order_id_metadata=order_id_meta,
+        amount_received_cents=amount_received_cents,
     )
 
 
@@ -238,6 +249,25 @@ class StripeHttpPaymentGateway:
                 raise ExternalServiceUnavailableError(
                     "Stripe PaymentIntent response omitted client_secret.",
                     code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            if (
+                snapshot.amount_cents != amount_cents
+                or snapshot.currency != currency.upper()
+                or (
+                    snapshot.order_id_metadata is not None
+                    and snapshot.order_id_metadata != str(order_id)
+                )
+                or (
+                    snapshot.status.strip().lower() == "succeeded"
+                    and snapshot.amount_received_cents is not None
+                    and snapshot.amount_received_cents != amount_cents
+                )
+            ):
+                raise ExternalServiceUnavailableError(
+                    "Stripe PaymentIntent response did not match order amount, currency, or "
+                    "metadata.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                    details=[{"order_id": str(order_id)}],
                 )
             return PaymentInitiationResult(
                 payment_intent_id=snapshot.payment_intent_id,
@@ -401,6 +431,7 @@ class DeferredPaymentGateway:
 
     def __init__(self, *, app_env: str) -> None:
         self._app_env = app_env
+        self._intents: dict[str, StripePaymentIntentSnapshot] = {}
 
     def _require_non_prod_env(self, order_id: UUID | None = None) -> None:
         if self._app_env not in ("local", "test"):
@@ -421,13 +452,22 @@ class DeferredPaymentGateway:
         currency: str,
         idempotency_key: str,
     ) -> PaymentInitiationResult:
-        _ = (order_number, amount_eur, amount_cents, currency)
+        _ = (order_number, amount_eur)
         self._require_non_prod_env(order_id)
         suffix = idempotency_key.removeprefix("pi_create_")
         intent_id = f"pi_pending_{suffix}"
+        secret = f"{intent_id}_secret_local"
+        self._intents[intent_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=intent_id,
+            status="requires_payment_method",
+            amount_cents=amount_cents,
+            currency=currency.upper(),
+            client_secret=secret,
+            order_id_metadata=str(order_id),
+        )
         return PaymentInitiationResult(
             payment_intent_id=intent_id,
-            client_secret=f"{intent_id}_secret_local",
+            client_secret=secret,
             payment_status=PaymentStatus.REQUIRES_PAYMENT,
         )
 
@@ -437,13 +477,7 @@ class DeferredPaymentGateway:
         payment_intent_id: str,
     ) -> StripePaymentIntentSnapshot | None:
         self._require_non_prod_env()
-        return StripePaymentIntentSnapshot(
-            payment_intent_id=payment_intent_id,
-            status="requires_payment_method",
-            amount_cents=0,
-            currency="EUR",
-            client_secret=f"{payment_intent_id}_secret_local",
-        )
+        return self._intents.get(payment_intent_id)
 
     async def cancel_payment_intent(
         self,
@@ -453,13 +487,21 @@ class DeferredPaymentGateway:
     ) -> StripePaymentIntentSnapshot:
         _ = idempotency_key
         self._require_non_prod_env()
-        return StripePaymentIntentSnapshot(
+        existing = self._intents.get(payment_intent_id)
+        canceled = StripePaymentIntentSnapshot(
             payment_intent_id=payment_intent_id,
             status="canceled",
-            amount_cents=0,
-            currency="EUR",
-            client_secret=f"{payment_intent_id}_secret_local",
+            amount_cents=existing.amount_cents if existing is not None else 0,
+            currency=existing.currency if existing is not None else "EUR",
+            client_secret=(
+                existing.client_secret
+                if existing is not None
+                else f"{payment_intent_id}_secret_local"
+            ),
+            order_id_metadata=existing.order_id_metadata if existing is not None else None,
         )
+        self._intents[payment_intent_id] = canceled
+        return canceled
 
     async def create_refund(
         self,
