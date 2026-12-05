@@ -722,22 +722,15 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
                     </Button>
                   ) : (
                     <form onSubmit={(e) => void handleCancelSubmit(e)} className="space-y-3">
-                      <div className="space-y-1">
-                        <label
-                          htmlFor="cancel-reason-input"
-                          className="block text-xs font-semibold text-stone-700"
-                        >
-                          Cancellation reason (optional)
-                        </label>
-                        <Input
-                          id="cancel-reason-input"
-                          maxLength={MAX_CANCEL_REASON_LENGTH}
-                          value={cancelReason}
-                          disabled={isCancelling}
-                          onChange={(e) => setCancelReason(e.target.value)}
-                          placeholder="e.g. Delivery window no longer suits"
-                        />
-                      </div>
+                      <Input
+                        id="cancel-reason-input"
+                        label="Cancellation reason (optional)"
+                        maxLength={MAX_CANCEL_REASON_LENGTH}
+                        value={cancelReason}
+                        disabled={isCancelling}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                        placeholder="e.g. Delivery window no longer suits"
+                      />
 
                       <div className="flex flex-wrap gap-2">
                         <Button type="submit" variant="primary" disabled={isCancelling}>
