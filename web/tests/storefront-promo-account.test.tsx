@@ -464,4 +464,218 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
       expect(screen.getByText("25 Merrion Row")).toBeInTheDocument();
     });
   });
+
+  it("keeps new address unchecked when an existing default address loads asynchronously", async () => {
+    const existingDefault: CustomerAddressResponse = {
+      id: ADDRESS_1_ID,
+      customer_id: PROFILE_ID,
+      label: "Home",
+      line_1: "14 Grafton Street",
+      line_2: null,
+      city: "Dublin",
+      county: "Dublin",
+      eircode: "D02 X285",
+      delivery_notes: null,
+      is_default: true,
+      created_at: "2026-12-01T10:00:00Z",
+    };
+
+    let resolveAddresses!: (resp: Response) => void;
+    const delayedAddressesPromise = new Promise<Response>((resolve) => {
+      resolveAddresses = resolve;
+    });
+    const postedPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: BASE_PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(BASE_CART);
+      }
+      if (url.endsWith("/api/customer/profile")) {
+        return makeJsonResponse(BASE_PROFILE);
+      }
+      if (url.endsWith("/api/customer/addresses") && (!init?.method || init.method === "GET")) {
+        return delayedAddressesPromise;
+      }
+      if (url.endsWith("/api/customer/addresses") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        postedPayloads.push(body);
+        return makeJsonResponse(
+          {
+            ...body,
+            id: ADDRESS_2_ID,
+            customer_id: PROFILE_ID,
+            created_at: "2026-12-05T09:05:00Z",
+          },
+          201,
+        );
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CustomerAuthCard />
+      </StorefrontCartProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Loading delivery address form...")).toBeInTheDocument();
+    });
+
+    resolveAddresses(makeJsonResponse([existingDefault]));
+
+    await waitFor(() => {
+      expect(screen.getByText("14 Grafton Street")).toBeInTheDocument();
+    });
+
+    const defaultCheckbox = screen.getByLabelText(/set as default delivery address/i);
+    expect(defaultCheckbox).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Address label"), { target: { value: "Work" } });
+    fireEvent.change(screen.getByLabelText("Address line 1"), {
+      target: { value: "10 Baggot Street" },
+    });
+    fireEvent.change(screen.getByLabelText("City"), { target: { value: "Dublin" } });
+    fireEvent.change(screen.getByLabelText("County"), { target: { value: "Dublin" } });
+    fireEvent.change(screen.getByLabelText("Eircode"), { target: { value: "D02 Y123" } });
+    fireEvent.click(screen.getByRole("button", { name: /add address/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("10 Baggot Street")).toBeInTheDocument();
+    });
+
+    expect(postedPayloads).toHaveLength(1);
+    expect(postedPayloads[0]?.is_default).toBe(false);
+    expect(screen.getAllByText("Default")).toHaveLength(1);
+  });
+
+  it("defaults first address, resets checkbox for second address, and honors explicit opt-in", async () => {
+    let addressesState: CustomerAddressResponse[] = [];
+    const postedPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: BASE_PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(BASE_CART);
+      }
+      if (url.endsWith("/api/customer/profile")) {
+        return makeJsonResponse(BASE_PROFILE);
+      }
+      if (url.endsWith("/api/customer/addresses") && (!init?.method || init.method === "GET")) {
+        return makeJsonResponse(addressesState);
+      }
+      if (url.endsWith("/api/customer/addresses") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Omit<
+          CustomerAddressResponse,
+          "id" | "customer_id" | "created_at"
+        >;
+        postedPayloads.push(body);
+        const created: CustomerAddressResponse = {
+          ...body,
+          id: `00000000-0000-4000-8000-00000000000${postedPayloads.length}`,
+          customer_id: PROFILE_ID,
+          created_at: "2026-12-05T09:10:00Z",
+        };
+        if (created.is_default) {
+          addressesState = addressesState.map((a) => ({ ...a, is_default: false }));
+        }
+        addressesState = [...addressesState, created];
+        return makeJsonResponse(created, 201);
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CustomerAuthCard />
+      </StorefrontCartProvider>,
+    );
+
+    // 1. Starts empty -> first address defaults to checked
+    await waitFor(() => {
+      expect(screen.getByLabelText(/set as default delivery address/i)).toBeChecked();
+    });
+
+    fireEvent.change(screen.getByLabelText("Address label"), { target: { value: "Home" } });
+    fireEvent.change(screen.getByLabelText("Address line 1"), {
+      target: { value: "14 Grafton Street" },
+    });
+    fireEvent.change(screen.getByLabelText("City"), { target: { value: "Dublin" } });
+    fireEvent.change(screen.getByLabelText("County"), { target: { value: "Dublin" } });
+    fireEvent.change(screen.getByLabelText("Eircode"), { target: { value: "D02 X285" } });
+    fireEvent.click(screen.getByRole("button", { name: /add address/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("14 Grafton Street")).toBeInTheDocument();
+    });
+    expect(postedPayloads[0]?.is_default).toBe(true);
+
+    // 2. After adding first address, next address form resets to unchecked
+    expect(screen.getByLabelText(/set as default delivery address/i)).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Address label"), { target: { value: "Parents" } });
+    fireEvent.change(screen.getByLabelText("Address line 1"), {
+      target: { value: "52 Patrick Street" },
+    });
+    fireEvent.change(screen.getByLabelText("City"), { target: { value: "Cork" } });
+    fireEvent.change(screen.getByLabelText("County"), { target: { value: "Cork" } });
+    fireEvent.change(screen.getByLabelText("Eircode"), { target: { value: "T12 E123" } });
+    fireEvent.click(screen.getByRole("button", { name: /add address/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("52 Patrick Street")).toBeInTheDocument();
+    });
+    expect(postedPayloads[1]?.is_default).toBe(false);
+    expect(screen.getByLabelText(/set as default delivery address/i)).not.toBeChecked();
+
+    // 3. Explicit user opt-in promotes new address to default, then resets to unchecked
+    fireEvent.change(screen.getByLabelText("Address label"), { target: { value: "Studio" } });
+    fireEvent.change(screen.getByLabelText("Address line 1"), {
+      target: { value: "9 Dame Street" },
+    });
+    fireEvent.change(screen.getByLabelText("City"), { target: { value: "Dublin" } });
+    fireEvent.change(screen.getByLabelText("County"), { target: { value: "Dublin" } });
+    fireEvent.change(screen.getByLabelText("Eircode"), { target: { value: "D02 P901" } });
+    fireEvent.click(screen.getByLabelText(/set as default delivery address/i));
+    expect(screen.getByLabelText(/set as default delivery address/i)).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /add address/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("9 Dame Street")).toBeInTheDocument();
+    });
+    expect(postedPayloads[2]?.is_default).toBe(true);
+    expect(screen.getAllByText("Default")).toHaveLength(1);
+    expect(screen.getByLabelText(/set as default delivery address/i)).not.toBeChecked();
+  });
 });

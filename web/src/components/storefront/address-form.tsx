@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import type { CreateCustomerAddressRequest } from "@/lib/customers/types";
 
@@ -30,6 +30,10 @@ export function AddressForm({
   const [deliveryNotes, setDeliveryNotes] = useState("");
   const [isDefault, setIsDefault] = useState(defaultIsDefault);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setIsDefault(defaultIsDefault);
+  }, [defaultIsDefault]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -63,6 +67,7 @@ export function AddressForm({
     setCounty("");
     setEircode("");
     setDeliveryNotes("");
+    setIsDefault(false);
   }
 
   return (

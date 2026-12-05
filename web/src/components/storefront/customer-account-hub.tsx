@@ -495,12 +495,16 @@ export function CustomerAccountHub({
 
           <Card className="space-y-4 p-5 sm:p-6">
             <h3 className="text-base font-bold text-stone-900">Add Delivery Address</h3>
-            <AddressForm
-              idPrefix="account-addr"
-              isSubmitting={isMutatingAddress}
-              defaultIsDefault={addresses.length === 0}
-              onSubmitAddress={handleAddAddress}
-            />
+            {addressesLoading ? (
+              <p className="text-xs text-stone-500">Loading delivery address form...</p>
+            ) : (
+              <AddressForm
+                idPrefix="account-addr"
+                isSubmitting={isMutatingAddress}
+                defaultIsDefault={addresses.length === 0}
+                onSubmitAddress={handleAddAddress}
+              />
+            )}
           </Card>
         </div>
       </div>
