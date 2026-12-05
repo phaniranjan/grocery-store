@@ -2201,9 +2201,7 @@ async def test_postgres_payment_session_reservation_coverage_and_races(
         # Missing reservation for prod_b -> 409 RESERVATION_NOT_ACTIVE
         async with engine.begin() as conn:
             await conn.execute(
-                text(
-                    "DELETE FROM stock_reservations WHERE order_id = :oid AND product_id = :pb"
-                ),
+                text("DELETE FROM stock_reservations WHERE order_id = :oid AND product_id = :pb"),
                 {"oid": UUID(o1), "pb": prod_b_id},
             )
         r_missing = await client.get(f"/api/v1/orders/{o1}/payment-session", headers=hdr)

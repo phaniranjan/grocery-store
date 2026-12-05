@@ -261,9 +261,8 @@ class AdminRefundService:
                                     code="REFUND_REJECTED",
                                 )
 
-                            if (
-                                target.locked_by is not None
-                                and target.locked_by.startswith("quarantine:")
+                            if target.locked_by is not None and target.locked_by.startswith(
+                                "quarantine:"
                             ):
                                 await uow.rollback()
                                 raise ConflictError(
