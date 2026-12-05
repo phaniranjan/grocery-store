@@ -1,6 +1,8 @@
 """Idempotent local development seed script (APP_ENV='local' only)."""
 
+import argparse
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -48,10 +50,7 @@ async def _upsert_tax_category(
     stmt = (
         pg_insert(TaxCategoryModel)
         .values(id=uuid4(), code=code, name=name, rate=rate, is_active=True)
-        .on_conflict_do_update(
-            index_elements=["code"],
-            set_={"name": name, "rate": rate, "is_active": True},
-        )
+        .on_conflict_do_nothing(index_elements=["code"])
     )
     await session.execute(stmt)
     row = await session.scalar(select(TaxCategoryModel).where(TaxCategoryModel.code == code))
@@ -65,14 +64,18 @@ async def _upsert_category(
     name: str,
     slug: str,
     sort_order: int,
+    refresh_catalogue: bool = False,
 ) -> CategoryModel:
+    insert_stmt = pg_insert(CategoryModel).values(
+        id=uuid4(), name=name, slug=slug, sort_order=sort_order, is_active=True
+    )
     stmt = (
-        pg_insert(CategoryModel)
-        .values(id=uuid4(), name=name, slug=slug, sort_order=sort_order, is_active=True)
-        .on_conflict_do_update(
+        insert_stmt.on_conflict_do_update(
             index_elements=["slug"],
             set_={"name": name, "sort_order": sort_order, "is_active": True},
         )
+        if refresh_catalogue
+        else insert_stmt.on_conflict_do_nothing(index_elements=["slug"])
     )
     await session.execute(stmt)
     row = await session.scalar(select(CategoryModel).where(CategoryModel.slug == slug))
@@ -97,28 +100,28 @@ async def _upsert_product_and_inventory(
     dietary_tags: list[str],
     initial_stock: Decimal,
     now: datetime,
+    refresh_catalogue: bool = False,
 ) -> None:
+    insert_stmt = pg_insert(ProductModel).values(
+        id=uuid4(),
+        category_id=category_id,
+        tax_category_id=tax_category_id,
+        sku=sku,
+        name=name,
+        slug=slug,
+        brand=brand,
+        description=description,
+        pricing_unit=pricing_unit.value,
+        unit_display_label=unit_display_label,
+        unit_price_incl_vat=unit_price_incl_vat,
+        deposit_amount_eur=deposit_amount_eur,
+        allergens=[],
+        dietary_tags=dietary_tags,
+        is_age_restricted=False,
+        is_active=True,
+    )
     stmt = (
-        pg_insert(ProductModel)
-        .values(
-            id=uuid4(),
-            category_id=category_id,
-            tax_category_id=tax_category_id,
-            sku=sku,
-            name=name,
-            slug=slug,
-            brand=brand,
-            description=description,
-            pricing_unit=pricing_unit.value,
-            unit_display_label=unit_display_label,
-            unit_price_incl_vat=unit_price_incl_vat,
-            deposit_amount_eur=deposit_amount_eur,
-            allergens=[],
-            dietary_tags=dietary_tags,
-            is_age_restricted=False,
-            is_active=True,
-        )
-        .on_conflict_do_update(
+        insert_stmt.on_conflict_do_update(
             index_elements=["sku"],
             set_={
                 "category_id": category_id,
@@ -135,6 +138,8 @@ async def _upsert_product_and_inventory(
                 "updated_at": now,
             },
         )
+        if refresh_catalogue
+        else insert_stmt.on_conflict_do_nothing(index_elements=["sku"])
     )
     await session.execute(stmt)
     product = await session.scalar(select(ProductModel).where(ProductModel.sku == sku))
@@ -155,7 +160,11 @@ async def _upsert_product_and_inventory(
     await session.execute(inv_stmt)
 
 
-async def seed_local_database(settings: Settings) -> dict[str, Any]:
+async def seed_local_database(
+    settings: Settings,
+    *,
+    refresh_catalogue: bool = False,
+) -> dict[str, Any]:
     """Seed an idempotent Irish grocery catalogue, slots, and users for local dev only."""
     if settings.app_env != "local":
         raise ValueError("Local dev seed script can only run when APP_ENV='local'.")
@@ -167,7 +176,7 @@ async def seed_local_database(settings: Settings) -> dict[str, Any]:
 
     try:
         async with session_factory() as session:
-            # 1. Store settings & Irish VAT categories
+            # 1. Store settings & Irish VAT categories (never overwrite existing config)
             zero_tax = await _upsert_tax_category(
                 session, code="ZERO_0", name="Zero Rate (0%)", rate=Decimal("0.0000")
             )
@@ -194,22 +203,7 @@ async def seed_local_database(settings: Settings) -> dict[str, Any]:
                     allowed_eircode_prefixes=["D01", "D02", "D04", "D06", "D08"],
                     updated_at=now,
                 )
-                .on_conflict_do_update(
-                    index_elements=["id"],
-                    set_={
-                        "store_name": "Emerald Isle Grocers",
-                        "min_order_eur": Decimal("15.00"),
-                        "delivery_fee_eur": Decimal("4.50"),
-                        "free_delivery_threshold_eur": Decimal("50.00"),
-                        "collection_fee_eur": Decimal("0.00"),
-                        "delivery_vat_mode": DeliveryVatMode.STANDARD_23.value,
-                        "vat_rounding_mode": VatRoundingMode.LINE_LEVEL.value,
-                        "tax_config_confirmed": True,
-                        "tax_confirmed_at": now,
-                        "allowed_eircode_prefixes": ["D01", "D02", "D04", "D06", "D08"],
-                        "updated_at": now,
-                    },
-                )
+                .on_conflict_do_nothing(index_elements=["id"])
             )
             await session.execute(settings_stmt)
 
@@ -286,16 +280,32 @@ async def seed_local_database(settings: Settings) -> dict[str, Any]:
 
             # 3. Categories, Products, Inventory
             dairy = await _upsert_category(
-                session, name="Dairy & Eggs", slug="dairy-eggs", sort_order=1
+                session,
+                name="Dairy & Eggs",
+                slug="dairy-eggs",
+                sort_order=1,
+                refresh_catalogue=refresh_catalogue,
             )
             produce = await _upsert_category(
-                session, name="Fresh Produce", slug="fresh-produce", sort_order=2
+                session,
+                name="Fresh Produce",
+                slug="fresh-produce",
+                sort_order=2,
+                refresh_catalogue=refresh_catalogue,
             )
             drinks = await _upsert_category(
-                session, name="Drinks & Re-turn", slug="drinks-return", sort_order=3
+                session,
+                name="Drinks & Re-turn",
+                slug="drinks-return",
+                sort_order=3,
+                refresh_catalogue=refresh_catalogue,
             )
             bakery = await _upsert_category(
-                session, name="Artisan Bakery", slug="artisan-bakery", sort_order=4
+                session,
+                name="Artisan Bakery",
+                slug="artisan-bakery",
+                sort_order=4,
+                refresh_catalogue=refresh_catalogue,
             )
 
             products = [
@@ -421,6 +431,7 @@ async def seed_local_database(settings: Settings) -> dict[str, Any]:
                     dietary_tags=tags,
                     initial_stock=stock,
                     now=now,
+                    refresh_catalogue=refresh_catalogue,
                 )
 
             # 4. Promotions
@@ -495,6 +506,7 @@ async def seed_local_database(settings: Settings) -> dict[str, Any]:
             return {
                 "products_seeded": len(products),
                 "slots_ensured": slot_count,
+                "catalogue_refreshed": refresh_catalogue,
                 "customer_email": LOCAL_SEED_CREDENTIALS["customer_email"],
                 "manager_email": LOCAL_SEED_CREDENTIALS["manager_email"],
             }
@@ -502,9 +514,19 @@ async def seed_local_database(settings: Settings) -> dict[str, Any]:
         await engine.dispose()
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Non-destructive local dev seed utility")
+    parser.add_argument(
+        "--refresh-catalogue",
+        action="store_true",
+        help=(
+            "Explicitly update seeded category and product catalog fields while still "
+            "preserving store settings, tax settings, and inventory."
+        ),
+    )
+    args = parser.parse_args(argv)
     settings = get_settings()
-    summary = asyncio.run(seed_local_database(settings))
+    summary = asyncio.run(seed_local_database(settings, refresh_catalogue=args.refresh_catalogue))
     print(f"Seeded local database: {summary}")
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -18,6 +19,7 @@ from app.core.exceptions import (
 )
 from app.core.money import to_stripe_cents
 from app.modules.checkout.gateway import (
+    LocalSimulatedPaymentGateway,
     PaymentInitiationResult,
     StripeHttpPaymentGateway,
     StripePaymentIntentSnapshot,
@@ -1182,3 +1184,267 @@ async def test_sync_customer_order_payment_canceled_releases_and_uncertain_prese
     )
     await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=confirm.order_id)
     assert state.orders[confirm.order_id].status == OrderStatus.CANCELLED.value
+
+
+@pytest.mark.unit
+async def test_local_simulated_gateway_persists_and_enforces_invariants() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    uow_factory = lambda: _SnapshotUoW(state)  # noqa: E731
+    repo_factory = lambda _s: _MemoryCheckoutRepo(state)  # noqa: E731
+
+    gw1 = LocalSimulatedPaymentGateway(
+        app_env="local",
+        uow_factory=uow_factory,
+        repo_factory=repo_factory,
+        now_fn=lambda: state.now,
+    )
+    order_id = uuid4()
+    init_res = await gw1.initiate_payment(
+        order_id=order_id,
+        order_number="ORD-SIM-01",
+        amount_eur=Decimal("15.90"),
+        amount_cents=1590,
+        currency="EUR",
+        idempotency_key=f"pi_create_{order_id}",
+    )
+    assert init_res.payment_intent_id == f"pi_sim_{order_id}"
+    assert init_res.payment_status == PaymentStatus.REQUIRES_PAYMENT
+
+    # Re-instantiate gateway (simulates app restart / separate worker process)
+    gw2 = LocalSimulatedPaymentGateway(
+        app_env="local",
+        uow_factory=uow_factory,
+        repo_factory=repo_factory,
+        now_fn=lambda: state.now,
+    )
+    retrieved = await gw2.retrieve_payment_intent(payment_intent_id=init_res.payment_intent_id)
+    assert retrieved is not None
+    assert retrieved.status == "requires_payment_method"
+    assert retrieved.amount_cents == 1590
+    assert retrieved.order_id_metadata == str(order_id)
+
+    # Absent simulated intent cannot be fabricated into succeeded
+    with pytest.raises(NotFoundError) as missing_exc:
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=f"pi_sim_{uuid4()}",
+            order_id=order_id,
+            amount_cents=1590,
+            outcome="succeeded",
+        )
+    assert missing_exc.value.code == "SIMULATED_PAYMENT_INTENT_NOT_FOUND"
+
+    # Mismatched order, amount, or currency rejected
+    with pytest.raises(ConflictError) as bad_order_exc:
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=init_res.payment_intent_id,
+            order_id=uuid4(),
+            amount_cents=1590,
+            outcome="succeeded",
+        )
+    assert bad_order_exc.value.code == "PAYMENT_VERIFICATION_MISMATCH"
+
+    with pytest.raises(ConflictError) as bad_amt_exc:
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=init_res.payment_intent_id,
+            order_id=order_id,
+            amount_cents=999,
+            outcome="succeeded",
+        )
+    assert bad_amt_exc.value.code == "PAYMENT_VERIFICATION_MISMATCH"
+
+    with pytest.raises(ValidationDomainError) as bad_curr_exc:
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=init_res.payment_intent_id,
+            order_id=order_id,
+            amount_cents=1590,
+            currency="USD",
+            outcome="succeeded",
+        )
+    assert bad_curr_exc.value.code == "PAYMENT_CURRENCY_MISMATCH"
+
+    # Valid transition -> idempotent repeat -> conflicting transition rejected
+    snap1 = await gw2.simulate_payment_outcome(
+        payment_intent_id=init_res.payment_intent_id,
+        order_id=order_id,
+        amount_cents=1590,
+        outcome="succeeded",
+    )
+    assert snap1.status == "succeeded"
+    assert snap1.amount_received_cents == 1590
+
+    snap_dup = await gw2.simulate_payment_outcome(
+        payment_intent_id=init_res.payment_intent_id,
+        order_id=order_id,
+        amount_cents=1590,
+        outcome="succeeded",
+    )
+    assert snap_dup.status == "succeeded"
+
+    with pytest.raises(ConflictError) as conflict_exc:
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=init_res.payment_intent_id,
+            order_id=order_id,
+            amount_cents=1590,
+            outcome="canceled",
+        )
+    assert conflict_exc.value.code == "INVALID_PAYMENT_STATE"
+
+    # Separate order canceled -> conflicting succeeded rejected
+    order2_id = uuid4()
+    init2 = await gw1.initiate_payment(
+        order_id=order2_id,
+        order_number="ORD-SIM-02",
+        amount_eur=Decimal("10.00"),
+        amount_cents=1000,
+        currency="EUR",
+        idempotency_key=f"pi_create_{order2_id}",
+    )
+    canceled = await gw2.simulate_payment_outcome(
+        payment_intent_id=init2.payment_intent_id,
+        order_id=order2_id,
+        amount_cents=1000,
+        outcome="canceled",
+    )
+    assert canceled.status == "canceled"
+    assert (
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=init2.payment_intent_id,
+            order_id=order2_id,
+            amount_cents=1000,
+            outcome="canceled",
+        )
+    ).status == "canceled"
+    with pytest.raises(ConflictError) as rev_conflict:
+        await gw2.simulate_payment_outcome(
+            payment_intent_id=init2.payment_intent_id,
+            order_id=order2_id,
+            amount_cents=1000,
+            outcome="succeeded",
+        )
+    assert rev_conflict.value.code == "INVALID_PAYMENT_STATE"
+
+
+@pytest.mark.unit
+async def test_sync_customer_order_payment_revalidates_locks_on_races_and_inactive_holds() -> None:
+    class _BarrierGateway(_MockStripeGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.pause_next = False
+
+        async def retrieve_payment_intent(
+            self, *, payment_intent_id: str
+        ) -> StripePaymentIntentSnapshot | None:
+            if self.pause_next:
+                self.pause_next = False
+                self.entered.set()
+                await self.release.wait()
+            return await super().retrieve_payment_intent(payment_intent_id=payment_intent_id)
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, id_a, _pb = _seed_checkout_world(state)
+    gateway = _BarrierGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    # 1. Cancel order while sync is fetching a 'processing' snapshot -> no payment regression
+    c1 = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="race-unit-1",
+    )
+    c1_cents = to_stripe_cents(c1.total_amount)
+    gateway.intents[c1.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=c1.payment_intent_id,
+        status="processing",
+        amount_cents=c1_cents,
+        currency="EUR",
+        client_secret=c1.client_secret,
+        order_id_metadata=str(c1.order_id),
+    )
+    gateway.pause_next = True
+    sync_task = asyncio.create_task(
+        payment_svc.sync_customer_order_payment(user_id=user_id, order_id=c1.order_id)
+    )
+    await gateway.entered.wait()
+
+    # Concurrently cancel via webhook while sync is outside DB locks
+    cancel_raw = json.dumps(
+        {
+            "id": "evt_race_cancel_1",
+            "type": "payment_intent.canceled",
+            "data": {
+                "object": {
+                    "id": c1.payment_intent_id,
+                    "amount": c1_cents,
+                    "currency": "eur",
+                    "metadata": {"order_id": str(c1.order_id)},
+                }
+            },
+        }
+    ).encode("utf-8")
+    await payment_svc.process_stripe_webhook(
+        raw_body=cancel_raw,
+        signature_header=_sign_payload(cancel_raw, timestamp=int(state.now.timestamp())),
+    )
+    gateway.release.set()
+    await sync_task
+
+    assert state.orders[c1.order_id].status == OrderStatus.CANCELLED.value
+    assert state.payments[c1.order_id].status == PaymentStatus.CANCELLED.value
+    assert state.inventory[id_a].reserved_qty == Decimal("0.000")
+
+    # 2. If reservations are inactive while order still PENDING_PAYMENT -> reject before confirm
+    c2_order_id = uuid4()
+    # Re-seed cart item for order 2
+    from app.modules.cart.models import CartItemModel
+    from app.modules.customers.models import SubstitutionPreference
+
+    _ = c2_order_id
+    cart = next(iter(state.carts.values()))
+    state.cart_items[(cart.id, id_a)] = CartItemModel(
+        id=uuid4(),
+        cart_id=cart.id,
+        product_id=id_a,
+        quantity=Decimal("5.000"),
+        substitution_pref=SubstitutionPreference.ALLOW_SIMILAR.value,
+        unit_price_snapshot_eur=state.products[id_a].unit_price_incl_vat,
+        deposit_snapshot_eur=state.products[id_a].deposit_amount_eur,
+        tax_rate_snapshot=Decimal("0.0000"),
+    )
+    c2 = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="race-unit-2",
+    )
+    c2_cents = to_stripe_cents(c2.total_amount)
+    gateway.intents[c2.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=c2.payment_intent_id,
+        status="succeeded",
+        amount_cents=c2_cents,
+        currency="EUR",
+        client_secret=c2.client_secret,
+        order_id_metadata=str(c2.order_id),
+        amount_received_cents=c2_cents,
+    )
+    for res in state.stock_reservations:
+        if res.order_id == c2.order_id:
+            res.status = StockReservationStatus.EXPIRED.value
+    with pytest.raises(ConflictError) as res_exc:
+        await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=c2.order_id)
+    assert res_exc.value.code == "RESERVATION_NOT_ACTIVE"
+    assert state.orders[c2.order_id].status == OrderStatus.PENDING_PAYMENT.value

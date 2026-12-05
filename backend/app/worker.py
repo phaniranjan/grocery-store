@@ -151,7 +151,7 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
     uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
     payment_lifecycle = PaymentLifecycleService(
         uow_factory=uow_factory,
-        gateway=build_payment_gateway(resolved),
+        gateway=build_payment_gateway(resolved, uow_factory=uow_factory),
         webhook_secret=resolved.stripe_webhook_secret,
         webhook_tolerance_seconds=resolved.stripe_webhook_tolerance_seconds,
     )

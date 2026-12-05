@@ -970,3 +970,657 @@ async def test_postgres_local_simulation_and_seed_idempotency(
                 {"oid": UUID(order_id)},
             )
             assert sim_audits == 1
+
+
+@pytest.mark.integration
+async def test_postgres_seed_local_database_is_non_destructive_and_supports_opt_in_refresh(
+    migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine
+    from scripts.seed_local_dev import seed_local_database
+
+    local_settings = Settings(
+        app_env="local",
+        database_url=migrated_db.database_url,
+    )
+    first = await seed_local_database(local_settings)
+    assert first["catalogue_refreshed"] is False
+
+    engine = create_db_engine(local_settings)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE store_settings "
+                    "SET store_name = 'Custom Cork Market', "
+                    "delivery_fee_eur = 6.95, "
+                    "free_delivery_threshold_eur = 75.00, "
+                    "delivery_vat_mode = 'PROPORTIONAL', "
+                    "allowed_eircode_prefixes = ARRAY['T12', 'T23'] "
+                    "WHERE id = 1"
+                )
+            )
+            await conn.execute(
+                text(
+                    "UPDATE tax_categories "
+                    "SET name = 'Custom Standard', rate = 0.2100 "
+                    "WHERE code = 'STANDARD_23'"
+                )
+            )
+            milk_id = await conn.scalar(text("SELECT id FROM products WHERE sku = 'IE-DAIRY-001'"))
+            assert milk_id is not None
+            await conn.execute(
+                text(
+                    "UPDATE products "
+                    "SET name = 'Custom Whole Milk 2L', unit_price_incl_vat = 3.75 "
+                    "WHERE id = :pid"
+                ),
+                {"pid": milk_id},
+            )
+            await conn.execute(
+                text("UPDATE inventory_items SET on_hand_qty = 19.000 WHERE product_id = :pid"),
+                {"pid": milk_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO inventory_movements "
+                    "(id, product_id, delta_qty, reason, reference_id, note, created_at) "
+                    "VALUES (gen_random_uuid(), :pid, -41.000, 'MANUAL_ADJUSTMENT', "
+                    "NULL, 'Stock count correction', now())"
+                ),
+                {"pid": milk_id},
+            )
+
+        # Default rerun must preserve store settings, tax settings, prices, inventory, movements
+        second = await seed_local_database(local_settings)
+        assert second["catalogue_refreshed"] is False
+
+        async with engine.connect() as conn:
+            s_row = (
+                await conn.execute(
+                    text(
+                        "SELECT store_name, delivery_fee_eur, free_delivery_threshold_eur, "
+                        "delivery_vat_mode, allowed_eircode_prefixes "
+                        "FROM store_settings WHERE id = 1"
+                    )
+                )
+            ).one()
+            assert s_row[0] == "Custom Cork Market"
+            assert s_row[1] == Decimal("6.95")
+            assert s_row[2] == Decimal("75.00")
+            assert s_row[3] == "PROPORTIONAL"
+            assert list(s_row[4]) == ["T12", "T23"]
+
+            t_row = (
+                await conn.execute(
+                    text("SELECT name, rate FROM tax_categories WHERE code = 'STANDARD_23'")
+                )
+            ).one()
+            assert t_row[0] == "Custom Standard"
+            assert t_row[1] == Decimal("0.2100")
+
+            p_row = (
+                await conn.execute(
+                    text(
+                        "SELECT name, unit_price_incl_vat FROM products WHERE sku = 'IE-DAIRY-001'"
+                    )
+                )
+            ).one()
+            assert p_row[0] == "Custom Whole Milk 2L"
+            assert p_row[1] == Decimal("3.75")
+
+            on_hand = await conn.scalar(
+                text("SELECT on_hand_qty FROM inventory_items WHERE product_id = :pid"),
+                {"pid": milk_id},
+            )
+            assert on_hand == Decimal("19.000")
+            mov_count = await conn.scalar(
+                text("SELECT count(*) FROM inventory_movements WHERE product_id = :pid"),
+                {"pid": milk_id},
+            )
+            assert mov_count == 1
+
+        # Opt-in refresh_catalogue=True updates catalogue fields only; settings/inventory preserved
+        refreshed = await seed_local_database(local_settings, refresh_catalogue=True)
+        assert refreshed["catalogue_refreshed"] is True
+
+        async with engine.connect() as conn:
+            p_after = (
+                await conn.execute(
+                    text(
+                        "SELECT name, unit_price_incl_vat FROM products WHERE sku = 'IE-DAIRY-001'"
+                    )
+                )
+            ).one()
+            assert p_after[0] == "Organic Irish Whole Milk 2L"
+            assert p_after[1] == Decimal("2.45")
+
+            s_after = (
+                await conn.execute(
+                    text("SELECT store_name, delivery_fee_eur FROM store_settings WHERE id = 1")
+                )
+            ).one()
+            assert s_after[0] == "Custom Cork Market"
+            assert s_after[1] == Decimal("6.95")
+
+            on_hand_after = await conn.scalar(
+                text("SELECT on_hand_qty FROM inventory_items WHERE product_id = :pid"),
+                {"pid": milk_id},
+            )
+            assert on_hand_after == Decimal("19.000")
+            mov_after = await conn.scalar(
+                text("SELECT count(*) FROM inventory_movements WHERE product_id = :pid"),
+                {"pid": milk_id},
+            )
+            assert mov_after == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_local_simulation_durability_restart_locking_and_conflicts(
+    migrated_db: Settings,
+) -> None:
+    from app.core.exceptions import ConflictError, NotFoundError
+    from app.modules.checkout.gateway import LocalSimulatedPaymentGateway
+    from scripts.seed_local_dev import LOCAL_SEED_CREDENTIALS, seed_local_database
+
+    local_settings = Settings(
+        app_env="local",
+        enable_local_payment_simulation=True,
+        database_url=migrated_db.database_url,
+    )
+    await seed_local_database(local_settings)
+
+    # App instance 1 creates checkout & persisted local simulated PaymentIntent
+    app1 = create_app(local_settings)
+    async with (
+        app1.router.lifespan_context(app1),
+        AsyncClient(
+            transport=ASGITransport(app=app1),
+            base_url="http://testserver",
+        ) as client1,
+    ):
+        login = await client1.post(
+            "/api/v1/auth/login",
+            json={
+                "email": LOCAL_SEED_CREDENTIALS["customer_email"],
+                "password": LOCAL_SEED_CREDENTIALS["customer_password"],
+            },
+        )
+        assert login.status_code == 200
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        prods = await client1.get("/api/v1/products")
+        milk_id = prods.json()["items"][0]["id"]
+        assert (
+            await client1.post(
+                "/api/v1/cart/items",
+                json={"product_id": milk_id, "quantity": "8"},
+                headers=hdr,
+            )
+        ).status_code == 200
+        addrs = await client1.get("/api/v1/customers/me/addresses", headers=hdr)
+        slots = await client1.get("/api/v1/slots?type=DELIVERY", headers=hdr)
+        conf = await client1.post(
+            "/api/v1/checkout/confirm",
+            json={
+                "fulfilment_type": "DELIVERY",
+                "slot_id": slots.json()["items"][0]["id"],
+                "address_id": addrs.json()[0]["id"],
+            },
+            headers={**hdr, "Idempotency-Key": "pg-sim-restart-1"},
+        )
+        assert conf.status_code == 201
+        order_id = conf.json()["order_id"]
+        pi_id = conf.json()["payment_intent_id"]
+        total_cents = to_stripe_cents(Decimal(conf.json()["total_amount"]))
+
+    # App instance 2 (after full restart) retrieves & validates persisted simulated intent
+    app2 = create_app(local_settings)
+    async with (
+        app2.router.lifespan_context(app2),
+        AsyncClient(
+            transport=ASGITransport(app=app2),
+            base_url="http://testserver",
+        ) as client2,
+    ):
+        restarted_gw = LocalSimulatedPaymentGateway(
+            app_env="local",
+            uow_factory=lambda: SqlAlchemyUnitOfWork(app2.state.session_factory),
+        )
+        snap = await restarted_gw.retrieve_payment_intent(payment_intent_id=pi_id)
+        assert snap is not None
+        assert snap.status == "requires_payment_method"
+        assert snap.order_id_metadata == order_id
+        assert snap.amount_cents == total_cents
+
+        # Missing / mismatched simulated intents rejected
+        with pytest.raises(NotFoundError) as missing_exc:
+            await restarted_gw.simulate_payment_outcome(
+                payment_intent_id=f"pi_sim_{uuid4()}",
+                order_id=UUID(order_id),
+                amount_cents=total_cents,
+                outcome="succeeded",
+            )
+        assert missing_exc.value.code == "SIMULATED_PAYMENT_INTENT_NOT_FOUND"
+
+        with pytest.raises(ConflictError) as mismatch_exc:
+            await restarted_gw.simulate_payment_outcome(
+                payment_intent_id=pi_id,
+                order_id=UUID(order_id),
+                amount_cents=total_cents - 10,
+                outcome="succeeded",
+            )
+        assert mismatch_exc.value.code == "PAYMENT_VERIFICATION_MISMATCH"
+
+        # Sync works across restart without confirming unsimulated intent
+        sync_before = await client2.post(f"/api/v1/orders/{order_id}/sync-payment", headers=hdr)
+        assert sync_before.status_code == 200
+        assert sync_before.json()["status"] == "PENDING_PAYMENT"
+
+        # Concurrent duplicate simulate requests converge idempotently under DB locking
+        r1, r2 = await asyncio.gather(
+            client2.post(
+                f"/api/v1/orders/{order_id}/simulate-payment",
+                json={"outcome": "succeeded"},
+                headers=hdr,
+            ),
+            client2.post(
+                f"/api/v1/orders/{order_id}/simulate-payment",
+                json={"outcome": "succeeded"},
+                headers=hdr,
+            ),
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert r1.json()["status"] == "CONFIRMED"
+        assert r2.json()["status"] == "CONFIRMED"
+
+        # Conflicting transition succeeded -> canceled rejected with 409
+        conflicting = await client2.post(
+            f"/api/v1/orders/{order_id}/simulate-payment",
+            json={"outcome": "canceled"},
+            headers=hdr,
+        )
+        assert conflicting.status_code == 409
+
+        async with app2.state.db_engine.connect() as conn:
+            sim_audits = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM audit_logs "
+                    "WHERE entity_id = :oid AND action = 'LOCAL_SIMULATED_PAYMENT_EXECUTED'"
+                ),
+                {"oid": UUID(order_id)},
+            )
+            movements = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM inventory_movements "
+                    "WHERE reference_id = :oid AND reason = 'ORDER_COMMIT'"
+                ),
+                {"oid": UUID(order_id)},
+            )
+            outbox = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_confirmed:{order_id}"},
+            )
+            assert sim_audits == 1
+            assert movements == 1
+            assert outbox == 1
+
+
+@pytest.mark.integration
+async def test_postgres_sync_payment_cancellation_expiry_and_webhook_races(
+    migrated_db: Settings,
+) -> None:
+    class _BarrierPostgresGateway(_PostgresStripeGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.pause_next = False
+
+        async def retrieve_payment_intent(
+            self, *, payment_intent_id: str
+        ) -> StripePaymentIntentSnapshot | None:
+            if self.pause_next:
+                self.pause_next = False
+                self.entered.set()
+                await self.release.wait()
+            return await super().retrieve_payment_intent(payment_intent_id=payment_intent_id)
+
+    gateway = _BarrierPostgresGateway()
+    app = create_app(migrated_db)
+    app.dependency_overrides[get_payment_gateway] = lambda: gateway
+
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
+        engine = app.state.db_engine
+        hasher = PasswordHasher()
+        cust_uid = uuid4()
+        profile_id = uuid4()
+        tax_id = uuid4()
+        cat_id = uuid4()
+        prod_id = uuid4()
+        slot_id = uuid4()
+        now = datetime.now(UTC)
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, role, is_active) "
+                    "VALUES (:id, 'syncrace@pg.ie', :ph, 'CUSTOMER', true)"
+                ),
+                {"id": cust_uid, "ph": hasher.hash_password("RacePass123!")},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO customer_profiles "
+                    "(id, user_id, first_name, last_name, phone, default_substitution_pref) "
+                    "VALUES (:id, :uid, 'Race', 'Tester', '+353870009999', 'ALLOW_SIMILAR')"
+                ),
+                {"id": profile_id, "uid": cust_uid},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO tax_categories (id, code, name, rate, is_active) "
+                    "VALUES (:id, 'STANDARD_23', 'Standard', 0.2300, true)"
+                ),
+                {"id": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO store_settings "
+                    "(id, store_name, min_order_eur, delivery_fee_eur, collection_fee_eur, "
+                    "delivery_vat_mode, vat_rounding_mode, tax_config_confirmed, tax_confirmed_at, "
+                    "allowed_eircode_prefixes) "
+                    "VALUES (1, 'PG Store', 0.00, 0.00, 0.00, 'STANDARD_23', 'LINE_LEVEL', "
+                    "true, :now, ARRAY['D02'])"
+                ),
+                {"now": now},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, sort_order, is_active) "
+                    "VALUES (:id, 'Snacks', 'snacks', 1, true)"
+                ),
+                {"id": cat_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO products "
+                    "(id, category_id, tax_category_id, sku, name, slug, pricing_unit, "
+                    "unit_display_label, unit_price_incl_vat, deposit_amount_eur, is_active) "
+                    "VALUES (:id, :cid, :tid, 'RACE-01', 'Race Bar', 'race-bar', 'UNIT', "
+                    "'each', 5.00, 0.00, true)"
+                ),
+                {"id": prod_id, "cid": cat_id, "tid": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO inventory_items (product_id, on_hand_qty, reserved_qty, version) "
+                    "VALUES (:pid, 10.000, 0.000, 1)"
+                ),
+                {"pid": prod_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO fulfilment_slots "
+                    "(id, slot_type, slot_date, starts_at, ends_at, cutoff_at, max_orders, "
+                    "reserved_count, is_blocked) "
+                    "VALUES (:id, 'COLLECTION', :sdate, :st, :en, :cut, 20, 0, false)"
+                ),
+                {
+                    "id": slot_id,
+                    "sdate": (now + timedelta(days=1)).date(),
+                    "st": now + timedelta(days=1),
+                    "en": now + timedelta(days=1, hours=2),
+                    "cut": now + timedelta(days=1) - timedelta(hours=1),
+                },
+            )
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "syncrace@pg.ie", "password": "RacePass123!"},
+        )
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        # Case 1: Order confirmed by webhook while sync is awaiting Stripe retrieve
+        await client.post(
+            "/api/v1/cart/items", json={"product_id": str(prod_id), "quantity": "2"}, headers=hdr
+        )
+        conf1 = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-race-wh-1"},
+            )
+        ).json()
+        o1 = conf1["order_id"]
+        pi1 = conf1["payment_intent_id"]
+        c1_cents = to_stripe_cents(Decimal(conf1["total_amount"]))
+        gateway.intents[pi1] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi1,
+            status="succeeded",
+            amount_cents=c1_cents,
+            currency="EUR",
+            client_secret=conf1["client_secret"],
+            order_id_metadata=o1,
+            amount_received_cents=c1_cents,
+        )
+        gateway.pause_next = True
+        sync_task1 = asyncio.create_task(
+            client.post(f"/api/v1/orders/{o1}/sync-payment", headers=hdr)
+        )
+        await gateway.entered.wait()
+
+        wh_raw = json.dumps(
+            {
+                "id": "evt_pg_barrier_wh_1",
+                "type": "payment_intent.succeeded",
+                "data": {
+                    "object": {
+                        "id": pi1,
+                        "amount": c1_cents,
+                        "amount_received": c1_cents,
+                        "currency": "eur",
+                        "metadata": {"order_id": o1},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        wh_resp = await client.post(
+            "/api/v1/webhooks/stripe",
+            content=wh_raw,
+            headers={
+                "Stripe-Signature": _sign_stripe_event(
+                    wh_raw, ts=int(datetime.now(UTC).timestamp())
+                )
+            },
+        )
+        assert wh_resp.status_code == 200
+        assert wh_resp.json()["outcome"] == "order_confirmed"
+
+        gateway.release.set()
+        sync_res1 = await sync_task1
+        assert sync_res1.status_code == 200
+        assert sync_res1.json()["status"] == "CONFIRMED"
+
+        async with engine.connect() as conn:
+            mov1 = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM inventory_movements "
+                    "WHERE reference_id = :oid AND reason = 'ORDER_COMMIT'"
+                ),
+                {"oid": UUID(o1)},
+            )
+            out1 = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_confirmed:{o1}"},
+            )
+            assert mov1 == 1
+            assert out1 == 1
+
+        # Case 2: Order expires and is cancelled while sync has retrieved 'succeeded'
+        await client.post(
+            "/api/v1/cart/items", json={"product_id": str(prod_id), "quantity": "2"}, headers=hdr
+        )
+        conf2 = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-race-exp-2"},
+            )
+        ).json()
+        o2 = conf2["order_id"]
+        pi2 = conf2["payment_intent_id"]
+        c2_cents = to_stripe_cents(Decimal(conf2["total_amount"]))
+
+        gateway.intents[pi2] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi2,
+            status="succeeded",
+            amount_cents=c2_cents,
+            currency="EUR",
+            client_secret=conf2["client_secret"],
+            order_id_metadata=o2,
+            amount_received_cents=c2_cents,
+        )
+        gateway.entered.clear()
+        gateway.release.clear()
+        gateway.pause_next = True
+        sync_task2 = asyncio.create_task(
+            client.post(f"/api/v1/orders/{o2}/sync-payment", headers=hdr)
+        )
+        await gateway.entered.wait()
+
+        # Simulate expiry + cancellation completing while sync holds pre-expiry snapshot
+        cancel_raw = json.dumps(
+            {
+                "id": "evt_pg_barrier_cancel_2",
+                "type": "payment_intent.canceled",
+                "data": {
+                    "object": {
+                        "id": pi2,
+                        "amount": c2_cents,
+                        "currency": "eur",
+                        "metadata": {"order_id": o2},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        cancel_resp = await client.post(
+            "/api/v1/webhooks/stripe",
+            content=cancel_raw,
+            headers={
+                "Stripe-Signature": _sign_stripe_event(
+                    cancel_raw, ts=int(datetime.now(UTC).timestamp())
+                )
+            },
+        )
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["outcome"] == "holds_released"
+
+        gateway.release.set()
+        sync_res2 = await sync_task2
+        assert sync_res2.status_code == 200
+        assert sync_res2.json()["status"] == "CANCELLED"
+        assert sync_res2.json()["payment"]["status"] == "REFUNDED"
+
+        async with engine.connect() as conn:
+            inv_after = (
+                await conn.execute(
+                    text(
+                        "SELECT on_hand_qty, reserved_qty "
+                        "FROM inventory_items WHERE product_id = :pid"
+                    ),
+                    {"pid": prod_id},
+                )
+            ).one()
+            # Only order 1 deducted 2 units from 10.000 -> 8.000; order 2 holds released
+            assert inv_after[0] == Decimal("8.000")
+            assert inv_after[1] == Decimal("0.000")
+            mov2 = await conn.scalar(
+                text("SELECT count(*) FROM inventory_movements WHERE reference_id = :oid"),
+                {"oid": UUID(o2)},
+            )
+            refund2 = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM refunds "
+                    "WHERE order_id = :oid AND reason = 'EXPIRY_RACE_AUTO_REFUND' "
+                    "AND status = 'SUCCEEDED'"
+                ),
+                {"oid": UUID(o2)},
+            )
+            assert mov2 == 0
+            assert refund2 == 1
+
+        # Case 3: Order expires via recover_stale_payments while sync holds 'processing'
+        await client.post(
+            "/api/v1/cart/items", json={"product_id": str(prod_id), "quantity": "2"}, headers=hdr
+        )
+        conf3 = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-race-exp-3"},
+            )
+        ).json()
+        o3 = conf3["order_id"]
+        pi3 = conf3["payment_intent_id"]
+        c3_cents = to_stripe_cents(Decimal(conf3["total_amount"]))
+        gateway.intents[pi3] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi3,
+            status="processing",
+            amount_cents=c3_cents,
+            currency="EUR",
+            client_secret=conf3["client_secret"],
+            order_id_metadata=o3,
+        )
+        gateway.entered.clear()
+        gateway.release.clear()
+        gateway.pause_next = True
+        sync_task3 = asyncio.create_task(
+            client.post(f"/api/v1/orders/{o3}/sync-payment", headers=hdr)
+        )
+        await gateway.entered.wait()
+
+        # Expire reservation & run stale payment recovery while sync is outside DB locks
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE stock_reservations SET expires_at = :past WHERE order_id = :oid"),
+                {"past": now - timedelta(minutes=20), "oid": UUID(o3)},
+            )
+        lifecycle = PaymentLifecycleService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(app.state.session_factory),
+            gateway=gateway,
+            webhook_secret=_WEBHOOK_SECRET,
+        )
+        rec_summary = await lifecycle.recover_stale_payments()
+        assert rec_summary.expired_released == 1
+
+        gateway.release.set()
+        sync_res3 = await sync_task3
+        assert sync_res3.status_code == 200
+        assert sync_res3.json()["status"] == "CANCELLED"
+        assert sync_res3.json()["payment"]["status"] == "CANCELLED"
+
+        async with engine.connect() as conn:
+            res3_statuses = (
+                await conn.scalars(
+                    text("SELECT status FROM stock_reservations WHERE order_id = :oid"),
+                    {"oid": UUID(o3)},
+                )
+            ).all()
+            assert list(res3_statuses) == ["EXPIRED"]
+            inv_final = (
+                await conn.execute(
+                    text(
+                        "SELECT on_hand_qty, reserved_qty "
+                        "FROM inventory_items WHERE product_id = :pid"
+                    ),
+                    {"pid": prod_id},
+                )
+            ).one()
+            assert inv_final[0] == Decimal("8.000")
+            assert inv_final[1] == Decimal("0.000")

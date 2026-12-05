@@ -447,7 +447,12 @@ async def test_local_payment_simulation_endpoint_guards_lifecycle_and_audit_logs
     # 2. Explicitly enabled in APP_ENV=local exercises full real checkout & confirmation lifecycle
     sim_settings = Settings(app_env="local", enable_local_payment_simulation=True)
     sim_app = create_app(sim_settings)
-    sim_gw = LocalSimulatedPaymentGateway(app_env="local")
+    sim_gw = LocalSimulatedPaymentGateway(
+        app_env="local",
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
     checkout_svc = CheckoutService(
         uow_factory=lambda: _OrdersSnapshotUoW(state),
         payment_gateway=sim_gw,
@@ -562,3 +567,35 @@ async def test_local_payment_simulation_endpoint_guards_lifecycle_and_audit_logs
         assert sim_cancel.json()["payment"]["status"] == PaymentStatus.CANCELLED.value
         assert state.slots[deliv_slot_id].reserved_count == reserved_slots_before
         assert state.inventory[prod_a_id].reserved_qty == Decimal("0.000")
+
+        # Duplicate identical outcome is idempotent; conflicting transition returns 409
+        dup_ok = await client.post(
+            f"/api/v1/orders/{conf_data['order_id']}/simulate-payment",
+            json={"outcome": "succeeded"},
+            headers=sim_hdr,
+        )
+        assert dup_ok.status_code == 200
+        assert dup_ok.json()["status"] == OrderStatus.CONFIRMED.value
+        assert (
+            sum(
+                1
+                for log in state.audit_logs
+                if log.action == "LOCAL_SIMULATED_PAYMENT_EXECUTED"
+                and log.entity_id == UUID(conf_data["order_id"])
+            )
+            == 1
+        )
+
+        conflict_after_ok = await client.post(
+            f"/api/v1/orders/{conf_data['order_id']}/simulate-payment",
+            json={"outcome": "canceled"},
+            headers=sim_hdr,
+        )
+        assert conflict_after_ok.status_code == 409
+
+        conflict_after_cancel = await client.post(
+            f"/api/v1/orders/{conf2_id}/simulate-payment",
+            json={"outcome": "succeeded"},
+            headers=sim_hdr,
+        )
+        assert conflict_after_cancel.status_code == 409

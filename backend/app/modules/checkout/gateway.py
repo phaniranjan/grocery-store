@@ -1,17 +1,34 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Literal, Protocol
-from uuid import UUID
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+from uuid import UUID, uuid4
 
 import httpx
 
 from app.core.exceptions import (
+    ConflictError,
     ExternalServiceUnavailableError,
+    NotFoundError,
     PaymentRejectedError,
     ValidationDomainError,
 )
-from app.modules.payments.models import PaymentStatus
+from app.modules.payments.models import LocalSimulatedPaymentIntentModel, PaymentStatus
+from app.modules.payments.repository import (
+    PaymentWebhookRepository,
+    SqlAlchemyPaymentWebhookRepository,
+)
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.core.uow import UnitOfWork
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
 
 _TERMINAL_DEFINITIVE_REJECTION_HTTP_CODES = frozenset({400, 402})
 _RETRYABLE_UNCERTAIN_HTTP_CODES = frozenset({408, 409, 429})
@@ -715,13 +732,47 @@ class DeferredPaymentGateway:
         return []
 
 
-class LocalSimulatedPaymentGateway(DeferredPaymentGateway):
-    """Explicitly enabled local-only PaymentIntent adapter for APP_ENV='local' browser tests."""
+def _snapshot_from_sim_model(
+    model: LocalSimulatedPaymentIntentModel,
+) -> StripePaymentIntentSnapshot:
+    return StripePaymentIntentSnapshot(
+        payment_intent_id=model.payment_intent_id,
+        status=model.status,
+        amount_cents=model.amount_cents,
+        currency=model.currency.upper(),
+        client_secret=model.client_secret,
+        order_id_metadata=str(model.order_id),
+        amount_received_cents=model.amount_received_cents,
+        created_at=model.created_at,
+    )
 
-    def __init__(self, *, app_env: str) -> None:
+
+class LocalSimulatedPaymentGateway(DeferredPaymentGateway):
+    """DB-backed local-only PaymentIntent adapter for APP_ENV='local' browser/dev flows."""
+
+    def __init__(
+        self,
+        *,
+        app_env: str,
+        uow_factory: Callable[[], "UnitOfWork"] | None = None,
+        repo_factory: Callable[
+            ["AsyncSession"], PaymentWebhookRepository
+        ] = SqlAlchemyPaymentWebhookRepository,
+        now_fn: Callable[[], datetime] = _utc_now,
+    ) -> None:
         if app_env != "local":
             raise ValueError("LocalSimulatedPaymentGateway can only be used in APP_ENV='local'.")
         super().__init__(app_env=app_env)
+        self._uow_factory = uow_factory
+        self._repo_factory = repo_factory
+        self._now_fn = now_fn
+
+    def _require_uow_factory(self) -> Callable[[], "UnitOfWork"]:
+        if self._uow_factory is None:
+            raise RuntimeError(
+                "LocalSimulatedPaymentGateway requires uow_factory for durable simulated state."
+            )
+        return self._uow_factory
 
     def _require_non_prod_env(self, order_id: UUID | None = None) -> None:
         if self._app_env != "local":
@@ -744,63 +795,198 @@ class LocalSimulatedPaymentGateway(DeferredPaymentGateway):
     ) -> PaymentInitiationResult:
         _ = (order_number, amount_eur)
         self._require_non_prod_env(order_id)
+        normalized_currency = currency.upper()
+        if normalized_currency != "EUR":
+            raise ValidationDomainError(
+                f"Simulated payments only support EUR currency; got '{currency}'.",
+                code="PAYMENT_CURRENCY_MISMATCH",
+            )
+        if amount_cents < 0:
+            raise ValidationDomainError(
+                "Simulated payment amount must be non-negative.",
+                code="PAYMENT_AMOUNT_MISMATCH",
+            )
+
         suffix = idempotency_key.removeprefix("pi_create_")
         intent_id = f"pi_sim_{suffix}"
-        existing = self._intents.get(intent_id)
-        if existing is not None:
-            status_map = {
-                "succeeded": PaymentStatus.SUCCEEDED,
-                "canceled": PaymentStatus.CANCELLED,
-            }
-            return PaymentInitiationResult(
-                payment_intent_id=intent_id,
-                client_secret=existing.client_secret or f"{intent_id}_secret_sim",
-                payment_status=status_map.get(existing.status, PaymentStatus.REQUIRES_PAYMENT),
-            )
         secret = f"{intent_id}_secret_sim"
-        self._intents[intent_id] = StripePaymentIntentSnapshot(
-            payment_intent_id=intent_id,
-            status="requires_payment_method",
-            amount_cents=amount_cents,
-            currency=currency.upper(),
-            client_secret=secret,
-            order_id_metadata=str(order_id),
-        )
-        return PaymentInitiationResult(
-            payment_intent_id=intent_id,
-            client_secret=secret,
-            payment_status=PaymentStatus.REQUIRES_PAYMENT,
-        )
+        now = self._now_fn()
 
-    def simulate_payment_outcome(
+        uow_factory = self._require_uow_factory()
+        async with uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            await repo.try_insert_simulated_payment_intent(
+                LocalSimulatedPaymentIntentModel(
+                    id=uuid4(),
+                    payment_intent_id=intent_id,
+                    order_id=order_id,
+                    status="requires_payment_method",
+                    amount_cents=amount_cents,
+                    amount_received_cents=None,
+                    currency=normalized_currency,
+                    client_secret=secret,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            row = await repo.get_simulated_payment_intent(intent_id, for_update=True)
+            if row is None:
+                existing_for_order = await repo.get_simulated_payment_intent_by_order_id(
+                    order_id, for_update=True
+                )
+                if existing_for_order is not None:
+                    raise ConflictError(
+                        "Order is already bound to a different simulated PaymentIntent.",
+                        code="PAYMENT_VERIFICATION_MISMATCH",
+                    )
+                raise ExternalServiceUnavailableError(
+                    "Unable to persist local simulated PaymentIntent.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                    details=[{"order_id": str(order_id)}],
+                )
+            if (
+                row.order_id != order_id
+                or row.amount_cents != amount_cents
+                or row.currency.upper() != normalized_currency
+            ):
+                raise ConflictError(
+                    "Simulated PaymentIntent does not match order details.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+            result = PaymentInitiationResult(
+                payment_intent_id=row.payment_intent_id,
+                client_secret=row.client_secret,
+                payment_status=map_stripe_intent_status(row.status),
+            )
+            await uow.commit()
+            return result
+
+    async def retrieve_payment_intent(
         self,
+        *,
+        payment_intent_id: str,
+    ) -> StripePaymentIntentSnapshot | None:
+        self._require_non_prod_env()
+        uow_factory = self._require_uow_factory()
+        async with uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            row = await repo.get_simulated_payment_intent(payment_intent_id, for_update=False)
+            await uow.commit()
+            return _snapshot_from_sim_model(row) if row is not None else None
+
+    async def cancel_payment_intent(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripePaymentIntentSnapshot:
+        _ = idempotency_key
+        self._require_non_prod_env()
+        uow_factory = self._require_uow_factory()
+        async with uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            row = await repo.get_simulated_payment_intent(payment_intent_id, for_update=True)
+            if row is None:
+                raise ExternalServiceUnavailableError(
+                    "Simulated PaymentIntent does not exist.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            if row.status == "succeeded":
+                snap = _snapshot_from_sim_model(row)
+                await uow.commit()
+                return snap
+            if row.status != "canceled":
+                row.status = "canceled"
+                row.amount_received_cents = None
+                row.updated_at = self._now_fn()
+            snap = _snapshot_from_sim_model(row)
+            await uow.commit()
+            return snap
+
+    async def _simulate_payment_outcome_in_tx(
+        self,
+        repo: PaymentWebhookRepository,
         *,
         payment_intent_id: str,
         order_id: UUID,
         amount_cents: int,
         outcome: Literal["succeeded", "canceled"],
+        currency: str,
     ) -> StripePaymentIntentSnapshot:
-        """Transition a local simulated PaymentIntent to succeeded or canceled."""
         self._require_non_prod_env(order_id)
         if not payment_intent_id.startswith("pi_sim_"):
             raise ValidationDomainError(
                 "Only local simulated PaymentIntents can be simulated.",
                 code="INVALID_SIMULATED_PAYMENT_INTENT",
             )
-        existing = self._intents.get(payment_intent_id)
-        secret = (
-            existing.client_secret
-            if existing is not None and existing.client_secret
-            else f"{payment_intent_id}_secret_sim"
-        )
-        snapshot = StripePaymentIntentSnapshot(
-            payment_intent_id=payment_intent_id,
-            status=outcome,
-            amount_cents=amount_cents,
-            currency="EUR",
-            client_secret=secret,
-            order_id_metadata=str(order_id),
-            amount_received_cents=amount_cents if outcome == "succeeded" else None,
-        )
-        self._intents[payment_intent_id] = snapshot
-        return snapshot
+        if currency.upper() != "EUR":
+            raise ValidationDomainError(
+                f"Simulated payments only support EUR currency; got '{currency}'.",
+                code="PAYMENT_CURRENCY_MISMATCH",
+            )
+        row = await repo.get_simulated_payment_intent(payment_intent_id, for_update=True)
+        if row is None:
+            raise NotFoundError(
+                "Simulated PaymentIntent does not exist.",
+                code="SIMULATED_PAYMENT_INTENT_NOT_FOUND",
+            )
+        if (
+            row.order_id != order_id
+            or row.amount_cents != amount_cents
+            or row.currency.upper() != "EUR"
+        ):
+            raise ConflictError(
+                "Simulated PaymentIntent does not match order, amount, or EUR currency.",
+                code="PAYMENT_VERIFICATION_MISMATCH",
+            )
+        if row.status == outcome:
+            if outcome == "succeeded" and row.amount_received_cents != amount_cents:
+                raise ConflictError(
+                    "Simulated PaymentIntent received amount does not match expected amount.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+            return _snapshot_from_sim_model(row)
+        if row.status in ("succeeded", "canceled"):
+            raise ConflictError(
+                f"Simulated PaymentIntent in status '{row.status}' cannot transition to "
+                f"'{outcome}'.",
+                code="INVALID_PAYMENT_STATE",
+            )
+        row.status = outcome
+        row.amount_received_cents = amount_cents if outcome == "succeeded" else None
+        row.updated_at = self._now_fn()
+        return _snapshot_from_sim_model(row)
+
+    async def simulate_payment_outcome(
+        self,
+        *,
+        payment_intent_id: str,
+        order_id: UUID,
+        amount_cents: int,
+        outcome: Literal["succeeded", "canceled"],
+        currency: str = "EUR",
+        repo: PaymentWebhookRepository | None = None,
+    ) -> StripePaymentIntentSnapshot:
+        """Transition an existing local simulated PaymentIntent with DB locking and validation."""
+        if repo is not None:
+            return await self._simulate_payment_outcome_in_tx(
+                repo,
+                payment_intent_id=payment_intent_id,
+                order_id=order_id,
+                amount_cents=amount_cents,
+                outcome=outcome,
+                currency=currency,
+            )
+        uow_factory = self._require_uow_factory()
+        async with uow_factory() as uow:
+            tx_repo = self._repo_factory(uow.session)
+            snap = await self._simulate_payment_outcome_in_tx(
+                tx_repo,
+                payment_intent_id=payment_intent_id,
+                order_id=order_id,
+                amount_cents=amount_cents,
+                outcome=outcome,
+                currency=currency,
+            )
+            await uow.commit()
+            return snap
