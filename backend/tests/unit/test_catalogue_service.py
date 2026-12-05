@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import TracebackType
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,6 +11,7 @@ from app.modules.audit.models import AuditLogModel
 from app.modules.catalogue.models import CategoryModel, PricingUnit, ProductModel
 from app.modules.catalogue.schemas import (
     CategoryCreateRequest,
+    CategoryTreeNodeResponse,
     CategoryUpdateRequest,
     ProductCreateRequest,
     ProductListQuery,
@@ -21,6 +23,7 @@ from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.models import TaxCategoryModel
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import DetachedInstanceError
 
 
 class _FakeUoW:
@@ -438,3 +441,106 @@ async def test_product_sku_race_rolls_back_transaction_explicitly() -> None:
 
     assert exc.value.code == "PRODUCT_CONFLICT"
     assert uow_log[-1].rollback_count == 1
+
+
+@pytest.mark.unit
+async def test_list_category_tree_builds_dtos_before_uow_session_closes() -> None:
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    store = _InMemoryCatalogueStore()
+    dept = CategoryModel(
+        id=uuid4(),
+        parent_id=None,
+        name="Bakery",
+        slug="bakery",
+        image_url=None,
+        sort_order=1,
+        is_active=True,
+        created_at=now,
+    )
+    child = CategoryModel(
+        id=uuid4(),
+        parent_id=dept.id,
+        name="Artisan Bread",
+        slug="artisan-bread",
+        image_url=None,
+        sort_order=2,
+        is_active=True,
+        created_at=now,
+    )
+    inactive_child = CategoryModel(
+        id=uuid4(),
+        parent_id=dept.id,
+        name="Seasonal Pastries",
+        slug="seasonal-pastries",
+        image_url=None,
+        sort_order=3,
+        is_active=False,
+        created_at=now,
+    )
+    store.categories[dept.id] = dept
+    store.categories[child.id] = child
+    store.categories[inactive_child.id] = inactive_child
+
+    class _ClosingUoW(_FakeUoW):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = False
+            self.session = self
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            await super().__aexit__(exc_type, exc_val, exc_tb)
+            self.closed = True
+
+    class _DetachedGuardCategory:
+        """Proxy simulating SQLAlchemy rollback/close expiring and detaching ORM models."""
+
+        def __init__(self, category: CategoryModel, uow: _ClosingUoW) -> None:
+            self._category = category
+            self._uow = uow
+
+        def __getattr__(self, name: str) -> object:
+            if self._uow.closed:
+                raise DetachedInstanceError(
+                    f"Instance <CategoryModel> is not bound to a Session; "
+                    f"attribute refresh operation cannot proceed for '{name}'."
+                )
+            return getattr(self._category, name)
+
+    class _SessionGuardedRepo(_FakeCatalogueRepo):
+        def __init__(self, mem_store: _InMemoryCatalogueStore, uow: _ClosingUoW) -> None:
+            super().__init__(mem_store)
+            self._uow = uow
+
+        async def list_active_categories(self) -> list[CategoryModel]:
+            categories = await super().list_active_categories()
+            return [
+                cast(CategoryModel, _DetachedGuardCategory(cat, self._uow)) for cat in categories
+            ]
+
+    uow_log: list[_ClosingUoW] = []
+
+    def uow_factory() -> _ClosingUoW:
+        uow = _ClosingUoW()
+        uow_log.append(uow)
+        return uow
+
+    service = CatalogueService(
+        uow_factory=uow_factory,  # type: ignore[arg-type]
+        catalogue_repo_factory=lambda session: _SessionGuardedRepo(
+            store, cast(_ClosingUoW, session)
+        ),
+        audit_repo_factory=lambda _s: _FakeAuditRepo(store),
+        clock=lambda: now,
+    )
+
+    tree = await service.list_category_tree()
+    assert uow_log[-1].closed is True
+    assert len(tree) == 1
+    assert isinstance(tree[0], CategoryTreeNodeResponse)
+    assert tree[0].name == "Bakery"
+    assert [c.name for c in tree[0].children] == ["Artisan Bread"]
