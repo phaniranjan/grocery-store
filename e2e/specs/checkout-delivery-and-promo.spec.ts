@@ -35,6 +35,7 @@ test.describe("Delivery Checkout with Promo & Inline Address", () => {
     const simulatePayBtn = page.getByRole("button", { name: "Complete Simulated Payment" });
     await expect(simulatePayBtn).toBeVisible();
     await simulatePayBtn.click();
+    await expect(page.getByRole("heading", { name: "Order Confirmed" })).toBeVisible();
 
     await page.getByRole("link", { name: "View Order Details" }).click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]+$/);

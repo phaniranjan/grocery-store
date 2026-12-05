@@ -19,7 +19,7 @@ test.describe("Collection Checkout, Simulated Payment & Cancellation", () => {
       page.getByRole("heading", { name: SEED_PRODUCTS.gingerBeer.name, exact: true }),
     ).toBeVisible();
     await page.getByRole("link", { name: "Sign in to Checkout" }).click();
-    await expect(page).toHaveURL(/\/account\?next=%2Fcheckout/);
+    await expect(page).toHaveURL(/\/account\?next=(?:%2F|\/)checkout/);
 
     // 2. Register new customer account and verify guest cart merges to checkout
     await page.getByRole("button", { name: "Create Account" }).click();
@@ -50,6 +50,7 @@ test.describe("Collection Checkout, Simulated Payment & Cancellation", () => {
     expect(orderNumberHeading).toBeTruthy();
 
     await simulatePayBtn.click();
+    await expect(page.getByRole("heading", { name: "Order Confirmed" })).toBeVisible();
     await expect(page.getByText("Click & Collect Pickup Code")).toBeVisible();
 
     // 5. Verify /orders list and /orders/[orderId] detail, then self-cancel before cutoff
