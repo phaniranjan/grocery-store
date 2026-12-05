@@ -610,4 +610,113 @@ describe("OrderDetailWorkspace", () => {
       expect(screen.getByText("Picking")).toBeTruthy();
     });
   });
+
+  it("automatically disables cancellation when the slot cutoff passes while viewing the order", async () => {
+    const imminentCutoff = new Date(Date.now() + 90).toISOString();
+    const order = makeOrderDetail({
+      status: "CONFIRMED",
+      slot: {
+        id: SLOT_ID,
+        slot_type: "DELIVERY",
+        slot_date: "2026-12-06",
+        starts_at: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
+        ends_at: new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString(),
+        cutoff_at: imminentCutoff,
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/customer/auth/me") {
+        return Response.json(AUTHENTICATED_SESSION, { status: 200 });
+      }
+      if (url === "/api/cart") {
+        return Response.json({ items: [], subtotal_incl_vat: "0.00", total_incl_vat: "0.00" }, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return Response.json(order, { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOrderDetail();
+
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: /cancel order/i }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/cancellation cutoff.*has passed/i)).toBeTruthy();
+        const btn = screen.getByRole("button", { name: /cancel order/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(true);
+      },
+      { timeout: 2000 },
+    );
+  });
+
+  it("offers a Retry Payment Options control when /api/checkout/config fails for PENDING_PAYMENT orders", async () => {
+    const pendingOrder = makeOrderDetail({
+      status: "PENDING_PAYMENT",
+      payment: {
+        id: "pay-1",
+        stripe_payment_intent_id: "pi_local_sim_123",
+        currency: "EUR",
+        status: "REQUIRES_PAYMENT",
+        amount_authorized: "21.64",
+        amount_captured: "0.00",
+        amount_refunded: "0.00",
+        refunds: [],
+      },
+    });
+    const simConfig: CheckoutPaymentConfigResponse = {
+      payment_mode: "LOCAL_SIMULATED",
+      local_simulation_enabled: true,
+      stripe_publishable_key: null,
+    };
+    let configCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/customer/auth/me") {
+        return Response.json(AUTHENTICATED_SESSION, { status: 200 });
+      }
+      if (url === "/api/cart") {
+        return Response.json({ items: [], subtotal_incl_vat: "0.00", total_incl_vat: "0.00" }, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return Response.json(pendingOrder, { status: 200 });
+      }
+      if (url === "/api/checkout/config") {
+        configCalls += 1;
+        if (configCalls === 1) {
+          return Response.json(
+            { error: { code: "CONFIG_ERROR", message: "Payment config temporarily unavailable." } },
+            { status: 503 },
+          );
+        }
+        return Response.json(simConfig, { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOrderDetail();
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Payment config temporarily unavailable.",
+      );
+    });
+    expect(screen.getByRole("button", { name: /verify payment status/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /retry payment options/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /complete simulated payment/i })).toBeTruthy();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

@@ -54,7 +54,10 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
 
   const [paymentConfig, setPaymentConfig] = useState<CheckoutPaymentConfigResponse | null>(null);
   const [paymentConfigLoaded, setPaymentConfigLoaded] = useState(false);
+  const [paymentConfigLoading, setPaymentConfigLoading] = useState(false);
+  const [paymentConfigError, setPaymentConfigError] = useState<string | null>(null);
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [showCancelForm, setShowCancelForm] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
   const [isCancelling, setIsCancelling] = useState(false);
@@ -100,6 +103,7 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
         return;
       }
       setOrder(payload);
+      setNowMs(Date.now());
     } catch {
       if (requestId === orderRequestSeqRef.current) {
         setErrorMessage("Network error while loading order details.");
@@ -129,6 +133,47 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
     };
   }, [authStatus, loadOrder]);
 
+  const loadPaymentConfig = useCallback(async () => {
+    const requestId = ++configRequestSeqRef.current;
+    setPaymentConfigLoading(true);
+    setPaymentConfigError(null);
+
+    try {
+      const resp = await fetch("/api/checkout/config", { cache: "no-store" });
+      if (requestId !== configRequestSeqRef.current) {
+        return;
+      }
+      if (!resp.ok) {
+        setPaymentConfig(null);
+        setPaymentConfigError(
+          await readOrderBffErrorMessage(resp, "Unable to load payment options right now."),
+        );
+        setPaymentConfigLoaded(true);
+        return;
+      }
+
+      setPaymentConfig((await resp.json()) as CheckoutPaymentConfigResponse);
+      setPaymentConfigError(null);
+      setPaymentConfigLoaded(true);
+    } catch {
+      if (requestId === configRequestSeqRef.current) {
+        setPaymentConfig(null);
+        setPaymentConfigError("Network error while loading payment options.");
+        setPaymentConfigLoaded(true);
+      }
+    } finally {
+      if (requestId === configRequestSeqRef.current) {
+        setPaymentConfigLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      configRequestSeqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (authStatus !== "authenticated" || order?.status !== "PENDING_PAYMENT") {
       return;
@@ -137,33 +182,61 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
       return;
     }
 
-    const requestId = ++configRequestSeqRef.current;
-    void fetch("/api/checkout/config", { cache: "no-store" })
-      .then(async (resp) => {
-        if (requestId !== configRequestSeqRef.current) {
-          return;
-        }
-        if (resp.ok) {
-          setPaymentConfig((await resp.json()) as CheckoutPaymentConfigResponse);
-        } else {
-          setPaymentConfig(null);
-        }
-        setPaymentConfigLoaded(true);
-      })
-      .catch(() => {
-        if (requestId === configRequestSeqRef.current) {
-          setPaymentConfig(null);
-          setPaymentConfigLoaded(true);
-        }
-      });
+    void loadPaymentConfig();
+  }, [authStatus, loadPaymentConfig, order?.status, paymentConfigLoaded]);
+
+  useEffect(() => {
+    if (order?.status !== "CONFIRMED" || !order.slot?.cutoff_at) {
+      return;
+    }
+    const cutoffMs = Date.parse(order.slot.cutoff_at);
+    if (Number.isNaN(cutoffMs)) {
+      return;
+    }
+
+    const currentNow = Date.now();
+    if (currentNow >= cutoffMs) {
+      setNowMs((prev) => (prev >= cutoffMs ? prev : currentNow));
+      setShowCancelForm(false);
+      return;
+    }
+
+    const delayMs = Math.min(30_000, Math.max(25, cutoffMs - currentNow + 20));
+    const timerId = window.setTimeout(() => {
+      const tickedNow = Date.now();
+      setNowMs(tickedNow);
+      if (tickedNow >= cutoffMs) {
+        setShowCancelForm(false);
+      }
+    }, delayMs);
 
     return () => {
-      configRequestSeqRef.current += 1;
+      window.clearTimeout(timerId);
     };
-  }, [authStatus, order?.status, paymentConfigLoaded]);
+  }, [nowMs, order]);
+
+  function handleOpenCancelForm() {
+    const freshNow = Date.now();
+    setNowMs(freshNow);
+    if (order && !getCancellationState(order, freshNow).canCancel) {
+      setShowCancelForm(false);
+      setCancelError(null);
+      return;
+    }
+    setCancelError(null);
+    setShowCancelForm(true);
+  }
 
   async function handleCancelSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const freshNow = Date.now();
+    setNowMs(freshNow);
+    if (order && !getCancellationState(order, freshNow).canCancel) {
+      setShowCancelForm(false);
+      setCancelError(null);
+      return;
+    }
+
     setCancelError(null);
     setIsCancelling(true);
 
@@ -299,7 +372,7 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
     return null;
   }
 
-  const cancellation = getCancellationState(order);
+  const cancellation = getCancellationState(order, nowMs);
   const hasDiscount = hasPositiveDecimal(order.discount_amount);
   const hasDeposit = hasPositiveDecimal(order.deposit_total);
 
@@ -332,7 +405,12 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
           type="button"
           variant="secondary"
           disabled={isLoading}
-          onClick={() => void loadOrder()}
+          onClick={() => {
+            void loadOrder();
+            if (order.status === "PENDING_PAYMENT" && paymentConfigError) {
+              void loadPaymentConfig();
+            }
+          }}
         >
           {isLoading ? "Refreshing..." : "Refresh Order"}
         </Button>
@@ -348,26 +426,45 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
       ) : null}
 
       {order.status === "PENDING_PAYMENT" ? (
-        paymentConfigLoaded ? (
-          <OrderPaymentPanel
-            orderId={order.id}
-            orderNumber={order.order_number}
-            totalAmount={order.total_amount}
-            paymentConfig={paymentConfig}
-            paymentStatus={order.payment?.status ?? "REQUIRES_PAYMENT"}
-            orderStatus={order.status}
-            onOrderConverged={(updated) => {
-              setOrder(updated);
-              setErrorMessage(null);
-            }}
-          />
-        ) : (
-          <Card className="p-5 sm:p-6">
-            <p className="text-sm font-medium text-stone-600">
-              Checking payment verification options...
-            </p>
-          </Card>
-        )
+        <div className="space-y-3">
+          {paymentConfigError ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+              <p role="alert" className="font-medium">
+                {paymentConfigError} You can verify payment status below or retry loading payment
+                options.
+              </p>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={paymentConfigLoading}
+                onClick={() => void loadPaymentConfig()}
+              >
+                {paymentConfigLoading ? "Retrying..." : "Retry Payment Options"}
+              </Button>
+            </div>
+          ) : null}
+
+          {paymentConfigLoaded ? (
+            <OrderPaymentPanel
+              orderId={order.id}
+              orderNumber={order.order_number}
+              totalAmount={order.total_amount}
+              paymentConfig={paymentConfig}
+              paymentStatus={order.payment?.status ?? "REQUIRES_PAYMENT"}
+              orderStatus={order.status}
+              onOrderConverged={(updated) => {
+                setOrder(updated);
+                setErrorMessage(null);
+              }}
+            />
+          ) : (
+            <Card className="p-5 sm:p-6">
+              <p className="text-sm font-medium text-stone-600">
+                Checking payment verification options...
+              </p>
+            </Card>
+          )}
+        </div>
       ) : null}
 
       <div className="grid gap-6 lg:grid-cols-3">
@@ -713,10 +810,7 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
                     <Button
                       type="button"
                       variant="secondary"
-                      onClick={() => {
-                        setCancelError(null);
-                        setShowCancelForm(true);
-                      }}
+                      onClick={handleOpenCancelForm}
                     >
                       Cancel Order
                     </Button>
