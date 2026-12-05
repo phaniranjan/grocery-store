@@ -2169,7 +2169,7 @@ async def test_postgres_payment_session_reservation_coverage_and_races(
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "UPDATE stock_reservations SET quantity = 1.000 "
+                    "UPDATE stock_reservations SET qty = 1.000 "
                     "WHERE order_id = :oid AND product_id = :pa"
                 ),
                 {"oid": UUID(o1), "pa": prod_a_id},
@@ -2182,7 +2182,7 @@ async def test_postgres_payment_session_reservation_coverage_and_races(
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "UPDATE stock_reservations SET quantity = 2.000 "
+                    "UPDATE stock_reservations SET qty = 2.000 "
                     "WHERE order_id = :oid AND product_id = :pa"
                 ),
                 {"oid": UUID(o1), "pa": prod_a_id},

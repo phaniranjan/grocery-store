@@ -1650,10 +1650,10 @@ async def test_get_customer_order_payment_session_validates_complete_active_rese
     assert {r.product_id for r in order_res} == {prod_a_id, prod_b_id}
 
     # 1. Partial quantity reservation -> rejected
-    orig_qty_a = next(r.quantity for r in order_res if r.product_id == prod_a_id)
+    orig_qty_a = next(r.qty for r in order_res if r.product_id == prod_a_id)
     for r in order_res:
         if r.product_id == prod_a_id:
-            r.quantity = orig_qty_a - Decimal("1.000")
+            r.qty = orig_qty_a - Decimal("1.000")
     with pytest.raises(ConflictError) as partial_exc:
         await payment_svc.get_customer_order_payment_session(
             user_id=user_id,
@@ -1662,7 +1662,7 @@ async def test_get_customer_order_payment_session_validates_complete_active_rese
     assert partial_exc.value.code == "RESERVATION_NOT_ACTIVE"
     for r in order_res:
         if r.product_id == prod_a_id:
-            r.quantity = orig_qty_a
+            r.qty = orig_qty_a
 
     # 2. Mixed active and expired reservations -> rejected
     for r in order_res:

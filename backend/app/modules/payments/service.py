@@ -146,7 +146,7 @@ def _validate_order_reservations_active(
                 "Order stock reservations are no longer active.",
                 code="RESERVATION_NOT_ACTIVE",
             )
-        qty = Decimal(res.quantity).quantize(_QTY_SCALE)
+        qty = Decimal(res.qty).quantize(_QTY_SCALE)
         if res.product_id in required_by_product and qty > _ZERO_QTY:
             reserved_by_product[res.product_id] = (
                 reserved_by_product.get(res.product_id, _ZERO_QTY) + qty
