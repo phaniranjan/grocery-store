@@ -124,21 +124,21 @@ class CatalogueService:
         async with self._uow_factory() as uow:
             repo = self._catalogue_repo_factory(uow.session)
             categories = await repo.list_active_categories()
+            # Materialize DTOs before UoW exit closes/rolls back the session and expires ORM rows.
+            category_dtos = [CategoryResponse.model_validate(cat) for cat in categories]
 
         roots: list[CategoryTreeNodeResponse] = []
         children_by_parent: dict[UUID, list[CategoryResponse]] = {}
-        for cat in categories:
-            if cat.parent_id is None:
+        for category in category_dtos:
+            if category.parent_id is None:
                 roots.append(
                     CategoryTreeNodeResponse(
-                        **CategoryResponse.model_validate(cat).model_dump(),
+                        **category.model_dump(),
                         children=[],
                     )
                 )
             else:
-                children_by_parent.setdefault(cat.parent_id, []).append(
-                    CategoryResponse.model_validate(cat)
-                )
+                children_by_parent.setdefault(category.parent_id, []).append(category)
 
         for root in roots:
             root.children = children_by_parent.get(root.id, [])

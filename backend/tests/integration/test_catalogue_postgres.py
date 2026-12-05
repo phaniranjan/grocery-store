@@ -112,6 +112,16 @@ async def test_categories_and_catalogue_postgres_search_hierarchy_and_constraint
         )
         assert dup_cat.status_code == 409
 
+        # Public category tree endpoint serializes 2-level hierarchy cleanly after UoW exit
+        tree_resp = await client.get("/api/v1/categories")
+        assert tree_resp.status_code == 200
+        tree_payload = tree_resp.json()
+        assert len(tree_payload) == 1
+        assert tree_payload[0]["id"] == dept_id
+        assert tree_payload[0]["name"] == "Dairy & Chilled"
+        assert [child["id"] for child in tree_payload[0]["children"]] == [butter_cat_id]
+        assert [child["name"] for child in tree_payload[0]["children"]] == ["Butter & Spreads"]
+
         # Create products + 1:1 inventory rows
         p1 = await client.post(
             "/api/v1/admin/products",
