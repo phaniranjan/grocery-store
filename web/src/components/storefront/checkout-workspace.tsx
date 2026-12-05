@@ -160,18 +160,30 @@ export function CheckoutWorkspace() {
       });
   }, [cartCtx, isAuthenticated, returnOrderId]);
 
+  const hasCartItems = Boolean(cart && cart.items.length > 0);
+  const cartSubtotalInclVat = cart?.subtotal_incl_vat ?? "";
+  const deliveryAddressMissing =
+    fulfilmentType === "DELIVERY" && !addressesLoading && !selectedAddress;
+  const slotQueryReady =
+    isAuthenticated &&
+    hasCartItems &&
+    (fulfilmentType === "COLLECTION" || (!addressesLoading && Boolean(selectedAddress)));
+  const slotQueryEircode = fulfilmentType === "DELIVERY" ? selectedAddress?.eircode ?? "" : "";
+
   const loadSlotsAndQuote = useCallback(async () => {
-    if (!isAuthenticated || !cart || cart.items.length === 0) {
+    if (!isAuthenticated || !hasCartItems) {
       return;
     }
-    if (fulfilmentType === "DELIVERY" && addressesLoading) {
-      return;
-    }
-    if (fulfilmentType === "DELIVERY" && !selectedAddress) {
+    if (deliveryAddressMissing) {
+      slotsRequestSeqRef.current += 1;
       setSlots([]);
       setQuote(null);
       setSlotsError(null);
+      setSlotsLoading(false);
       setSelectedSlotId("");
+      return;
+    }
+    if (!slotQueryReady) {
       return;
     }
 
@@ -185,10 +197,10 @@ export function CheckoutWorkspace() {
         type: fulfilmentType,
         from,
         to,
-        merchandise_subtotal_incl_vat: cart.subtotal_incl_vat,
+        merchandise_subtotal_incl_vat: cartSubtotalInclVat,
       });
-      if (fulfilmentType === "DELIVERY" && selectedAddress?.eircode) {
-        params.set("eircode", selectedAddress.eircode);
+      if (fulfilmentType === "DELIVERY" && slotQueryEircode) {
+        params.set("eircode", slotQueryEircode);
       }
 
       const resp = await fetch(`/api/slots?${params.toString()}`, {
@@ -199,13 +211,23 @@ export function CheckoutWorkspace() {
         return;
       }
       if (!resp.ok) {
-        setSlotsError(await readBffErrorMessage(resp, "Unable to load time slots right now."));
+        const errorMsg = await readBffErrorMessage(
+          resp,
+          "Unable to load time slots right now.",
+        );
+        if (requestId !== slotsRequestSeqRef.current) {
+          return;
+        }
+        setSlotsError(errorMsg);
         setSlots([]);
         setQuote(null);
         return;
       }
 
       const data = (await resp.json()) as PublicSlotListResponse;
+      if (requestId !== slotsRequestSeqRef.current) {
+        return;
+      }
       setSlots(data.items);
       setQuote(data.quote ?? null);
       setSelectedSlotId((currentId) => {
@@ -223,10 +245,21 @@ export function CheckoutWorkspace() {
         setSlotsLoading(false);
       }
     }
-  }, [addressesLoading, cart, fulfilmentType, isAuthenticated, selectedAddress]);
+  }, [
+    cartSubtotalInclVat,
+    deliveryAddressMissing,
+    fulfilmentType,
+    hasCartItems,
+    isAuthenticated,
+    slotQueryEircode,
+    slotQueryReady,
+  ]);
 
   useEffect(() => {
     void loadSlotsAndQuote();
+    return () => {
+      slotsRequestSeqRef.current += 1;
+    };
   }, [loadSlotsAndQuote]);
 
   const canFetchPreview = Boolean(
