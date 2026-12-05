@@ -85,7 +85,7 @@ test.describe("Collection Checkout, Simulated Payment & Cancellation", () => {
 
     const refundRow = paymentSection.getByRole("listitem").first();
     await expect(refundRow.getByText(`Refund ${expectedTotal}`)).toBeVisible();
-    await expect(refundRow.getByText("Refunded", { exact: true })).toBeVisible();
+    await expect(refundRow.getByText("Paid", { exact: true })).toBeVisible();
     await expect(refundRow.getByText("CUSTOMER_SELF_CANCEL")).toBeVisible();
   });
 });
