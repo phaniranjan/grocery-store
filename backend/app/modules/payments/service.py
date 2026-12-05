@@ -743,7 +743,8 @@ class PaymentLifecycleService:
         pi_status = snapshot.status.strip().lower()
         if pi_status in ("succeeded", "processing"):
             raise ConflictError(
-                "Payment is already processing or completed; verify payment status to update your order.",
+                "Payment is already processing or completed; "
+                "verify payment status to update your order.",
                 code="PAYMENT_STATUS_CONVERGE_REQUIRED",
             )
         if (

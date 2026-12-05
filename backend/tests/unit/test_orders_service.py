@@ -1078,9 +1078,7 @@ async def test_orders_execute_refund_classifies_pending_failed_and_amount_mismat
     )
     svc, _ = _build_service(state, gw)
 
-    cancelled = await svc.cancel_customer_order(
-        user_id, order_id, CustomerOrderCancelRequest()
-    )
+    cancelled = await svc.cancel_customer_order(user_id, order_id, CustomerOrderCancelRequest())
 
     assert cancelled.payment is not None
     assert cancelled.payment.amount_refunded == Decimal("0.00")
@@ -1094,14 +1092,8 @@ async def test_orders_execute_refund_classifies_pending_failed_and_amount_mismat
     if amount_delta_cents != 0:
         assert refund_row.stripe_refund_id is None
 
-    assert any(
-        a.action == f"{expected_audit_prefix}CUSTOMER_SELF_CANCEL"
-        for a in state.audit_logs
-    )
-    assert not any(
-        job.payload.get("event") == "ORDER_CANCELLED"
-        for job in state.outbox_jobs
-    )
+    assert any(a.action == f"{expected_audit_prefix}CUSTOMER_SELF_CANCEL" for a in state.audit_logs)
+    assert not any(job.payload.get("event") == "ORDER_CANCELLED" for job in state.outbox_jobs)
 
 
 @pytest.mark.unit
@@ -1149,9 +1141,8 @@ async def test_picking_adjustment_refund_outbox_email_renders_clean_template() -
         actor_role="PICKER_STAFF",
     )
 
-    adjustment_jobs = [
-        job for job in state.outbox_jobs if job.dedupe_key == f"picking_adjustment_refund:{order_id}"
-    ]
+    expected_dedupe_key = f"picking_adjustment_refund:{order_id}"
+    adjustment_jobs = [job for job in state.outbox_jobs if job.dedupe_key == expected_dedupe_key]
     assert len(adjustment_jobs) == 1
     rendered = render_outbox_email(adjustment_jobs[0].payload)
     assert "Store notification" not in rendered.subject

@@ -701,15 +701,12 @@ describe("checkout and orders BFF handlers", () => {
     expect(badIdResp.status).toBe(400);
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const cookieVal = sealSessionCookie(
-      {
-        at: "cust-at-pay-session-secret",
-        rt: "cust-rt-pay-session-secret",
-        exp: nowSec + 300,
-        rexp: nowSec + DEFAULT_REFRESH_TTL_SECONDS,
-      },
-      { nowSeconds: nowSec },
-    );
+    const cookieVal = sealSessionCookie({
+      at: "cust-at-pay-session-secret",
+      rt: "cust-rt-pay-session-secret",
+      exp: nowSec + 300,
+      rexp: nowSec + DEFAULT_REFRESH_TTL_SECONDS,
+    });
 
     const fetchMock = vi
       .fn()
