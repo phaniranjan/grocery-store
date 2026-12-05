@@ -1,6 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { expect, type APIRequestContext, type APIResponse } from "@playwright/test";
 import { resolveBackendPython, resolveDatabaseUrl } from "./env";
 import { E2E_API_ORIGIN } from "./test-data";
@@ -103,11 +106,11 @@ export async function startMockSesServer(): Promise<MockSesServerHandle> {
   };
 }
 
-export function runOutboxWorkerOnce(sesEndpointUrl: string): void {
+export async function runOutboxWorkerOnce(sesEndpointUrl: string): Promise<void> {
   const backendDir = path.resolve(__dirname, "../../backend");
-  execFileSync(resolveBackendPython(), ["-m", "app.worker", "--once"], {
+  await execFileAsync(resolveBackendPython(), ["-m", "app.worker", "--once"], {
     cwd: backendDir,
-    stdio: "pipe",
+    timeout: 30_000,
     env: {
       ...process.env,
       APP_ENV: "local",

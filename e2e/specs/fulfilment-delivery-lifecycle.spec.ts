@@ -279,7 +279,7 @@ test.describe("3D.3: Fulfilment Lifecycle — Picking, Partial, Substitutions, O
     // 8. Execute outbox worker against Mock SES and verify all 7 customer emails were delivered cleanly
     const ses = await startMockSesServer();
     try {
-      runOutboxWorkerOnce(ses.endpointUrl);
+      await runOutboxWorkerOnce(ses.endpointUrl);
 
       const finalDb = inspectCustomerDbState(authenticatedCustomer.email);
       const deliveredOrder = onlyItem(finalDb.orders, "delivered order");

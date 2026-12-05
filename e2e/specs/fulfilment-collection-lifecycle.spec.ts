@@ -143,7 +143,7 @@ test.describe("3D.3: Fulfilment Lifecycle — Click & Collect Staging, Handover 
     // 6. Flush outbox worker via Mock SES and verify READY & COLLECTED emails
     const ses = await startMockSesServer();
     try {
-      runOutboxWorkerOnce(ses.endpointUrl);
+      await runOutboxWorkerOnce(ses.endpointUrl);
 
       const finalDb = inspectCustomerDbState(authenticatedCustomer.email);
       const collectedOrder = onlyItem(finalDb.orders, "collected order");
