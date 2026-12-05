@@ -175,7 +175,7 @@ const DELIVERY_SLOTS_D02: PublicSlotListResponse = {
   ],
   total: 2,
   quote: {
-    fulfilment_type: "DELIVERY",
+    slot_type: "DELIVERY",
     serviceable: true,
     reason_code: null,
     message: null,
@@ -208,7 +208,7 @@ const COLLECTION_SLOTS: PublicSlotListResponse = {
   ],
   total: 1,
   quote: {
-    fulfilment_type: "COLLECTION",
+    slot_type: "COLLECTION",
     serviceable: true,
     reason_code: null,
     message: null,
