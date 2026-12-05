@@ -19,7 +19,7 @@ vi.mock("next/navigation", () => ({
 import { SiteHeader } from "@/components/layout/site-header";
 import { StorefrontCartProvider } from "@/components/storefront/cart-provider";
 import { CartWorkspace } from "@/components/storefront/cart-workspace";
-import { CustomerAuthCard } from "@/components/storefront/customer-auth-card";
+import { CustomerAuthCard, resolveSafeNextPath } from "@/components/storefront/customer-auth-card";
 import { clearGuestCartEntries, writeGuestCartEntries } from "@/lib/cart/guest-cart";
 import type { CartResponse } from "@/lib/cart/types";
 import type { StorefrontProduct } from "@/lib/catalogue/types";
@@ -677,5 +677,68 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
     expect(postedPayloads[2]?.is_default).toBe(true);
     expect(screen.getAllByText("Default")).toHaveLength(1);
     expect(screen.getByLabelText(/set as default delivery address/i)).not.toBeChecked();
+  });
+
+  it("sanitizes control characters and unsafe destinations in next redirect path", () => {
+    expect(resolveSafeNextPath("/orders/123?tab=items")).toBe("/orders/123?tab=items");
+    expect(resolveSafeNextPath("/\t/evil.com")).toBe("/cart");
+    expect(resolveSafeNextPath("/\n/evil.com")).toBe("/cart");
+    expect(resolveSafeNextPath("//evil.com")).toBe("/cart");
+    expect(resolveSafeNextPath("/\\evil.com")).toBe("/cart");
+    expect(resolveSafeNextPath("https://evil.com")).toBe("/cart");
+    expect(resolveSafeNextPath(null)).toBe("/cart");
+  });
+
+  it("resets Account hub to guest sign-in form when a profile or address BFF request returns 401", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: BASE_PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(BASE_CART);
+      }
+      if (url.endsWith("/api/customer/profile") && init?.method === "PATCH") {
+        return makeJsonResponse(
+          { error: { code: "SESSION_EXPIRED", message: "Your session has expired." } },
+          401,
+        );
+      }
+      if (url.endsWith("/api/customer/profile")) {
+        return makeJsonResponse(BASE_PROFILE);
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([]);
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CustomerAuthCard />
+      </StorefrontCartProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /save profile/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /save profile/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /sign in & sync cart/i })).toBeInTheDocument();
+    });
   });
 });

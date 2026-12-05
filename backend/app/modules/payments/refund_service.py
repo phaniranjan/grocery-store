@@ -261,6 +261,16 @@ class AdminRefundService:
                                     code="REFUND_REJECTED",
                                 )
 
+                            if target.locked_by is not None and target.locked_by.startswith(
+                                "quarantine:"
+                            ):
+                                await uow.rollback()
+                                raise ConflictError(
+                                    "Stripe refund amount did not match requested amount; "
+                                    "refund preserved pending for reconciliation.",
+                                    code="REFUND_AMOUNT_MISMATCH",
+                                )
+
                             lease_free = target.lease_expires_at is None or (
                                 target.lease_expires_at <= now
                             )
@@ -493,7 +503,7 @@ class AdminRefundService:
 
             if classification == "AMOUNT_MISMATCH":
                 if target_refund.status == RefundStatus.PENDING.value:
-                    target_refund.locked_by = None
+                    target_refund.locked_by = "quarantine:amount_mismatch"
                     target_refund.lease_expires_at = None
                     if order is not None:
                         await repo.add_audit_log(

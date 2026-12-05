@@ -7,7 +7,7 @@ export default function StorefrontHomePage() {
     <div className="mx-auto max-w-6xl space-y-12 px-4 py-10 sm:px-6 sm:py-14">
       <section className="grid gap-8 lg:grid-cols-[1.15fr_0.85fr] lg:items-center">
         <div className="space-y-6">
-          <Badge tone="brand">Storefront Preview · Ireland</Badge>
+          <Badge tone="brand">Online Grocery · Ireland</Badge>
 
           <div className="space-y-4">
             <h1 className="text-4xl font-bold tracking-tight text-stone-900 sm:text-5xl">
@@ -45,9 +45,9 @@ export default function StorefrontHomePage() {
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <span className="text-sm font-semibold text-stone-900">
-                Storefront Preview
+                Daily Aisles
               </span>
-              <Badge tone="neutral">Shell Only</Badge>
+              <Badge tone="brand">Live Catalogue</Badge>
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
@@ -79,7 +79,7 @@ export default function StorefrontHomePage() {
                   Fresh vegetables
                 </p>
                 <p className="mt-1 text-xs text-stone-600">
-                  Seasonal produce section awaiting live backend catalogue sync.
+                  Seasonal produce with transparent EUR unit and weight pricing.
                 </p>
               </div>
 
@@ -120,8 +120,7 @@ export default function StorefrontHomePage() {
             </div>
 
             <p className="text-xs text-stone-600">
-              Illustrative layout — actual catalogue data will come from the
-              backend.
+              Browse live stock, EUR VAT and Re-turn DRS deposits in the catalogue.
             </p>
           </div>
         </Card>
@@ -134,8 +133,8 @@ export default function StorefrontHomePage() {
             Local Irish delivery slots
           </h2>
           <p className="mt-2 text-sm text-stone-700">
-            Customers manage validated Eircode delivery addresses and reserve
-            dedicated time windows once slot booking endpoints go live in Week 3.
+            Save Eircode-validated Irish delivery addresses and book dedicated
+            two-hour fulfilment windows at checkout.
           </p>
         </Card>
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useOptionalStorefrontCart } from "@/components/storefront/cart-provider";
 import { formatEur } from "@/components/storefront/catalogue-helpers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -49,6 +50,7 @@ export function OrderPaymentPanel({
   reservationExpiresAt,
   onOrderConverged,
 }: OrderPaymentPanelProps) {
+  const cartCtx = useOptionalStorefrontCart();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stripeRef = useRef<StripeJsInstance | null>(null);
   const elementsRef = useRef<StripeElementsInstance | null>(null);
@@ -120,6 +122,11 @@ export function OrderPaymentPanel({
       const resp = await fetch(`/api/orders/${orderId}/sync-payment`, {
         method: "POST",
       });
+      if (resp.status === 401) {
+        void cartCtx?.markSessionExpired();
+        setPaymentError("Your session has expired. Please sign in again.");
+        return;
+      }
       if (!resp.ok) {
         setPaymentError(
           await readErrorMessage(resp, "Unable to verify payment status right now."),
@@ -172,6 +179,11 @@ export function OrderPaymentPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ outcome }),
       });
+      if (resp.status === 401) {
+        void cartCtx?.markSessionExpired();
+        setPaymentError("Your session has expired. Please sign in again.");
+        return;
+      }
       if (!resp.ok) {
         setPaymentError(
           await readErrorMessage(resp, "Unable to run local payment simulation right now."),

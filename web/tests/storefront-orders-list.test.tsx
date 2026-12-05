@@ -7,6 +7,7 @@ import {
   DEFAULT_ORDERS_PAGE_SIZE,
   formatOrderQuantity,
   formatOrderStatusLabel,
+  formatSubstitutionPrefLabel,
   getCancellationState,
 } from "@/lib/orders/helpers";
 import type { OrderListResponse, OrderSummaryResponse } from "@/lib/orders/types";
@@ -87,6 +88,8 @@ describe("order helpers", () => {
     expect(formatOrderStatusLabel("READY_FOR_COLLECTION")).toBe("Ready for Collection");
     expect(formatOrderQuantity("2.000", "UNIT")).toBe("2");
     expect(formatOrderQuantity("1.250", "KG")).toBe("1.25 kg");
+    expect(formatSubstitutionPrefLabel("REFUND")).toBe("Refund if unavailable");
+    expect(formatSubstitutionPrefLabel("ALLOW_SIMILAR")).toBe("Allow similar item");
 
     const beforeCutoff = Date.parse("2026-12-06T06:59:00Z");
     const atCutoff = Date.parse("2026-12-06T07:00:00Z");

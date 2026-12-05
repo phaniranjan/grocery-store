@@ -66,6 +66,7 @@ from app.modules.orders.state_machine import (
 )
 from app.modules.payments.models import PaymentStatus, RefundModel, RefundStatus
 from app.modules.payments.transitions import (
+    classify_stripe_refund_result,
     compute_committed_refunds,
     recompute_payment_refund_totals,
 )
@@ -978,7 +979,7 @@ class OrdersService:
                 reason="PICKING_ADJUSTMENT",
                 actor_user_id=actor_user_id,
                 now=now,
-                email_event="PICKING_ADJUSTMENT_REFUND",
+                email_event="ORDER_ADJUSTMENT_REFUND",
                 email_dedupe_key=f"picking_adjustment_refund:{order.id}",
             )
 
@@ -1121,6 +1122,10 @@ class OrdersService:
                 await release_uow.commit()
             return
 
+        classification = classify_stripe_refund_result(
+            stripe_result,
+            expected_amount_eur=task.amount_eur,
+        )
         now = self._now_fn()
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
@@ -1130,54 +1135,131 @@ class OrdersService:
 
             target_refund = next((r for r in refunds if r.id == task.refund_id), None)
             if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
-                target_refund.stripe_refund_id = stripe_result.stripe_refund_id
-                target_refund.status = RefundStatus.SUCCEEDED.value
                 target_refund.locked_by = None
                 target_refund.lease_expires_at = None
 
-                if payment is not None:
-                    recompute_payment_refund_totals(payment, refunds, now=now)
+                if classification == "FAILED":
+                    if stripe_result.stripe_refund_id:
+                        target_refund.stripe_refund_id = stripe_result.stripe_refund_id
+                    target_refund.status = RefundStatus.FAILED.value
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=actor_user_id,
+                                actor_role=actor_role,
+                                action=f"REFUND_FAILED_{task.reason}",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state={"refund_status": RefundStatus.PENDING.value},
+                                after_state={
+                                    "refund_id": str(task.refund_id),
+                                    "refund_status": RefundStatus.FAILED.value,
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                    "provider_status": stripe_result.status,
+                                },
+                                ip_address=ip_address,
+                                request_id=request_id,
+                                created_at=now,
+                            )
+                        )
+                elif classification == "AMOUNT_MISMATCH":
+                    target_refund.locked_by = "quarantine:amount_mismatch"
+                    target_refund.lease_expires_at = None
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=actor_user_id,
+                                actor_role=actor_role,
+                                action=f"REFUND_AMOUNT_MISMATCH_{task.reason}",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state={
+                                    "expected_amount_cents": to_stripe_cents(task.amount_eur),
+                                },
+                                after_state={
+                                    "refund_id": str(task.refund_id),
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                    "returned_amount_cents": stripe_result.amount_cents,
+                                    "provider_status": stripe_result.status,
+                                },
+                                ip_address=ip_address,
+                                request_id=request_id,
+                                created_at=now,
+                            )
+                        )
+                elif classification == "PENDING":
+                    if stripe_result.stripe_refund_id:
+                        target_refund.stripe_refund_id = stripe_result.stripe_refund_id
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=actor_user_id,
+                                actor_role=actor_role,
+                                action=f"REFUND_PENDING_{task.reason}",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state={"refund_status": RefundStatus.PENDING.value},
+                                after_state={
+                                    "refund_id": str(task.refund_id),
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                    "provider_status": stripe_result.status,
+                                    "amount": f"{task.amount_eur:.2f}",
+                                },
+                                ip_address=ip_address,
+                                request_id=request_id,
+                                created_at=now,
+                            )
+                        )
+                else:
+                    target_refund.stripe_refund_id = stripe_result.stripe_refund_id
+                    target_refund.status = RefundStatus.SUCCEEDED.value
 
-                if order is not None:
-                    await repo.add_audit_log(
-                        AuditLogModel(
-                            id=uuid4(),
-                            actor_user_id=actor_user_id,
-                            actor_role=actor_role,
-                            action=f"REFUND_SUCCEEDED_{task.reason}",
-                            entity_type="order",
-                            entity_id=order.id,
-                            before_state=None,
-                            after_state={
-                                "refund_id": str(task.refund_id),
-                                "stripe_refund_id": stripe_result.stripe_refund_id,
-                                "amount": f"{task.amount_eur:.2f}",
-                            },
-                            ip_address=ip_address,
-                            request_id=request_id,
-                            created_at=now,
+                    if payment is not None:
+                        recompute_payment_refund_totals(payment, refunds, now=now)
+
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=actor_user_id,
+                                actor_role=actor_role,
+                                action=f"REFUND_SUCCEEDED_{task.reason}",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state=None,
+                                after_state={
+                                    "refund_id": str(task.refund_id),
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                    "amount": f"{task.amount_eur:.2f}",
+                                },
+                                ip_address=ip_address,
+                                request_id=request_id,
+                                created_at=now,
+                            )
                         )
-                    )
-                    await repo.enqueue_outbox_job_idempotent(
-                        OutboxJobModel(
-                            id=uuid4(),
-                            job_type="SEND_EMAIL",
-                            dedupe_key=task.email_dedupe_key,
-                            payload={
-                                "event": task.email_event,
-                                "order_id": str(order.id),
-                                "order_number": order.order_number,
-                                "customer_id": str(order.customer_id),
-                                "refund_amount": f"{task.amount_eur:.2f}",
-                                "stripe_refund_id": stripe_result.stripe_refund_id,
-                            },
-                            next_retry_at=now,
-                            status="PENDING",
-                            attempts=0,
-                            max_attempts=5,
-                            created_at=now,
+                        await repo.enqueue_outbox_job_idempotent(
+                            OutboxJobModel(
+                                id=uuid4(),
+                                job_type="SEND_EMAIL",
+                                dedupe_key=task.email_dedupe_key,
+                                payload={
+                                    "event": task.email_event,
+                                    "order_id": str(order.id),
+                                    "order_number": order.order_number,
+                                    "customer_id": str(order.customer_id),
+                                    "refund_amount": f"{task.amount_eur:.2f}",
+                                    "stripe_refund_id": stripe_result.stripe_refund_id,
+                                },
+                                next_retry_at=now,
+                                status="PENDING",
+                                attempts=0,
+                                max_attempts=5,
+                                created_at=now,
+                            )
                         )
-                    )
             await uow.commit()
 
     async def _mark_refund_failed(

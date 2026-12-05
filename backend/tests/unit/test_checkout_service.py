@@ -349,6 +349,14 @@ class _MemoryCheckoutRepo:
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None:
         self._state.order_items.extend(items)
 
+    async def list_order_items(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[OrderItemModel]:
+        _ = for_update
+        items = [i for i in self._state.order_items if i.order_id == order_id]
+        items.sort(key=lambda i: i.id)
+        return items
+
     async def add_order_status_history(self, entry: OrderStatusHistoryModel) -> None:
         self._state.status_history.append(entry)
 
@@ -475,6 +483,8 @@ class _MemoryCheckoutRepo:
         for refund in self._state.refunds:
             if refund.status != "PENDING" or refund.created_at > stale_before:
                 continue
+            if refund.locked_by is not None and refund.locked_by.startswith("quarantine:"):
+                continue
             payment = self._state.payments.get(refund.order_id)
             if payment is None:
                 continue
@@ -501,10 +511,12 @@ class _MemoryCheckoutRepo:
         lease_owner: str,
         lease_expires_at: datetime,
         limit: int,
-    ) -> list[tuple[UUID, UUID, str, Decimal, str]]:
+    ) -> list[tuple[UUID, UUID, str, Decimal, str, str | None]]:
         candidates: list[tuple[datetime, RefundModel, str]] = []
         for refund in self._state.refunds:
             if refund.status != "PENDING" or refund.created_at > stale_before:
+                continue
+            if refund.locked_by is not None and refund.locked_by.startswith("quarantine:"):
                 continue
             if refund.lease_expires_at is not None and refund.lease_expires_at > now:
                 continue
@@ -513,11 +525,20 @@ class _MemoryCheckoutRepo:
                 continue
             candidates.append((refund.created_at, refund, payment.stripe_payment_intent_id))
         candidates.sort(key=lambda pair: (pair[0], pair[1].id))
-        claimed: list[tuple[UUID, UUID, str, Decimal, str]] = []
+        claimed: list[tuple[UUID, UUID, str, Decimal, str, str | None]] = []
         for _, refund, pi_id in candidates[:limit]:
             refund.locked_by = lease_owner
             refund.lease_expires_at = lease_expires_at
-            claimed.append((refund.id, refund.order_id, pi_id, refund.amount, refund.reason))
+            claimed.append(
+                (
+                    refund.id,
+                    refund.order_id,
+                    pi_id,
+                    refund.amount,
+                    refund.reason,
+                    refund.stripe_refund_id,
+                )
+            )
         return claimed
 
     async def release_pending_refund_lease(

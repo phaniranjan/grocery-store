@@ -9,7 +9,11 @@ from app.config import Settings
 from app.core.exceptions import ExternalServiceUnavailableError, ValidationDomainError
 from app.core.money import to_stripe_cents
 from app.core.uow import SqlAlchemyUnitOfWork
-from app.modules.checkout.gateway import StripePaymentIntentSnapshot, StripeRefundResult
+from app.modules.checkout.gateway import (
+    StripePaymentIntentSnapshot,
+    StripeRefundResult,
+    StripeRefundSnapshot,
+)
 from app.modules.checkout.schemas import CheckoutConfirmRequest
 from app.modules.checkout.service import CheckoutService
 from app.modules.payments.models import PaymentStatus, RefundStatus
@@ -315,8 +319,19 @@ async def test_postgres_admin_manual_refund_pending_status_and_active_lease_guar
                 await self.block_event.wait()
             if self.return_pending:
                 self.refund_calls += 1
+                refund_id = f"re_pending_{idempotency_key}"
+                snap = StripeRefundSnapshot(
+                    stripe_refund_id=refund_id,
+                    payment_intent_id=payment_intent_id,
+                    status="pending",
+                    amount_cents=amount_cents,
+                    currency="EUR",
+                    idempotency_key_metadata=idempotency_key,
+                )
+                self.refunds[refund_id] = snap
+                self.refunds_by_idempotency_key[idempotency_key] = snap
                 return StripeRefundResult(
-                    stripe_refund_id=f"re_pending_{idempotency_key}",
+                    stripe_refund_id=refund_id,
                     status="pending",
                     amount_cents=amount_cents,
                 )
@@ -326,6 +341,23 @@ async def test_postgres_admin_manual_refund_pending_status_and_active_lease_guar
                 reason=reason,
                 idempotency_key=idempotency_key,
             )
+
+        async def retrieve_refund(
+            self,
+            *,
+            refund_id: str,
+        ) -> StripeRefundSnapshot | None:
+            snap = await super().retrieve_refund(refund_id=refund_id)
+            if snap is not None and refund_id.startswith("re_pending_"):
+                return StripeRefundSnapshot(
+                    stripe_refund_id=snap.stripe_refund_id,
+                    payment_intent_id=snap.payment_intent_id,
+                    status="pending" if self.return_pending else "succeeded",
+                    amount_cents=snap.amount_cents,
+                    currency=snap.currency,
+                    idempotency_key_metadata=snap.idempotency_key_metadata,
+                )
+            return snap
 
     gw = _StatusControllingPgGateway()
     try:

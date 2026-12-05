@@ -67,7 +67,7 @@ class PaymentWebhookRepository(CheckoutRepository, Protocol):
         lease_owner: str,
         lease_expires_at: datetime,
         limit: int,
-    ) -> list[tuple[UUID, UUID, str, Decimal, str]]: ...
+    ) -> list[tuple[UUID, UUID, str, Decimal, str, str | None]]: ...
 
     async def release_pending_refund_lease(
         self,
@@ -280,6 +280,10 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
             .where(
                 RefundModel.status == "PENDING",
                 RefundModel.created_at <= stale_before,
+                (
+                    (RefundModel.locked_by.is_(None))
+                    | (~RefundModel.locked_by.startswith("quarantine:"))
+                ),
             )
             .order_by(RefundModel.created_at.asc())
             .limit(limit)
@@ -295,12 +299,16 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         lease_owner: str,
         lease_expires_at: datetime,
         limit: int,
-    ) -> list[tuple[UUID, UUID, str, Decimal, str]]:
+    ) -> list[tuple[UUID, UUID, str, Decimal, str, str | None]]:
         stmt = (
             select(RefundModel)
             .where(
                 RefundModel.status == "PENDING",
                 RefundModel.created_at <= stale_before,
+                (
+                    (RefundModel.locked_by.is_(None))
+                    | (~RefundModel.locked_by.startswith("quarantine:"))
+                ),
                 (RefundModel.lease_expires_at.is_(None)) | (RefundModel.lease_expires_at <= now),
             )
             .order_by(RefundModel.created_at.asc(), RefundModel.id.asc())
@@ -322,14 +330,23 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         ).all()
         pi_by_order = {row[0]: row[1] for row in pmt_rows}
 
-        claimed: list[tuple[UUID, UUID, str, Decimal, str]] = []
+        claimed: list[tuple[UUID, UUID, str, Decimal, str, str | None]] = []
         for refund in refunds:
             pi_id = pi_by_order.get(refund.order_id)
             if pi_id is None:
                 continue
             refund.locked_by = lease_owner
             refund.lease_expires_at = lease_expires_at
-            claimed.append((refund.id, refund.order_id, pi_id, refund.amount, refund.reason))
+            claimed.append(
+                (
+                    refund.id,
+                    refund.order_id,
+                    pi_id,
+                    refund.amount,
+                    refund.reason,
+                    refund.stripe_refund_id,
+                )
+            )
         return claimed
 
     async def release_pending_refund_lease(

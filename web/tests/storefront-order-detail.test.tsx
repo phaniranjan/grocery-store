@@ -85,7 +85,7 @@ function makeOrderDetail(overrides: Partial<OrderDetailResponse> = {}): OrderDet
         discount_allocated: "0.00",
         line_total: "6.00",
         pick_status: "PICKED",
-        substitution_pref: "ALLOW_SIMILAR",
+        substitution_pref: "REFUND",
         tax_category_code_snapshot: "ZERO_0",
         substitution: null,
       },
@@ -297,6 +297,7 @@ describe("OrderDetailWorkspace", () => {
     });
 
     expect(screen.getByText("Ring doorbell twice please")).toBeTruthy();
+    expect(screen.getByText(/refund if unavailable/i)).toBeTruthy();
     expect(screen.getByText("Avonmore Fresh Milk 2L")).toBeTruthy();
     expect(screen.getByText("Irish Grass-Fed Striploin")).toBeTruthy();
     expect(screen.getByText(/Dry-Aged Ribeye Steak/)).toBeTruthy();
@@ -385,6 +386,17 @@ describe("OrderDetailWorkspace", () => {
       }
       if (url === "/api/checkout/config") {
         return Response.json(stripeConfig, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}/payment-session`) {
+        return Response.json(
+          {
+            error: {
+              code: "PAYMENT_STATUS_CONVERGE_REQUIRED",
+              message: "Payment is already processing or completed; verify payment status.",
+            },
+          },
+          { status: 409 },
+        );
       }
       if (url === `/api/orders/${ORDER_ID}/sync-payment` && init?.method === "POST") {
         return Response.json(confirmedOrder, { status: 200 });
@@ -718,5 +730,148 @@ describe("OrderDetailWorkspace", () => {
       expect(screen.getByRole("button", { name: /complete simulated payment/i })).toBeTruthy();
     });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retrieves payment-session on /orders/[orderId] reload and mounts Stripe Elements for retry", async () => {
+    const mountSpy = vi.fn();
+    const confirmPaymentMock = vi.fn().mockResolvedValue({
+      paymentIntent: { id: "pi_retry_123", status: "succeeded" },
+    });
+    (window as unknown as { Stripe: unknown }).Stripe = vi.fn(() => ({
+      elements: vi.fn(() => ({
+        create: vi.fn(() => ({
+          mount: mountSpy,
+          unmount: vi.fn(),
+          destroy: vi.fn(),
+        })),
+      })),
+      confirmPayment: confirmPaymentMock,
+    }));
+
+    const pendingOrder = makeOrderDetail({
+      status: "PENDING_PAYMENT",
+      payment: {
+        id: "pay-1",
+        stripe_payment_intent_id: "pi_retry_123",
+        currency: "EUR",
+        status: "REQUIRES_PAYMENT",
+        amount_authorized: "21.64",
+        amount_captured: "0.00",
+        amount_refunded: "0.00",
+        refunds: [],
+      },
+    });
+    const confirmedOrder = makeOrderDetail({ status: "CONFIRMED" });
+    const stripeConfig: CheckoutPaymentConfigResponse = {
+      payment_mode: "STRIPE",
+      local_simulation_enabled: false,
+      stripe_publishable_key: "pk_test_123",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/customer/auth/me") {
+        return Response.json(AUTHENTICATED_SESSION, { status: 200 });
+      }
+      if (url === "/api/cart") {
+        return Response.json({ items: [], subtotal_incl_vat: "0.00", total_incl_vat: "0.00" }, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return Response.json(pendingOrder, { status: 200 });
+      }
+      if (url === "/api/checkout/config") {
+        return Response.json(stripeConfig, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}/payment-session`) {
+        return Response.json(
+          {
+            order_id: ORDER_ID,
+            order_number: "ORD-20261205-0001",
+            payment_intent_id: "pi_retry_123",
+            client_secret: "pi_retry_123_secret_retry",
+            stripe_status: "requires_payment_method",
+            currency: "EUR",
+            amount_eur: "21.64",
+          },
+          { status: 200 },
+        );
+      }
+      if (url === `/api/orders/${ORDER_ID}/sync-payment` && init?.method === "POST") {
+        return Response.json(confirmedOrder, { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOrderDetail();
+
+    await waitFor(() => {
+      expect(mountSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: /pay €21\.64/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /pay €21\.64/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Confirmed")).toBeTruthy();
+    });
+    delete (window as unknown as { Stripe?: unknown }).Stripe;
+  });
+
+  it("handles unusable canceled payment-session safely on /orders/[orderId]", async () => {
+    const pendingOrder = makeOrderDetail({
+      status: "PENDING_PAYMENT",
+      payment: {
+        id: "pay-1",
+        stripe_payment_intent_id: "pi_canceled_123",
+        currency: "EUR",
+        status: "REQUIRES_PAYMENT",
+        amount_authorized: "21.64",
+        amount_captured: "0.00",
+        amount_refunded: "0.00",
+        refunds: [],
+      },
+    });
+    const stripeConfig: CheckoutPaymentConfigResponse = {
+      payment_mode: "STRIPE",
+      local_simulation_enabled: false,
+      stripe_publishable_key: "pk_test_123",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/customer/auth/me") {
+        return Response.json(AUTHENTICATED_SESSION, { status: 200 });
+      }
+      if (url === "/api/cart") {
+        return Response.json({ items: [], subtotal_incl_vat: "0.00", total_incl_vat: "0.00" }, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return Response.json(pendingOrder, { status: 200 });
+      }
+      if (url === "/api/checkout/config") {
+        return Response.json(stripeConfig, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}/payment-session`) {
+        return Response.json(
+          {
+            error: {
+              code: "PAYMENT_SESSION_UNUSABLE",
+              message: "Payment session can no longer be retried.",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOrderDetail();
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("Payment session can no longer be retried.");
+    });
+    expect(screen.getByRole("button", { name: /verify payment status/i })).toBeTruthy();
   });
 });

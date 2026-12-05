@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,14 +21,18 @@ from app.modules.checkout.gateway import (
     LocalSimulatedPaymentGateway,
     StripeOperationsGateway,
     StripePaymentIntentSnapshot,
+    StripeRefundResult,
 )
 from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import (
+    OrderItemModel,
     OrderModel,
     OrderStatus,
     OrderStatusHistoryModel,
+    StockReservationModel,
     StockReservationStatus,
 )
+from app.modules.orders.schemas import OrderPaymentSessionResponse
 from app.modules.payments.models import (
     PaymentModel,
     PaymentStatus,
@@ -63,6 +67,8 @@ _TERMINAL_OR_SETTLED_PAYMENT_STATUSES = frozenset(
     }
 )
 _EXPIRY_RACE_REASON = "EXPIRY_RACE_AUTO_REFUND"
+_QTY_SCALE = Decimal("0.001")
+_ZERO_QTY = Decimal("0.000")
 
 
 @dataclass(frozen=True)
@@ -110,6 +116,55 @@ def _parse_uuid(value: Any) -> UUID | None:
         return UUID(value)
     except ValueError:
         return None
+
+
+def _validate_order_reservations_active(
+    *,
+    order_items: Sequence[OrderItemModel],
+    reservations: Sequence[StockReservationModel],
+    now: datetime,
+) -> None:
+    """Require complete ACTIVE unexpired stock reservation coverage for all order items."""
+    required_by_product: dict[UUID, Decimal] = {}
+    for item in order_items:
+        qty = Decimal(item.ordered_qty).quantize(_QTY_SCALE)
+        if qty <= _ZERO_QTY:
+            raise ConflictError(
+                "Order stock reservations are no longer active.",
+                code="RESERVATION_NOT_ACTIVE",
+            )
+        required_by_product[item.product_id] = (
+            required_by_product.get(item.product_id, _ZERO_QTY) + qty
+        )
+
+    if not required_by_product or not reservations:
+        raise ConflictError(
+            "Order stock reservations are no longer active.",
+            code="RESERVATION_NOT_ACTIVE",
+        )
+
+    reserved_by_product: dict[UUID, Decimal] = {}
+    for res in reservations:
+        if res.status != StockReservationStatus.ACTIVE.value or res.expires_at <= now:
+            raise ConflictError(
+                "Order stock reservations are no longer active.",
+                code="RESERVATION_NOT_ACTIVE",
+            )
+        qty = Decimal(res.qty).quantize(_QTY_SCALE)
+        if qty <= _ZERO_QTY or res.product_id not in required_by_product:
+            raise ConflictError(
+                "Order stock reservations are no longer active.",
+                code="RESERVATION_NOT_ACTIVE",
+            )
+        reserved_by_product[res.product_id] = (
+            reserved_by_product.get(res.product_id, _ZERO_QTY) + qty
+        )
+
+    if reserved_by_product != required_by_product:
+        raise ConflictError(
+            "Order stock reservations are no longer active.",
+            code="RESERVATION_NOT_ACTIVE",
+        )
 
 
 def _extract_event_details(
@@ -661,6 +716,149 @@ class PaymentLifecycleService:
             event_type=event_type,
             outcome="expiry_race_auto_refunded",
             order_id=refund_order_id,
+        )
+
+    async def get_customer_order_payment_session(
+        self,
+        *,
+        user_id: UUID,
+        order_id: UUID,
+    ) -> OrderPaymentSessionResponse:
+        """Retrieve a retryable Stripe PaymentIntent client_secret for an active order."""
+        terminal_or_settled = (
+            PaymentStatus.SUCCEEDED.value,
+            PaymentStatus.FAILED.value,
+            PaymentStatus.CANCELLED.value,
+            PaymentStatus.PARTIALLY_REFUNDED.value,
+            PaymentStatus.REFUNDED.value,
+        )
+        phase1_now = self._now_fn()
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            profile = await repo.get_customer_profile_by_user_id(user_id)
+            if profile is None or profile.anonymized_at is not None:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            order = await repo.get_order_by_id(order_id)
+            if order is None or order.customer_id != profile.id:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            if order.status != OrderStatus.PENDING_PAYMENT.value:
+                raise ConflictError(
+                    "Payment retry is only available for orders awaiting payment.",
+                    code="ORDER_NOT_PENDING_PAYMENT",
+                )
+
+            payment = await repo.get_payment_by_order_id(order.id)
+            if (
+                payment is None
+                or not payment.stripe_payment_intent_id
+                or payment.status in terminal_or_settled
+            ):
+                raise ConflictError(
+                    "Order payment session is no longer usable for retry.",
+                    code="PAYMENT_SESSION_UNUSABLE",
+                )
+
+            order_items = await repo.list_order_items(order.id)
+            reservations = await repo.get_stock_reservations_for_order(order.id, for_update=False)
+            _validate_order_reservations_active(
+                order_items=order_items,
+                reservations=reservations,
+                now=phase1_now,
+            )
+
+            existing_pi_id = payment.stripe_payment_intent_id
+            await uow.commit()
+
+        # Phase 2: External Stripe retrieval outside DB transactions/locks
+        snapshot = await self._gateway.retrieve_payment_intent(payment_intent_id=existing_pi_id)
+        if snapshot is None:
+            raise ConflictError(
+                "Payment session is no longer available for retry.",
+                code="PAYMENT_SESSION_UNUSABLE",
+            )
+
+        pi_status = snapshot.status.strip().lower()
+        if pi_status in ("succeeded", "processing"):
+            raise ConflictError(
+                "Payment is already processing or completed; "
+                "verify payment status to update your order.",
+                code="PAYMENT_STATUS_CONVERGE_REQUIRED",
+            )
+        if (
+            pi_status not in ("requires_payment_method", "requires_confirmation", "requires_action")
+            or not snapshot.client_secret
+            or not snapshot.client_secret.strip()
+        ):
+            raise ConflictError(
+                "Payment session can no longer be retried.",
+                code="PAYMENT_SESSION_UNUSABLE",
+            )
+
+        # Phase 3: Reopen UoW and revalidate ownership, order/PI state, and reservations
+        phase3_now = self._now_fn()
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            profile = await repo.get_customer_profile_by_user_id(user_id)
+            if profile is None or profile.anonymized_at is not None:
+                await uow.rollback()
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            order = await repo.get_order_by_id(order_id, for_update=True)
+            if order is None or order.customer_id != profile.id:
+                await uow.rollback()
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            if order.status != OrderStatus.PENDING_PAYMENT.value:
+                await uow.rollback()
+                raise ConflictError(
+                    "Payment retry is only available for orders awaiting payment.",
+                    code="ORDER_NOT_PENDING_PAYMENT",
+                )
+
+            # Acquire locks in global lock order:
+            # orders -> stock_reservations (product_id ASC) -> payments
+            reservations = await repo.get_stock_reservations_for_order(order.id, for_update=True)
+            payment = await repo.get_payment_by_order_id(order.id, for_update=True)
+            if (
+                payment is None
+                or payment.stripe_payment_intent_id != existing_pi_id
+                or payment.status in terminal_or_settled
+            ):
+                await uow.rollback()
+                raise ConflictError(
+                    "Order payment session is no longer usable for retry.",
+                    code="PAYMENT_SESSION_UNUSABLE",
+                )
+
+            if not _is_valid_snapshot_for_order(
+                snapshot,
+                order_id=order.id,
+                total_amount=order.total_amount,
+                expected_pi_id=existing_pi_id,
+            ):
+                await uow.rollback()
+                raise ConflictError(
+                    "Retrieved payment intent does not match expected order details.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+
+            order_items = await repo.list_order_items(order.id)
+            _validate_order_reservations_active(
+                order_items=order_items,
+                reservations=reservations,
+                now=phase3_now,
+            )
+
+            confirmed_order_number = order.order_number
+            confirmed_total = quantize_eur(order.total_amount)
+            await uow.commit()
+
+        return OrderPaymentSessionResponse(
+            order_id=order_id,
+            order_number=confirmed_order_number,
+            payment_intent_id=snapshot.payment_intent_id,
+            client_secret=snapshot.client_secret,
+            stripe_status=pi_status,
+            currency=snapshot.currency,
+            amount_eur=confirmed_total,
         )
 
     async def sync_customer_order_payment(
@@ -1232,8 +1430,15 @@ class PaymentLifecycleService:
             else:
                 summary.preserved_uncertain += 1
 
-        # Reconcile stuck PENDING refunds whose Stripe call succeeded before local commit
-        for refund_id, r_order_id, r_pi_id, r_amount, r_reason in pending_refunds:
+        # Reconcile stuck PENDING refunds whose Stripe outcome is pending or uncertain
+        for (
+            refund_id,
+            r_order_id,
+            r_pi_id,
+            r_amount,
+            r_reason,
+            r_stripe_refund_id,
+        ) in pending_refunds:
             idem_key = (
                 f"refund_expiry_{r_order_id}"
                 if r_reason == _EXPIRY_RACE_REASON
@@ -1248,14 +1453,21 @@ class PaymentLifecycleService:
                     idempotency_key=idem_key,
                     stripe_event_id=None,
                     refund_id=refund_id,
+                    stored_stripe_refund_id=r_stripe_refund_id,
                 )
                 if reconciled:
                     summary.reconciled_pending_refunds += 1
             except ValidationDomainError as exc:
+                failed_stripe_refund_id: str | None = None
+                if exc.details and isinstance(exc.details[0], dict):
+                    raw_rid = exc.details[0].get("stripe_refund_id")
+                    if isinstance(raw_rid, str) and raw_rid:
+                        failed_stripe_refund_id = raw_rid
                 if await self._mark_refund_failed(
                     order_id=r_order_id,
                     refund_id=refund_id,
                     error_message=exc.message,
+                    stripe_refund_id=failed_stripe_refund_id,
                 ):
                     summary.failed_pending_refunds += 1
             except (ExternalServiceUnavailableError, TimeoutError, OSError):
@@ -1494,6 +1706,8 @@ class PaymentLifecycleService:
                 matched = id_matches[0]
                 if matched.status in ("failed", "canceled"):
                     entry.status = RefundStatus.FAILED.value
+                    entry.locked_by = None
+                    entry.lease_expires_at = None
                     continue
             else:
                 idem_matches = [
@@ -1508,7 +1722,11 @@ class PaymentLifecycleService:
                     continue
                 matched = idem_matches[0]
                 if matched.status in ("failed", "canceled"):
+                    if matched.stripe_refund_id and entry.stripe_refund_id is None:
+                        entry.stripe_refund_id = matched.stripe_refund_id
                     entry.status = RefundStatus.FAILED.value
+                    entry.locked_by = None
+                    entry.lease_expires_at = None
                     continue
 
             # Must be succeeded, EUR, exact amount match, and covered by cumulative refunded total
@@ -1523,28 +1741,16 @@ class PaymentLifecycleService:
             bound_refund_ids.add(matched.stripe_refund_id)
             entry.stripe_refund_id = matched.stripe_refund_id
             entry.status = RefundStatus.SUCCEEDED.value
+            entry.locked_by = None
+            entry.lease_expires_at = None
 
-            if entry.reason == _EXPIRY_RACE_REASON:
-                await repo.enqueue_outbox_job_idempotent(
-                    OutboxJobModel(
-                        id=uuid4(),
-                        job_type="SEND_EMAIL",
-                        dedupe_key=f"expiry_auto_refund:{order.id}",
-                        payload={
-                            "event": _EXPIRY_RACE_REASON,
-                            "order_id": str(order.id),
-                            "order_number": order.order_number,
-                            "customer_id": str(order.customer_id),
-                            "refund_amount": f"{entry.amount:.2f}",
-                            "stripe_refund_id": matched.stripe_refund_id or stripe_event_id,
-                        },
-                        next_retry_at=now,
-                        status="PENDING",
-                        attempts=0,
-                        max_attempts=5,
-                        created_at=now,
-                    )
-                )
+            await self._enqueue_refund_success_email_in_tx(
+                repo,
+                order=order,
+                refund=entry,
+                stripe_refund_id=matched.stripe_refund_id or stripe_event_id,
+                now=now,
+            )
 
     async def _prepare_expiry_race_auto_refund_in_tx(
         self,
@@ -1622,6 +1828,131 @@ class PaymentLifecycleService:
         )
         return (order.id, payment_intent_id, refund_amount)
 
+    async def _resolve_pending_refund_result(
+        self,
+        *,
+        payment_intent_id: str,
+        refund_amount_eur: Decimal,
+        reason: str,
+        idempotency_key: str,
+        stored_stripe_refund_id: str | None,
+    ) -> StripeRefundResult:
+        if stored_stripe_refund_id is not None:
+            retrieved = await self._gateway.retrieve_refund(refund_id=stored_stripe_refund_id)
+            if retrieved is None:
+                raise ExternalServiceUnavailableError(
+                    "Stored Stripe refund could not be retrieved.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            if retrieved.currency.upper() != "EUR" or retrieved.payment_intent_id not in (
+                None,
+                payment_intent_id,
+            ):
+                raise ExternalServiceUnavailableError(
+                    "Retrieved Stripe refund metadata does not match expected PaymentIntent.",
+                    code="REFUND_VERIFICATION_MISMATCH",
+                )
+            return StripeRefundResult(
+                stripe_refund_id=retrieved.stripe_refund_id,
+                status=retrieved.status,
+                amount_cents=retrieved.amount_cents,
+            )
+
+        existing = await self._gateway.find_refund_by_idempotency_key(
+            payment_intent_id=payment_intent_id,
+            idempotency_key=idempotency_key,
+        )
+        if existing is not None:
+            if existing.currency.upper() != "EUR" or existing.payment_intent_id not in (
+                None,
+                payment_intent_id,
+            ):
+                raise ExternalServiceUnavailableError(
+                    "Matched Stripe refund metadata does not match expected PaymentIntent.",
+                    code="REFUND_VERIFICATION_MISMATCH",
+                )
+            return StripeRefundResult(
+                stripe_refund_id=existing.stripe_refund_id,
+                status=existing.status,
+                amount_cents=existing.amount_cents,
+            )
+
+        return await self._gateway.create_refund(
+            payment_intent_id=payment_intent_id,
+            amount_cents=to_stripe_cents(refund_amount_eur),
+            reason=reason,
+            idempotency_key=idempotency_key,
+        )
+
+    async def _enqueue_refund_success_email_in_tx(
+        self,
+        repo: PaymentWebhookRepository,
+        *,
+        order: OrderModel,
+        refund: RefundModel,
+        stripe_refund_id: str,
+        now: datetime,
+    ) -> None:
+        reason = refund.reason
+        refund_amount_eur = quantize_eur(refund.amount)
+        if reason == _EXPIRY_RACE_REASON:
+            dedupe_key = f"expiry_auto_refund:{order.id}"
+            payload: dict[str, Any] = {
+                "event": _EXPIRY_RACE_REASON,
+                "order_id": str(order.id),
+                "order_number": order.order_number,
+                "customer_id": str(order.customer_id),
+                "refund_amount": f"{refund_amount_eur:.2f}",
+                "stripe_refund_id": stripe_refund_id,
+            }
+        elif reason in ("CUSTOMER_SELF_CANCEL", "STORE_CANCEL"):
+            dedupe_key = f"order_cancelled:{order.id}"
+            payload = {
+                "event": "ORDER_CANCELLED",
+                "order_id": str(order.id),
+                "order_number": order.order_number,
+                "customer_id": str(order.customer_id),
+                "refund_amount": f"{refund_amount_eur:.2f}",
+                "stripe_refund_id": stripe_refund_id,
+            }
+        elif reason == "PICKING_ADJUSTMENT":
+            dedupe_key = f"picking_adjustment_refund:{order.id}"
+            payload = {
+                "event": "ORDER_ADJUSTMENT_REFUND",
+                "order_id": str(order.id),
+                "order_number": order.order_number,
+                "customer_id": str(order.customer_id),
+                "refund_amount": f"{refund_amount_eur:.2f}",
+                "stripe_refund_id": stripe_refund_id,
+            }
+        elif refund.initiated_by_user_id is not None:
+            dedupe_key = f"manual_refund:{refund.id}"
+            payload = {
+                "event": "ORDER_MANUAL_REFUND",
+                "order_id": str(order.id),
+                "order_number": order.order_number,
+                "customer_id": str(order.customer_id),
+                "refund_amount": f"{refund_amount_eur:.2f}",
+                "stripe_refund_id": stripe_refund_id,
+                "reason": reason,
+            }
+        else:
+            return
+
+        await repo.enqueue_outbox_job_idempotent(
+            OutboxJobModel(
+                id=uuid4(),
+                job_type="SEND_EMAIL",
+                dedupe_key=dedupe_key,
+                payload=payload,
+                next_retry_at=now,
+                status="PENDING",
+                attempts=0,
+                max_attempts=5,
+                created_at=now,
+            )
+        )
+
     async def _finish_pending_refund(
         self,
         *,
@@ -1632,12 +1963,14 @@ class PaymentLifecycleService:
         idempotency_key: str,
         stripe_event_id: str | None,
         refund_id: UUID | None = None,
+        stored_stripe_refund_id: str | None = None,
     ) -> bool:
-        refund_result = await self._gateway.create_refund(
+        refund_result = await self._resolve_pending_refund_result(
             payment_intent_id=payment_intent_id,
-            amount_cents=to_stripe_cents(refund_amount_eur),
+            refund_amount_eur=refund_amount_eur,
             reason=reason,
             idempotency_key=idempotency_key,
+            stored_stripe_refund_id=stored_stripe_refund_id,
         )
         classification = classify_stripe_refund_result(
             refund_result,
@@ -1647,6 +1980,11 @@ class PaymentLifecycleService:
             raise PaymentRejectedError(
                 f"Stripe refund returned terminal status '{refund_result.status}'.",
                 code="REFUND_REJECTED",
+                details=(
+                    [{"stripe_refund_id": refund_result.stripe_refund_id}]
+                    if refund_result.stripe_refund_id
+                    else None
+                ),
             )
 
         now = self._now_fn()
@@ -1672,8 +2010,31 @@ class PaymentLifecycleService:
 
             if classification == "AMOUNT_MISMATCH":
                 if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
-                    target_refund.locked_by = None
+                    if refund_result.stripe_refund_id and target_refund.stripe_refund_id is None:
+                        target_refund.stripe_refund_id = refund_result.stripe_refund_id
+                    target_refund.locked_by = "quarantine:amount_mismatch"
                     target_refund.lease_expires_at = None
+                    if order is not None:
+                        await repo.add_audit_log(
+                            AuditLogModel(
+                                id=uuid4(),
+                                actor_user_id=None,
+                                actor_role=None,
+                                action="STRIPE_REFUND_AMOUNT_MISMATCH",
+                                entity_type="order",
+                                entity_id=order.id,
+                                before_state={
+                                    "expected_amount_cents": to_stripe_cents(refund_amount_eur),
+                                },
+                                after_state={
+                                    "refund_id": str(target_refund.id),
+                                    "stripe_refund_id": refund_result.stripe_refund_id,
+                                    "returned_amount_cents": refund_result.amount_cents,
+                                    "provider_status": refund_result.status,
+                                },
+                                created_at=now,
+                            )
+                        )
                 await uow.commit()
                 raise ExternalServiceUnavailableError(
                     "Stripe refund amount did not match expected pending amount.",
@@ -1682,7 +2043,8 @@ class PaymentLifecycleService:
 
             if classification == "PENDING":
                 if target_refund is not None and target_refund.status == RefundStatus.PENDING.value:
-                    target_refund.stripe_refund_id = refund_result.stripe_refund_id
+                    if refund_result.stripe_refund_id:
+                        target_refund.stripe_refund_id = refund_result.stripe_refund_id
                     target_refund.locked_by = None
                     target_refund.lease_expires_at = None
                 await uow.commit()
@@ -1736,53 +2098,13 @@ class PaymentLifecycleService:
                             created_at=now,
                         )
                     )
-                    if reason == _EXPIRY_RACE_REASON:
-                        await repo.enqueue_outbox_job_idempotent(
-                            OutboxJobModel(
-                                id=uuid4(),
-                                job_type="SEND_EMAIL",
-                                dedupe_key=f"expiry_auto_refund:{order.id}",
-                                payload={
-                                    "event": _EXPIRY_RACE_REASON,
-                                    "order_id": str(order.id),
-                                    "order_number": order.order_number,
-                                    "customer_id": str(order.customer_id),
-                                    "refund_amount": f"{refund_amount_eur:.2f}",
-                                    "stripe_refund_id": refund_result.stripe_refund_id,
-                                },
-                                next_retry_at=now,
-                                status="PENDING",
-                                attempts=0,
-                                max_attempts=5,
-                                created_at=now,
-                            )
-                        )
-                    elif target_refund.initiated_by_user_id is not None and reason not in (
-                        "CUSTOMER_SELF_CANCEL",
-                        "STORE_CANCEL",
-                        "PICKING_ADJUSTMENT",
-                    ):
-                        await repo.enqueue_outbox_job_idempotent(
-                            OutboxJobModel(
-                                id=uuid4(),
-                                job_type="SEND_EMAIL",
-                                dedupe_key=f"manual_refund:{target_refund.id}",
-                                payload={
-                                    "event": "ORDER_MANUAL_REFUND",
-                                    "order_id": str(order.id),
-                                    "order_number": order.order_number,
-                                    "customer_id": str(order.customer_id),
-                                    "refund_amount": f"{refund_amount_eur:.2f}",
-                                    "stripe_refund_id": refund_result.stripe_refund_id,
-                                    "reason": target_refund.reason,
-                                },
-                                next_retry_at=now,
-                                status="PENDING",
-                                attempts=0,
-                                max_attempts=5,
-                                created_at=now,
-                            )
-                        )
+                    await self._enqueue_refund_success_email_in_tx(
+                        repo,
+                        order=order,
+                        refund=target_refund,
+                        stripe_refund_id=refund_result.stripe_refund_id,
+                        now=now,
+                    )
 
             if stripe_event_id is not None:
                 event_row = await repo.get_webhook_event_for_update(stripe_event_id)
@@ -1799,6 +2121,7 @@ class PaymentLifecycleService:
         order_id: UUID,
         refund_id: UUID,
         error_message: str,
+        stripe_refund_id: str | None = None,
     ) -> bool:
         now = self._now_fn()
         async with self._uow_factory() as uow:
@@ -1808,6 +2131,8 @@ class PaymentLifecycleService:
             updated = False
             for entry in refunds:
                 if entry.id == refund_id and entry.status == RefundStatus.PENDING.value:
+                    if stripe_refund_id and entry.stripe_refund_id is None:
+                        entry.stripe_refund_id = stripe_refund_id
                     entry.status = RefundStatus.FAILED.value
                     entry.locked_by = None
                     entry.lease_expires_at = None

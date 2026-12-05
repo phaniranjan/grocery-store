@@ -50,6 +50,8 @@ DEFAULT_RECONCILIATION_LEASE_TTL = timedelta(minutes=5)
 
 
 def _is_refund_lease_free(refund: RefundModel, now: datetime) -> bool:
+    if refund.locked_by is not None and refund.locked_by.startswith("quarantine:"):
+        return False
     if refund.locked_by is None and refund.lease_expires_at is None:
         return True
     return refund.lease_expires_at is not None and refund.lease_expires_at <= now
@@ -591,6 +593,20 @@ class StripeReconciliationService:
                     continue
 
                 if local_ref.status == RefundStatus.PENDING.value and s_ref_status == "succeeded":
+                    # Quarantined records must never be auto-resolved
+                    if local_ref.locked_by is not None and local_ref.locked_by.startswith(
+                        "quarantine:"
+                    ):
+                        discrepancies.append(
+                            {
+                                "type": "REFUND_QUARANTINED",
+                                "entity_type": "refund",
+                                "refund_id": str(local_ref.id),
+                                "stripe_refund_id": matched_s_ref.stripe_refund_id,
+                                "locked_by": local_ref.locked_by,
+                            }
+                        )
+                        continue
                     # Safe auto-resolution iff lease is expired/unowned & match is verified
                     if _is_refund_lease_free(local_ref, now):
                         finalized = await self._safely_finalize_pending_refund(
