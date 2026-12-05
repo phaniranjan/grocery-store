@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useOptionalStorefrontCart } from "@/components/storefront/cart-provider";
 import {
   ProductAvailabilityBadge,
@@ -278,6 +278,8 @@ function CartItemRow({
 export function CartWorkspace() {
   const cartCtx = useOptionalStorefrontCart();
   const [actionError, setActionError] = useState<string | null>(null);
+  const [promoCodeInput, setPromoCodeInput] = useState("");
+  const [promoFeedbackError, setPromoFeedbackError] = useState<string | null>(null);
 
   if (!cartCtx || (cartCtx.isLoading && !cartCtx.cart)) {
     return (
@@ -301,6 +303,8 @@ export function CartWorkspace() {
     refreshCart,
     updateItem,
     removeItem,
+    applyPromo,
+    removePromo,
     clearCart,
     logoutCustomer,
     retryGuestMerge,
@@ -309,6 +313,28 @@ export function CartWorkspace() {
   } = cartCtx;
 
   const isAuthenticated = authStatus === "authenticated" && customer?.user;
+  const hasCheckoutBlockers = Boolean(
+    cart?.has_warnings || pendingGuestCount > 0 || pendingMergeError,
+  );
+
+  async function handlePromoSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPromoFeedbackError(null);
+    const result = await applyPromo(promoCodeInput);
+    if (!result.ok) {
+      setPromoFeedbackError(result.error ?? "Unable to apply promo code.");
+      return;
+    }
+    setPromoCodeInput("");
+  }
+
+  async function handlePromoRemove() {
+    setPromoFeedbackError(null);
+    const result = await removePromo();
+    if (!result.ok) {
+      setPromoFeedbackError(result.error ?? "Unable to remove promo code.");
+    }
+  }
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 sm:py-10">
@@ -486,6 +512,13 @@ export function CartWorkspace() {
                   </dd>
                 </div>
 
+                {hasPositiveDecimal(cart.discount_amount) ? (
+                  <div className="flex items-center justify-between text-brand-700">
+                    <dt>Promo discount{cart.promo_code ? ` (${cart.promo_code})` : ""}</dt>
+                    <dd className="font-semibold">-{formatEur(cart.discount_amount)}</dd>
+                  </div>
+                ) : null}
+
                 <div className="flex items-center justify-between text-stone-700">
                   <dt>Re-turn DRS deposits (0% VAT)</dt>
                   <dd className="font-semibold text-amber-900">
@@ -519,6 +552,84 @@ export function CartWorkspace() {
                 </div>
               </dl>
 
+              <div className="space-y-2.5 border-t border-stone-100 pt-3">
+                {isAuthenticated ? (
+                  <>
+                    <form onSubmit={handlePromoSubmit} className="space-y-2">
+                      <label
+                        htmlFor="cart-promo-code"
+                        className="block text-xs font-semibold text-stone-700"
+                      >
+                        Promo code
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          id="cart-promo-code"
+                          type="text"
+                          value={promoCodeInput}
+                          maxLength={40}
+                          placeholder="e.g. SAVE5"
+                          disabled={isMutating}
+                          onChange={(event) => {
+                            setPromoCodeInput(event.target.value);
+                            setPromoFeedbackError(null);
+                          }}
+                          className="h-10 min-w-0 flex-1 rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900 placeholder:text-stone-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                        />
+                        <Button
+                          type="submit"
+                          variant="secondary"
+                          disabled={isMutating || !promoCodeInput.trim()}
+                          className="min-h-10 shrink-0 px-3.5 text-xs"
+                        >
+                          Apply
+                        </Button>
+                      </div>
+                    </form>
+
+                    {cart.promo_code ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-600/20 bg-brand-50 px-3 py-2 text-xs">
+                        <div className="flex items-center gap-2">
+                          <Badge tone="brand">{cart.promo_code}</Badge>
+                          <span className="font-medium text-brand-900">Applied</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isMutating}
+                          onClick={() => void handlePromoRemove()}
+                          aria-label="Remove promo"
+                          className="font-semibold text-stone-700 underline hover:text-stone-900 disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {cart.promo_warning ? (
+                      <p
+                        role="status"
+                        className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900"
+                      >
+                        {cart.promo_warning}
+                      </p>
+                    ) : null}
+
+                    {promoFeedbackError ? (
+                      <p
+                        role="alert"
+                        className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800"
+                      >
+                        {promoFeedbackError}
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="text-xs text-stone-600">
+                    Sign in to apply a promo code and proceed to checkout.
+                  </p>
+                )}
+              </div>
+
               {cart.has_warnings ? (
                 <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
                   Review item price or stock notices before checkout.
@@ -527,11 +638,30 @@ export function CartWorkspace() {
 
               <div className="space-y-2.5 border-t border-stone-100 pt-3">
                 <p className="text-xs text-stone-500">
-                  Promo codes, delivery/collection slot booking, and Stripe payment are separate
-                  upcoming steps.
+                  Choose home delivery or store collection and book your slot on the next step.
                 </p>
 
                 <div className="flex flex-col gap-2">
+                  {!isAuthenticated ? (
+                    <Link
+                      href="/account?next=/checkout"
+                      className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
+                    >
+                      Sign in to Checkout
+                    </Link>
+                  ) : hasCheckoutBlockers ? (
+                    <Button type="button" variant="primary" disabled className="min-h-11 w-full">
+                      Proceed to Checkout
+                    </Button>
+                  ) : (
+                    <Link
+                      href="/checkout"
+                      className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
+                    >
+                      Proceed to Checkout
+                    </Link>
+                  )}
+
                   <Link
                     href="/catalogue"
                     className="inline-flex min-h-10 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
