@@ -362,7 +362,6 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
         delivery_notes: "Ring bell",
         is_default: true,
         created_at: "2026-12-01T10:00:00Z",
-        updated_at: "2026-12-01T10:00:00Z",
       },
     ];
 
@@ -406,7 +405,6 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
           id: ADDRESS_2_ID,
           customer_id: PROFILE_ID,
           created_at: "2026-12-05T09:00:00Z",
-          updated_at: "2026-12-05T09:00:00Z",
         };
         if (created.is_default) {
           addressesState = addressesState.map((a) => ({ ...a, is_default: false }));
