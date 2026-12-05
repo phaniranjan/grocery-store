@@ -30,7 +30,7 @@ from app.modules.checkout.models import CHECKOUT_CONFIRM_ENDPOINT, IdempotencySt
 from app.modules.checkout.schemas import CheckoutConfirmRequest
 from app.modules.checkout.service import CheckoutService
 from app.modules.inventory.models import InventoryMovementReason
-from app.modules.orders.models import OrderStatus, StockReservationStatus
+from app.modules.orders.models import OrderStatus, StockReservationModel, StockReservationStatus
 from app.modules.payments.models import (
     PaymentStatus,
     RefundModel,
@@ -1975,3 +1975,250 @@ async def test_pending_refund_recovery_converges_and_quarantines_without_duplica
     assert s6.reconciled_pending_refunds == 0
     assert gateway.retrieve_refund_calls == calls_before_mismatch + 1
     assert gateway.refund_calls == 0
+
+
+@pytest.mark.unit
+async def test_payment_session_phase3_locks_reservations_and_rejects_orphans() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirmed = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="pay-session-locks-1",
+    )
+    state.lock_trace.clear()
+
+    session = await payment_svc.get_customer_order_payment_session(
+        user_id=user_id,
+        order_id=confirmed.order_id,
+    )
+    assert session.order_id == confirmed.order_id
+    expected_res_locks = [f"lock_reservation:{pid}" for pid in sorted([prod_a_id, prod_b_id])]
+    assert state.lock_trace == expected_res_locks
+
+    # Orphaned reservation row for a product not in order_items fails closed
+    state.stock_reservations.append(
+        StockReservationModel(
+            id=uuid4(),
+            order_id=confirmed.order_id,
+            product_id=uuid4(),
+            qty=Decimal("1.000"),
+            status=StockReservationStatus.ACTIVE.value,
+            expires_at=now + timedelta(minutes=15),
+            created_at=now,
+        )
+    )
+    with pytest.raises(ConflictError) as orphan_exc:
+        await payment_svc.get_customer_order_payment_session(
+            user_id=user_id,
+            order_id=confirmed.order_id,
+        )
+    assert orphan_exc.value.code == "RESERVATION_NOT_ACTIVE"
+
+
+@pytest.mark.unit
+async def test_stripe_http_gateway_refund_retrieval_and_paginated_idempotency_lookup() -> None:
+    pi_id = "pi_http_refund_1"
+    target_key = "refund_target_key"
+    requests_seen: list[tuple[str, str, dict[str, str]]] = []
+    mode = "normal"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        requests_seen.append((request.method, request.url.path, params))
+        if request.method == "GET" and request.url.path == "/v1/refunds/re_found":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "re_found",
+                    "payment_intent": pi_id,
+                    "status": "succeeded",
+                    "amount": 1250,
+                    "currency": "eur",
+                    "created": 1_765_000_000,
+                    "metadata": {"idempotency_key": target_key},
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/refunds/re_404":
+            return httpx.Response(404, json={"error": {"code": "resource_missing"}})
+        if request.method == "GET" and request.url.path == "/v1/refunds/re_503":
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        if request.method == "GET" and request.url.path == "/v1/refunds/re_incomplete":
+            return httpx.Response(200, json={"id": "re_incomplete", "status": "succeeded"})
+        if request.method == "GET" and request.url.path == "/v1/refunds":
+            cursor = params.get("starting_after")
+            if mode == "http_500":
+                return httpx.Response(500, json={"error": {"message": "server error"}})
+            if mode == "stuck_cursor":
+                if cursor is None:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "has_more": True,
+                            "data": [
+                                {
+                                    "id": "re_page1",
+                                    "payment_intent": pi_id,
+                                    "status": "succeeded",
+                                    "amount": 500,
+                                    "currency": "eur",
+                                    "metadata": {"idempotency_key": "other"},
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "has_more": True,
+                        "data": [
+                            {
+                                "id": "re_page1",
+                                "payment_intent": pi_id,
+                                "status": "succeeded",
+                                "amount": 500,
+                                "currency": "eur",
+                                "metadata": {"idempotency_key": "other"},
+                            }
+                        ],
+                    },
+                )
+            if mode == "duplicate":
+                if cursor is None:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "has_more": True,
+                            "data": [
+                                {
+                                    "id": "re_dup_1",
+                                    "payment_intent": pi_id,
+                                    "status": "succeeded",
+                                    "amount": 1000,
+                                    "currency": "eur",
+                                    "metadata": {"idempotency_key": target_key},
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "has_more": False,
+                        "data": [
+                            {
+                                "id": "re_dup_2",
+                                "payment_intent": pi_id,
+                                "status": "succeeded",
+                                "amount": 1000,
+                                "currency": "eur",
+                                "metadata": {"idempotency_key": target_key},
+                            }
+                        ],
+                    },
+                )
+            if cursor is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "has_more": True,
+                        "data": [
+                            {
+                                "id": "re_page1",
+                                "payment_intent": pi_id,
+                                "status": "succeeded",
+                                "amount": 500,
+                                "currency": "eur",
+                                "metadata": {"idempotency_key": "other_key"},
+                            }
+                        ],
+                    },
+                )
+            if cursor == "re_page1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "has_more": False,
+                        "data": [
+                            {
+                                "id": "re_page2_target",
+                                "payment_intent": pi_id,
+                                "status": "succeeded",
+                                "amount": 1250,
+                                "currency": "eur",
+                                "metadata": {"idempotency_key": target_key},
+                            }
+                        ],
+                    },
+                )
+        return httpx.Response(500, json={})
+
+    gw = StripeHttpPaymentGateway(
+        secret_key="sk_test_123",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    retrieved = await gw.retrieve_refund(refund_id="re_found")
+    assert retrieved is not None
+    assert retrieved.stripe_refund_id == "re_found"
+    assert retrieved.amount_cents == 1250
+    assert retrieved.currency == "EUR"
+    assert retrieved.idempotency_key_metadata == target_key
+
+    assert await gw.retrieve_refund(refund_id="re_404") is None
+
+    with pytest.raises(ExternalServiceUnavailableError) as err503:
+        await gw.retrieve_refund(refund_id="re_503")
+    assert err503.value.code == "PAYMENT_STATUS_UNCERTAIN"
+
+    with pytest.raises(ExternalServiceUnavailableError) as err_inc:
+        await gw.retrieve_refund(refund_id="re_incomplete")
+    assert err_inc.value.code == "PAYMENT_STATUS_UNCERTAIN"
+
+    found = await gw.find_refund_by_idempotency_key(
+        payment_intent_id=pi_id,
+        idempotency_key=target_key,
+    )
+    assert found is not None
+    assert found.stripe_refund_id == "re_page2_target"
+    assert requests_seen[-1][2]["starting_after"] == "re_page1"
+
+    mode = "duplicate"
+    with pytest.raises(ExternalServiceUnavailableError) as err_dup:
+        await gw.find_refund_by_idempotency_key(
+            payment_intent_id=pi_id,
+            idempotency_key=target_key,
+        )
+    assert err_dup.value.code == "REFUND_VERIFICATION_MISMATCH"
+
+    mode = "stuck_cursor"
+    with pytest.raises(ExternalServiceUnavailableError) as err_cursor:
+        await gw.find_refund_by_idempotency_key(
+            payment_intent_id=pi_id,
+            idempotency_key=target_key,
+        )
+    assert err_cursor.value.code == "PAYMENT_STATUS_UNCERTAIN"
+
+    mode = "http_500"
+    with pytest.raises(ExternalServiceUnavailableError) as err_list_500:
+        await gw.find_refund_by_idempotency_key(
+            payment_intent_id=pi_id,
+            idempotency_key=target_key,
+        )
+    assert err_list_500.value.code == "PAYMENT_STATUS_UNCERTAIN"

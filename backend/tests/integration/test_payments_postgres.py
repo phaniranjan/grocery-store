@@ -2271,3 +2271,209 @@ async def test_postgres_payment_session_reservation_coverage_and_races(
         resp_cancel = await sess_task_cancel
         assert resp_cancel.status_code == 409
         assert resp_cancel.json()["error"]["code"] == "ORDER_NOT_PENDING_PAYMENT"
+
+
+@pytest.mark.integration
+async def test_postgres_concurrent_refund_recovery_and_session_locking_no_duplicates(
+    migrated_db: Settings,
+) -> None:
+    class _ConcurrentRecoveryPgGateway(_PostgresStripeGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.create_refund_entered = asyncio.Event()
+            self.create_refund_release = asyncio.Event()
+            self.pause_create_refund = False
+
+        async def create_refund(
+            self,
+            *,
+            payment_intent_id: str,
+            amount_cents: int,
+            reason: str,
+            idempotency_key: str,
+        ) -> StripeRefundResult:
+            if self.pause_create_refund:
+                self.pause_create_refund = False
+                self.create_refund_entered.set()
+                await self.create_refund_release.wait()
+            return await super().create_refund(
+                payment_intent_id=payment_intent_id,
+                amount_cents=amount_cents,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+    app = create_app(migrated_db)
+    gateway = _ConcurrentRecoveryPgGateway()
+    app.dependency_overrides[get_payment_gateway] = lambda: gateway
+    clock = {"now": datetime.now(UTC)}
+
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
+        engine = app.state.db_engine
+        hasher = PasswordHasher()
+        cust_uid = uuid4()
+        profile_id = uuid4()
+        tax_id = uuid4()
+        cat_id = uuid4()
+        prod_id = uuid4()
+        slot_id = uuid4()
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, role, is_active) "
+                    "VALUES (:id, 'conc@pg.ie', :ph, 'CUSTOMER', true)"
+                ),
+                {"id": cust_uid, "ph": hasher.hash_password("ConcPass123!")},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO customer_profiles "
+                    "(id, user_id, first_name, last_name, phone, default_substitution_pref) "
+                    "VALUES (:id, :uid, 'Conc', 'Tester', '+353870006666', 'ALLOW_SIMILAR')"
+                ),
+                {"id": profile_id, "uid": cust_uid},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO tax_categories (id, code, name, rate, is_active) "
+                    "VALUES (:id, 'STANDARD_23', 'Standard', 0.2300, true)"
+                ),
+                {"id": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO store_settings "
+                    "(id, store_name, min_order_eur, delivery_fee_eur, collection_fee_eur, "
+                    "delivery_vat_mode, vat_rounding_mode, tax_config_confirmed, tax_confirmed_at, "
+                    "allowed_eircode_prefixes) "
+                    "VALUES (1, 'PG Store', 0.00, 0.00, 0.00, 'STANDARD_23', 'LINE_LEVEL', "
+                    "true, :now, ARRAY['D02'])"
+                ),
+                {"now": clock["now"]},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, sort_order, is_active) "
+                    "VALUES (:id, 'Produce', 'produce-pg', 1, true)"
+                ),
+                {"id": cat_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO products "
+                    "(id, category_id, tax_category_id, sku, name, slug, pricing_unit, "
+                    "unit_display_label, unit_price_incl_vat, deposit_amount_eur, is_active) "
+                    "VALUES (:id, :cid, :tid, 'PG-CONC-1', 'Conc Apples', 'conc-apples', "
+                    "'UNIT', 'each', 8.00, 0.00, true)"
+                ),
+                {"id": prod_id, "cid": cat_id, "tid": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO inventory_items (product_id, on_hand_qty, reserved_qty, version) "
+                    "VALUES (:pid, 10.000, 0.000, 1)"
+                ),
+                {"pid": prod_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO fulfilment_slots "
+                    "(id, slot_type, slot_date, starts_at, ends_at, cutoff_at, max_orders, "
+                    "reserved_count, is_blocked) "
+                    "VALUES (:id, 'COLLECTION', :sdate, :st, :en, :cut, 20, 0, false)"
+                ),
+                {
+                    "id": slot_id,
+                    "sdate": (clock["now"] + timedelta(days=2)).date(),
+                    "st": clock["now"] + timedelta(days=2),
+                    "en": clock["now"] + timedelta(days=2, hours=2),
+                    "cut": clock["now"] + timedelta(days=2) - timedelta(hours=1),
+                },
+            )
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "conc@pg.ie", "password": "ConcPass123!"},
+        )
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        await client.post(
+            "/api/v1/cart/items",
+            json={"product_id": str(prod_id), "quantity": "1"},
+            headers=hdr,
+        )
+        conf = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-conc-1"},
+            )
+        ).json()
+        oid = UUID(conf["order_id"])
+        pi_id = conf["payment_intent_id"]
+        amt_cents = to_stripe_cents(Decimal(conf["total_amount"]))
+        gateway.intents[pi_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi_id,
+            status="succeeded",
+            amount_cents=amt_cents,
+            currency="EUR",
+            client_secret=conf["client_secret"],
+            order_id_metadata=str(oid),
+            amount_received_cents=amt_cents,
+        )
+        sync_resp = await client.post(f"/api/v1/orders/{oid}/sync-payment", headers=hdr)
+        assert sync_resp.status_code == 200
+
+        # Insert stale PENDING refund and race two recovery workers concurrently
+        pending_ref_id = uuid4()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO refunds (id, payment_id, order_id, stripe_refund_id, amount, "
+                    "reason, status, created_at) "
+                    "VALUES (:rid, (SELECT id FROM payments WHERE order_id = :oid), :oid, "
+                    "NULL, 8.00, 'CUSTOMER_SELF_CANCEL', 'PENDING', :ts)"
+                ),
+                {"rid": pending_ref_id, "oid": oid, "ts": clock["now"] - timedelta(minutes=5)},
+            )
+
+        worker1 = PaymentLifecycleService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(app.state.session_factory),
+            gateway=gateway,
+            webhook_secret=_WEBHOOK_SECRET,
+            now_fn=lambda: clock["now"],
+        )
+        worker2 = PaymentLifecycleService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(app.state.session_factory),
+            gateway=gateway,
+            webhook_secret=_WEBHOOK_SECRET,
+            now_fn=lambda: clock["now"],
+        )
+
+        gateway.pause_create_refund = True
+        task_w1 = asyncio.create_task(worker1.recover_stale_payments())
+        await gateway.create_refund_entered.wait()
+        # Second worker runs while first holds lease on PENDING refund row
+        res_w2 = await worker2.recover_stale_payments()
+        gateway.create_refund_release.set()
+        res_w1 = await task_w1
+
+        assert res_w1.reconciled_pending_refunds + res_w2.reconciled_pending_refunds == 1
+        assert gateway.refund_calls == 1
+        async with engine.connect() as conn:
+            pmt_row = (
+                await conn.execute(
+                    text("SELECT status, amount_refunded FROM payments WHERE order_id = :oid"),
+                    {"oid": oid},
+                )
+            ).one()
+            email_cnt = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_cancelled:{oid}"},
+            )
+        assert pmt_row[0] == "REFUNDED"
+        assert pmt_row[1] == Decimal("8.00")
+        assert email_cnt == 1

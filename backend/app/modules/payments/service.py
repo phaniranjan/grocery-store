@@ -128,10 +128,14 @@ def _validate_order_reservations_active(
     required_by_product: dict[UUID, Decimal] = {}
     for item in order_items:
         qty = Decimal(item.ordered_qty).quantize(_QTY_SCALE)
-        if qty > _ZERO_QTY:
-            required_by_product[item.product_id] = (
-                required_by_product.get(item.product_id, _ZERO_QTY) + qty
+        if qty <= _ZERO_QTY:
+            raise ConflictError(
+                "Order stock reservations are no longer active.",
+                code="RESERVATION_NOT_ACTIVE",
             )
+        required_by_product[item.product_id] = (
+            required_by_product.get(item.product_id, _ZERO_QTY) + qty
+        )
 
     if not required_by_product or not reservations:
         raise ConflictError(
@@ -147,17 +151,20 @@ def _validate_order_reservations_active(
                 code="RESERVATION_NOT_ACTIVE",
             )
         qty = Decimal(res.qty).quantize(_QTY_SCALE)
-        if res.product_id in required_by_product and qty > _ZERO_QTY:
-            reserved_by_product[res.product_id] = (
-                reserved_by_product.get(res.product_id, _ZERO_QTY) + qty
-            )
-
-    for product_id, required_qty in required_by_product.items():
-        if reserved_by_product.get(product_id, _ZERO_QTY) != required_qty:
+        if qty <= _ZERO_QTY or res.product_id not in required_by_product:
             raise ConflictError(
                 "Order stock reservations are no longer active.",
                 code="RESERVATION_NOT_ACTIVE",
             )
+        reserved_by_product[res.product_id] = (
+            reserved_by_product.get(res.product_id, _ZERO_QTY) + qty
+        )
+
+    if reserved_by_product != required_by_product:
+        raise ConflictError(
+            "Order stock reservations are no longer active.",
+            code="RESERVATION_NOT_ACTIVE",
+        )
 
 
 def _extract_event_details(
@@ -806,6 +813,9 @@ class PaymentLifecycleService:
                     code="ORDER_NOT_PENDING_PAYMENT",
                 )
 
+            # Acquire locks in global lock order:
+            # orders -> stock_reservations (product_id ASC) -> payments
+            reservations = await repo.get_stock_reservations_for_order(order.id, for_update=True)
             payment = await repo.get_payment_by_order_id(order.id, for_update=True)
             if (
                 payment is None
@@ -831,7 +841,6 @@ class PaymentLifecycleService:
                 )
 
             order_items = await repo.list_order_items(order.id)
-            reservations = await repo.get_stock_reservations_for_order(order.id, for_update=False)
             _validate_order_reservations_active(
                 order_items=order_items,
                 reservations=reservations,
