@@ -57,6 +57,10 @@ test.describe("Collection Checkout, Simulated Payment & Cancellation", () => {
     await page.getByRole("link", { name: "View Order Details" }).click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]+$/);
     await expect(page.getByText("Confirmed", { exact: true }).first()).toBeVisible();
+    const expectedTotal = (
+      await page.locator("dl div").filter({ hasText: /^Total/ }).locator("dd").textContent()
+    )?.trim();
+    expect(expectedTotal).toMatch(/^€\d+\.\d{2}$/);
 
     await page.getByRole("link", { name: /Back to Orders/i }).click();
     await expect(page).toHaveURL(/\/orders$/);
@@ -70,5 +74,18 @@ test.describe("Collection Checkout, Simulated Payment & Cancellation", () => {
 
     await expect(page.getByText("This order has been cancelled.")).toBeVisible();
     await expect(page.getByText("Cancelled", { exact: true }).first()).toBeVisible();
+
+    // Verify payment totals and refund ledger reflect a full confirmed refund
+    const paymentHeading = page.getByText("Payment", { exact: true });
+    const paymentSection = paymentHeading.locator("xpath=ancestor::div[2]");
+    await expect(paymentSection.getByText("Refunded", { exact: true }).first()).toBeVisible();
+    await expect(
+      paymentSection.locator("div").filter({ hasText: /^Refunded/ }).getByText(expectedTotal!),
+    ).toBeVisible();
+
+    const refundRow = paymentSection.getByRole("listitem").first();
+    await expect(refundRow.getByText(`Refund ${expectedTotal}`)).toBeVisible();
+    await expect(refundRow.getByText("Refunded", { exact: true })).toBeVisible();
+    await expect(refundRow.getByText("CUSTOMER_SELF_CANCEL")).toBeVisible();
   });
 });

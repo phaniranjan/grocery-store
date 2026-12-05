@@ -82,7 +82,7 @@ export default defineConfig({
     {
       command: webCommand,
       cwd: "../web",
-      url: `${baseURL}/catalogue`,
+      url: baseURL,
       timeout: 90_000,
       reuseExistingServer: !process.env.CI,
       stdout: "pipe",

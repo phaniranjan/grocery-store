@@ -47,7 +47,9 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            e2e/package-lock.json
 
       - name: Install and build web application
         working-directory: web
@@ -61,20 +63,9 @@ jobs:
       - name: Install Playwright and typecheck E2E suite
         working-directory: e2e
         run: |
-          npm install --no-audit --no-fund
+          npm ci
           npm run typecheck
           npx playwright install --with-deps chromium
-
-      - name: Initialize E2E PostgreSQL schema and seed baseline data
-        working-directory: backend
-        env:
-          APP_ENV: local
-          APP_DEBUG: "false"
-          DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_e2e
-          ENABLE_LOCAL_PAYMENT_SIMULATION: "true"
-        run: |
-          alembic upgrade head
-          python -m scripts.seed_local_dev --refresh-catalogue
 
       - name: Run Playwright E2E tests (LOCAL_SIMULATED)
         working-directory: e2e

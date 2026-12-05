@@ -6,11 +6,11 @@ export async function addProductFromCatalogue(
   productName: string,
   count = 1,
 ): Promise<void> {
-  const card = page
-    .locator("div")
-    .filter({ has: page.getByRole("heading", { name: productName, exact: true }) })
-    .filter({ has: page.getByRole("button", { name: /^Add\b/i }) })
-    .last();
+  // Anchor from the semantic product heading to its nearest ancestor card container.
+  const heading = page.getByRole("heading", { name: productName, exact: true });
+  const card = heading.locator(
+    "xpath=ancestor::div[.//button[starts-with(normalize-space(.), 'Add')]][1]",
+  );
 
   for (let i = 0; i < count; i += 1) {
     const addBtn = card.getByRole("button", { name: /^Add\b/i });
