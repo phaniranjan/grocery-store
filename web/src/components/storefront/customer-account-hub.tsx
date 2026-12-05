@@ -71,6 +71,11 @@ export function CustomerAccountHub({
         fetch("/api/customer/addresses", { method: "GET", cache: "no-store" }),
       ]);
 
+      if (profileResp.status === 401 || addressesResp.status === 401) {
+        await cartCtx.markSessionExpired();
+        return;
+      }
+
       if (profileResp.ok) {
         const loadedProfile = (await profileResp.json()) as CustomerProfileResponse;
         applyProfileFields(loadedProfile);
@@ -88,7 +93,7 @@ export function CustomerAccountHub({
     } finally {
       setAddressesLoading(false);
     }
-  }, [applyProfileFields]);
+  }, [applyProfileFields, cartCtx]);
 
   useEffect(() => {
     void loadAccountData();
@@ -111,6 +116,10 @@ export function CustomerAccountHub({
           marketing_opt_in: marketingOptIn,
         }),
       });
+      if (resp.status === 401) {
+        await cartCtx.markSessionExpired();
+        return;
+      }
       if (!resp.ok) {
         setProfileError(await readErrorMessage(resp, "Unable to save profile updates."));
         return;
@@ -137,6 +146,10 @@ export function CustomerAccountHub({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (resp.status === 401) {
+        await cartCtx.markSessionExpired();
+        return { ok: false, error: "Your session has expired. Please sign in again." };
+      }
       if (!resp.ok) {
         return {
           ok: false,
@@ -167,6 +180,10 @@ export function CustomerAccountHub({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ is_default: true }),
       });
+      if (resp.status === 401) {
+        await cartCtx.markSessionExpired();
+        return;
+      }
       if (!resp.ok) {
         setAddressError(await readErrorMessage(resp, "Unable to update default address."));
         return;
@@ -191,6 +208,10 @@ export function CustomerAccountHub({
       const resp = await fetch(`/api/customer/addresses/${addressId}`, {
         method: "DELETE",
       });
+      if (resp.status === 401) {
+        await cartCtx.markSessionExpired();
+        return;
+      }
       if (!resp.ok && resp.status !== 204) {
         setAddressError(await readErrorMessage(resp, "Unable to remove address."));
         return;

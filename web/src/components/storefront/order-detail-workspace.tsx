@@ -36,7 +36,7 @@ import {
   getPickStatusTone,
   readOrderBffErrorMessage,
 } from "@/lib/orders/helpers";
-import type { OrderDetailResponse } from "@/lib/orders/types";
+import type { OrderDetailResponse, OrderPaymentSessionResponse } from "@/lib/orders/types";
 
 export interface OrderDetailWorkspaceProps {
   orderId: string;
@@ -57,6 +57,10 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
   const [paymentConfigLoading, setPaymentConfigLoading] = useState(false);
   const [paymentConfigError, setPaymentConfigError] = useState<string | null>(null);
 
+  const [paymentSessionSecret, setPaymentSessionSecret] = useState<string | null>(null);
+  const [paymentSessionLoaded, setPaymentSessionLoaded] = useState(false);
+  const [paymentSessionError, setPaymentSessionError] = useState<string | null>(null);
+
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showCancelForm, setShowCancelForm] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
@@ -65,6 +69,7 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
 
   const orderRequestSeqRef = useRef(0);
   const configRequestSeqRef = useRef(0);
+  const paymentSessionSeqRef = useRef(0);
 
   const loadOrder = useCallback(async () => {
     const requestId = ++orderRequestSeqRef.current;
@@ -82,6 +87,7 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
       if (resp.status === 401) {
         setUnauthorized(true);
         setOrder(null);
+        void cartContext?.markSessionExpired();
         return;
       }
 
@@ -168,9 +174,51 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
     }
   }, []);
 
+  const loadPaymentSession = useCallback(async () => {
+    const requestId = ++paymentSessionSeqRef.current;
+    setPaymentSessionError(null);
+    try {
+      const resp = await fetch(`/api/orders/${orderId}/payment-session`, {
+        method: "GET",
+        cache: "no-store",
+      });
+      if (requestId !== paymentSessionSeqRef.current) {
+        return;
+      }
+      if (resp.status === 401) {
+        setUnauthorized(true);
+        setOrder(null);
+        void cartContext?.markSessionExpired();
+        return;
+      }
+      if (!resp.ok) {
+        setPaymentSessionSecret(null);
+        setPaymentSessionError(
+          await readOrderBffErrorMessage(resp, "Unable to retrieve payment retry session."),
+        );
+        setPaymentSessionLoaded(true);
+        return;
+      }
+      const session = (await resp.json()) as OrderPaymentSessionResponse;
+      if (requestId !== paymentSessionSeqRef.current) {
+        return;
+      }
+      setPaymentSessionSecret(session.client_secret);
+      setPaymentSessionError(null);
+      setPaymentSessionLoaded(true);
+    } catch {
+      if (requestId === paymentSessionSeqRef.current) {
+        setPaymentSessionSecret(null);
+        setPaymentSessionError("Network error while retrieving payment session.");
+        setPaymentSessionLoaded(true);
+      }
+    }
+  }, [cartContext, orderId]);
+
   useEffect(() => {
     return () => {
       configRequestSeqRef.current += 1;
+      paymentSessionSeqRef.current += 1;
     };
   }, []);
 
@@ -184,6 +232,29 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
 
     void loadPaymentConfig();
   }, [authStatus, loadPaymentConfig, order?.status, paymentConfigLoaded]);
+
+  useEffect(() => {
+    if (
+      authStatus !== "authenticated" ||
+      order?.status !== "PENDING_PAYMENT" ||
+      !paymentConfigLoaded ||
+      paymentConfig?.payment_mode !== "STRIPE"
+    ) {
+      return;
+    }
+    if (paymentSessionLoaded) {
+      return;
+    }
+
+    void loadPaymentSession();
+  }, [
+    authStatus,
+    loadPaymentSession,
+    order?.status,
+    paymentConfig?.payment_mode,
+    paymentConfigLoaded,
+    paymentSessionLoaded,
+  ]);
 
   useEffect(() => {
     if (order?.status !== "CONFIRMED" || !order.slot?.cutoff_at) {
@@ -250,6 +321,7 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
 
       if (resp.status === 401) {
         setUnauthorized(true);
+        void cartContext?.markSessionExpired();
         return;
       }
 
@@ -444,17 +516,31 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
             </div>
           ) : null}
 
+          {paymentSessionError ? (
+            <p
+              role="alert"
+              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-950"
+            >
+              {paymentSessionError}
+            </p>
+          ) : null}
+
           {paymentConfigLoaded ? (
             <OrderPaymentPanel
               orderId={order.id}
               orderNumber={order.order_number}
               totalAmount={order.total_amount}
+              clientSecret={paymentSessionSecret}
               paymentConfig={paymentConfig}
               paymentStatus={order.payment?.status ?? "REQUIRES_PAYMENT"}
               orderStatus={order.status}
               onOrderConverged={(updated) => {
                 setOrder(updated);
                 setErrorMessage(null);
+                setPaymentSessionError(null);
+                if (updated.status !== "PENDING_PAYMENT") {
+                  setPaymentSessionSecret(null);
+                }
               }}
             />
           ) : (

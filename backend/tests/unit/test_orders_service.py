@@ -1011,3 +1011,144 @@ async def test_customer_cancel_rejects_missing_slot_and_refund_lease_prevents_ra
     assert state.payments[order_id].status == PaymentStatus.REFUNDED.value
     assert refund_row.locked_by is None
     assert refund_row.lease_expires_at is None
+
+
+class _CustomRefundOutcomeGateway(_RecordingStripeGateway):
+    def __init__(self, *, refund_status: str, amount_delta_cents: int = 0) -> None:
+        super().__init__()
+        self._refund_status = refund_status
+        self._amount_delta_cents = amount_delta_cents
+
+    async def create_refund(
+        self,
+        *,
+        payment_intent_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> Any:
+        from app.modules.checkout.gateway import StripeRefundResult
+
+        self.refunds_created.append(
+            {
+                "payment_intent_id": payment_intent_id,
+                "amount_cents": amount_cents,
+                "reason": reason,
+                "idempotency_key": idempotency_key,
+            }
+        )
+        return StripeRefundResult(
+            stripe_refund_id=f"re_custom_{len(self.refunds_created)}",
+            status=self._refund_status,
+            amount_cents=amount_cents + self._amount_delta_cents,
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("provider_status", "amount_delta_cents", "expected_status", "expected_audit_prefix"),
+    [
+        ("pending", 0, RefundStatus.PENDING, "REFUND_PENDING_"),
+        ("failed", 0, RefundStatus.FAILED, "REFUND_FAILED_"),
+        ("canceled", 0, RefundStatus.FAILED, "REFUND_FAILED_"),
+        ("succeeded", -100, RefundStatus.PENDING, "REFUND_AMOUNT_MISMATCH_"),
+    ],
+)
+async def test_orders_execute_refund_classifies_pending_failed_and_amount_mismatch(
+    provider_status: str,
+    amount_delta_cents: int,
+    expected_status: RefundStatus,
+    expected_audit_prefix: str,
+) -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+
+    gw = _CustomRefundOutcomeGateway(
+        refund_status=provider_status,
+        amount_delta_cents=amount_delta_cents,
+    )
+    svc, _ = _build_service(state, gw)
+
+    cancelled = await svc.cancel_customer_order(user_id, order_id, CustomerOrderCancelRequest())
+
+    assert cancelled.payment is not None
+    assert cancelled.payment.amount_refunded == Decimal("0.00")
+    assert cancelled.payment.status == PaymentStatus.SUCCEEDED
+    refund_row = next(r for r in state.refunds if r.order_id == order_id)
+    assert refund_row.status == expected_status.value
+    assert refund_row.locked_by is None
+    assert refund_row.lease_expires_at is None
+    if expected_status == RefundStatus.PENDING and amount_delta_cents == 0:
+        assert refund_row.stripe_refund_id == "re_custom_1"
+    if amount_delta_cents != 0:
+        assert refund_row.stripe_refund_id is None
+
+    assert any(a.action == f"{expected_audit_prefix}CUSTOMER_SELF_CANCEL" for a in state.audit_logs)
+    assert not any(job.payload.get("event") == "ORDER_CANCELLED" for job in state.outbox_jobs)
+
+
+@pytest.mark.unit
+async def test_picking_adjustment_refund_outbox_email_renders_clean_template() -> None:
+    from app.modules.notifications.dispatchers import render_outbox_email
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    _user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, item_a_id, item_b_id = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    staff_id = uuid4()
+    svc, _ = _build_service(state)
+
+    await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.PICKING),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    await svc.pick_order_item(
+        order_id,
+        item_a_id,
+        OrderItemPickRequest(action=OrderItemPickAction.PICKED, picked_qty=Decimal("1.000")),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    await svc.pick_order_item(
+        order_id,
+        item_b_id,
+        OrderItemPickRequest(action=OrderItemPickAction.PICKED, picked_qty=Decimal("1.000")),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+    await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.PACKED),
+        actor_user_id=staff_id,
+        actor_role="PICKER_STAFF",
+    )
+
+    expected_dedupe_key = f"picking_adjustment_refund:{order_id}"
+    adjustment_jobs = [job for job in state.outbox_jobs if job.dedupe_key == expected_dedupe_key]
+    assert len(adjustment_jobs) == 1
+    rendered = render_outbox_email(
+        adjustment_jobs[0].job_type,
+        adjustment_jobs[0].payload,
+        outbox_encryption_key="test-key-not-used",
+    )
+    assert "Store notification" not in rendered.subject
+    assert "{" not in rendered.body_text
+    assert "partial refund of EUR 5.00" in rendered.body_text

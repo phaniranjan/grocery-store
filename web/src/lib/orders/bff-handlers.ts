@@ -65,6 +65,37 @@ export async function handleOrderDetailGet(
   });
 }
 
+export async function handleOrderPaymentSessionGet(
+  orderId: string,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!isValidUuid(orderId)) {
+    return jsonBffError(400, "INVALID_ORDER_ID", "Invalid order identifier.");
+  }
+
+  return withCustomerSession(cookieValue, deps, async ({ client, accessToken }) => {
+    try {
+      const data = await unwrapApiResult(
+        client.GET("/api/v1/orders/{order_id}/payment-session", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          params: { path: { order_id: orderId } },
+        }),
+      );
+      return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof ApiClientError) {
+        return mapBffApiError(error, "Unable to retrieve payment session right now.");
+      }
+      return jsonBffError(
+        503,
+        "ORDERS_SERVICE_UNAVAILABLE",
+        "Unable to retrieve payment session.",
+      );
+    }
+  });
+}
+
 export async function handleOrderCancelPost(
   request: Request,
   orderId: string,

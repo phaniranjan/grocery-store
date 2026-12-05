@@ -599,3 +599,107 @@ async def test_local_payment_simulation_endpoint_guards_lifecycle_and_audit_logs
             headers=sim_hdr,
         )
         assert conflict_after_cancel.status_code == 409
+
+
+@pytest.mark.api
+async def test_payment_session_endpoint_authorization_and_secret_isolation() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    cust_user_id, _addr, _deliv, coll_slot_id, _prod_a, _prod_b = _seed_checkout_world(state)
+    other_user_id = uuid4()
+    users = {
+        cust_user_id: UserModel(
+            id=cust_user_id,
+            email="shopper@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+        other_user_id: UserModel(
+            id=other_user_id,
+            email="other@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+    }
+
+    app, settings, gw = _build_orders_app(state, users)
+    from app.modules.checkout.dependencies import get_checkout_service
+    from app.modules.checkout.schemas import CheckoutConfirmRequest
+    from app.modules.checkout.service import CheckoutService
+    from app.modules.slots.models import FulfilmentType
+
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    app.dependency_overrides[get_checkout_service] = lambda: checkout_svc
+
+    confirm = await checkout_svc.confirm_checkout(
+        cust_user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="api-pay-session-1",
+    )
+
+    cust_tok = create_access_token(
+        subject=str(cust_user_id),
+        role=UserRole.CUSTOMER,
+        settings=settings,
+    )
+    other_tok = create_access_token(
+        subject=str(other_user_id),
+        role=UserRole.CUSTOMER,
+        settings=settings,
+    )
+    cust_hdr = {"Authorization": f"Bearer {cust_tok}"}
+    other_hdr = {"Authorization": f"Bearer {other_tok}"}
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        unauth = await client.get(f"/api/v1/orders/{confirm.order_id}/payment-session")
+        assert unauth.status_code == 401
+
+        other_resp = await client.get(
+            f"/api/v1/orders/{confirm.order_id}/payment-session",
+            headers=other_hdr,
+        )
+        assert other_resp.status_code == 404
+
+        detail = await client.get(f"/api/v1/orders/{confirm.order_id}", headers=cust_hdr)
+        assert detail.status_code == 200
+        assert "client_secret" not in detail.text
+
+        session_resp = await client.get(
+            f"/api/v1/orders/{confirm.order_id}/payment-session",
+            headers=cust_hdr,
+        )
+        assert session_resp.status_code == 200
+        body = session_resp.json()
+        assert body["client_secret"] == confirm.client_secret
+        assert body["payment_intent_id"] == confirm.payment_intent_id
+        assert body["stripe_status"] == "requires_payment_method"
+
+        # Mark PaymentIntent canceled on Stripe -> payment-session rejects as unusable
+        expected_cents = to_stripe_cents(confirm.total_amount)
+        gw.intents[confirm.payment_intent_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=confirm.payment_intent_id,
+            status="canceled",
+            amount_cents=expected_cents,
+            currency="EUR",
+            client_secret=confirm.client_secret,
+            order_id_metadata=str(confirm.order_id),
+        )
+        unusable = await client.get(
+            f"/api/v1/orders/{confirm.order_id}/payment-session",
+            headers=cust_hdr,
+        )
+        assert unusable.status_code == 409
+        assert unusable.json()["error"]["code"] == "PAYMENT_SESSION_UNUSABLE"
+        assert confirm.client_secret not in unusable.text

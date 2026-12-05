@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 
 from app.api.v1.catalogue import _extract_request_context
 from app.modules.auth.dependencies import get_current_user, require_picker_staff
@@ -16,6 +16,7 @@ from app.modules.orders.schemas import (
     OrderItemPickRequest,
     OrderItemSubstituteRequest,
     OrderListResponse,
+    OrderPaymentSessionResponse,
 )
 from app.modules.orders.service import OrdersService
 from app.modules.payments.dependencies import get_payment_lifecycle_service
@@ -57,6 +58,28 @@ async def get_customer_order_detail(
     orders_service: Annotated[OrdersService, Depends(get_orders_service)],
 ) -> OrderDetailResponse:
     return await orders_service.get_customer_order_detail(current_user.id, order_id)
+
+
+@router.get(
+    "/{order_id}/payment-session",
+    response_model=OrderPaymentSessionResponse,
+    status_code=status.HTTP_200_OK,
+    summary=(
+        "Retrieve retryable Stripe PaymentIntent client_secret for an authenticated customer's "
+        "active PENDING_PAYMENT order"
+    ),
+)
+async def get_customer_order_payment_session(
+    order_id: UUID,
+    response: Response,
+    current_user: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
+    payment_service: Annotated[PaymentLifecycleService, Depends(get_payment_lifecycle_service)],
+) -> OrderPaymentSessionResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return await payment_service.get_customer_order_payment_session(
+        user_id=current_user.id,
+        order_id=order_id,
+    )
 
 
 @router.post(

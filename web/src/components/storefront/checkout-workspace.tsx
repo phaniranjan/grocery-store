@@ -26,7 +26,7 @@ import type {
 } from "@/lib/checkout/types";
 import { cn } from "@/lib/cn";
 import type { CreateCustomerAddressRequest, CustomerAddressResponse } from "@/lib/customers/types";
-import type { OrderDetailResponse } from "@/lib/orders/types";
+import type { OrderDetailResponse, OrderPaymentSessionResponse } from "@/lib/orders/types";
 import type { FulfilmentQuoteResponse, PublicSlotListResponse, SlotResponse } from "@/lib/slots/types";
 
 async function readBffErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -44,6 +44,7 @@ async function readBffErrorMessage(response: Response, fallback: string): Promis
 export function CheckoutWorkspace() {
   const searchParams = useSearchParams();
   const returnOrderId = searchParams.get("order_id");
+  const returnRedirectStatus = searchParams.get("redirect_status");
 
   const cartCtx = useOptionalStorefrontCart();
   const cart = cartCtx?.cart ?? null;
@@ -76,6 +77,8 @@ export function CheckoutWorkspace() {
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [confirmedCheckout, setConfirmedCheckout] = useState<CheckoutConfirmResponse | null>(null);
   const [convergedOrder, setConvergedOrder] = useState<OrderDetailResponse | null>(null);
+  const [recoveredClientSecret, setRecoveredClientSecret] = useState<string | null>(null);
+  const [redirectPaymentNotice, setRedirectPaymentNotice] = useState<string | null>(null);
   const [redirectSyncLoading, setRedirectSyncLoading] = useState(false);
   const [redirectSyncError, setRedirectSyncError] = useState<string | null>(null);
 
@@ -99,6 +102,11 @@ export function CheckoutWorkspace() {
         fetch("/api/checkout/config", { method: "GET", cache: "no-store" }),
         fetch("/api/customer/addresses", { method: "GET", cache: "no-store" }),
       ]);
+
+      if (addrResp.status === 401 || configResp.status === 401) {
+        void cartCtx?.markSessionExpired();
+        return;
+      }
 
       if (configResp.ok) {
         setPaymentConfig((await configResp.json()) as CheckoutPaymentConfigResponse);
@@ -137,11 +145,17 @@ export function CheckoutWorkspace() {
     syncedReturnOrderRef.current = returnOrderId;
     setRedirectSyncLoading(true);
     setRedirectSyncError(null);
+    setRedirectPaymentNotice(null);
+    setRecoveredClientSecret(null);
 
     void fetch(`/api/orders/${encodeURIComponent(returnOrderId)}/sync-payment`, {
       method: "POST",
     })
       .then(async (resp) => {
+        if (resp.status === 401) {
+          await cartCtx?.markSessionExpired();
+          return;
+        }
         if (!resp.ok) {
           setRedirectSyncError(
             await readBffErrorMessage(resp, "Unable to confirm redirected payment status."),
@@ -149,6 +163,41 @@ export function CheckoutWorkspace() {
           return;
         }
         const order = (await resp.json()) as OrderDetailResponse;
+        if (order.status === "PENDING_PAYMENT") {
+          try {
+            const sessionResp = await fetch(
+              `/api/orders/${encodeURIComponent(returnOrderId)}/payment-session`,
+              { method: "GET", cache: "no-store" },
+            );
+            if (sessionResp.status === 401) {
+              await cartCtx?.markSessionExpired();
+              return;
+            }
+            if (sessionResp.ok) {
+              const session = (await sessionResp.json()) as OrderPaymentSessionResponse;
+              setRecoveredClientSecret(session.client_secret);
+              if (
+                returnRedirectStatus === "failed" ||
+                returnRedirectStatus === "requires_payment_method"
+              ) {
+                setRedirectPaymentNotice(
+                  "Payment authentication did not complete. Please verify your details and try again.",
+                );
+              }
+            } else {
+              setRedirectPaymentNotice(
+                await readBffErrorMessage(
+                  sessionResp,
+                  "Unable to reload interactive payment form. Use Verify Payment Status or inspect your order.",
+                ),
+              );
+            }
+          } catch {
+            setRedirectPaymentNotice(
+              "Unable to reload payment session right now. Use Verify Payment Status below.",
+            );
+          }
+        }
         setConvergedOrder(order);
         await cartCtx?.refreshCart();
       })
@@ -158,7 +207,7 @@ export function CheckoutWorkspace() {
       .finally(() => {
         setRedirectSyncLoading(false);
       });
-  }, [cartCtx, isAuthenticated, returnOrderId]);
+  }, [cartCtx, isAuthenticated, returnOrderId, returnRedirectStatus]);
 
   const hasCartItems = Boolean(cart && cart.items.length > 0);
   const cartSubtotalInclVat = cart?.subtotal_incl_vat ?? "";
@@ -208,6 +257,10 @@ export function CheckoutWorkspace() {
         cache: "no-store",
       });
       if (requestId !== slotsRequestSeqRef.current) {
+        return;
+      }
+      if (resp.status === 401) {
+        void cartCtx?.markSessionExpired();
         return;
       }
       if (!resp.ok) {
@@ -299,6 +352,10 @@ export function CheckoutWorkspace() {
       if (requestId !== previewRequestSeqRef.current) {
         return;
       }
+      if (resp.status === 401) {
+        void cartCtx?.markSessionExpired();
+        return;
+      }
       if (!resp.ok) {
         const errorMsg = await readBffErrorMessage(
           resp,
@@ -346,6 +403,10 @@ export function CheckoutWorkspace() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (resp.status === 401) {
+        await cartCtx?.markSessionExpired();
+        return { ok: false, error: "Your session has expired. Please sign in again." };
+      }
       if (!resp.ok) {
         return {
           ok: false,
@@ -423,6 +484,10 @@ export function CheckoutWorkspace() {
         }),
       });
 
+      if (resp.status === 401) {
+        await cartCtx?.markSessionExpired();
+        return;
+      }
       if (!resp.ok) {
         setConfirmError(await readBffErrorMessage(resp, "Unable to place order right now."));
         return;
@@ -547,16 +612,32 @@ export function CheckoutWorkspace() {
           ) : null}
 
           {convergedOrder.status === "PENDING_PAYMENT" ? (
-            <OrderPaymentPanel
-              orderId={convergedOrder.id}
-              orderNumber={convergedOrder.order_number}
-              totalAmount={convergedOrder.total_amount}
-              clientSecret={confirmedCheckout?.client_secret ?? null}
-              paymentConfig={paymentConfig}
-              paymentStatus={convergedOrder.payment?.status ?? "REQUIRES_PAYMENT"}
-              orderStatus={convergedOrder.status}
-              onOrderConverged={setConvergedOrder}
-            />
+            <div className="space-y-3">
+              {redirectPaymentNotice ? (
+                <p
+                  role="alert"
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-950"
+                >
+                  {redirectPaymentNotice}
+                </p>
+              ) : null}
+              <OrderPaymentPanel
+                orderId={convergedOrder.id}
+                orderNumber={convergedOrder.order_number}
+                totalAmount={convergedOrder.total_amount}
+                clientSecret={confirmedCheckout?.client_secret ?? recoveredClientSecret ?? null}
+                paymentConfig={paymentConfig}
+                paymentStatus={convergedOrder.payment?.status ?? "REQUIRES_PAYMENT"}
+                orderStatus={convergedOrder.status}
+                onOrderConverged={(updated) => {
+                  setConvergedOrder(updated);
+                  setRedirectPaymentNotice(null);
+                  if (updated.status !== "PENDING_PAYMENT") {
+                    setRecoveredClientSecret(null);
+                  }
+                }}
+              />
+            </div>
           ) : null}
 
           <div className="flex flex-wrap gap-3 border-t border-stone-100 pt-4">
