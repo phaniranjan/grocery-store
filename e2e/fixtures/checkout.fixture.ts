@@ -70,7 +70,15 @@ export async function prepareCollectionCheckout(
     slotIndex?: number;
   },
 ): Promise<{ slotId: string; totalAmount: string }> {
+  // Wait for StorefrontCartProvider initial auth + cart hydration before clicking Add.
+  const initialCartReady = page.waitForResponse(
+    (resp) =>
+      resp.url().includes("/api/cart") &&
+      resp.request().method() === "GET" &&
+      resp.status() === 200,
+  );
   await page.goto("/catalogue");
+  await initialCartReady;
   await addProductFromCatalogue(page, options.productName, options.quantity);
 
   if (options.promoCode) {

@@ -13,7 +13,14 @@ test.describe("Delivery Checkout with Promo & Inline Address", () => {
   }) => {
     void authenticatedCustomer;
 
+    const initialCartReady = page.waitForResponse(
+      (resp) =>
+        resp.url().includes("/api/cart") &&
+        resp.request().method() === "GET" &&
+        resp.status() === 200,
+    );
     await page.goto("/catalogue");
+    await initialCartReady;
     await addProductFromCatalogue(page, SEED_PRODUCTS.gingerBeer.name, 3);
 
     await page.goto("/cart");
