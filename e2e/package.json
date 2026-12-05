@@ -1,0 +1,16 @@
+{
+  "name": "grocery-commerce-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "playwright test",
+    "test:ui": "playwright test --ui",
+    "test:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.51.1",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2"
+  }
+}
