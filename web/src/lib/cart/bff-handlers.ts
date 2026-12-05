@@ -336,3 +336,73 @@ export async function handleCartMergePost(
     }
   });
 }
+
+export async function handleCartPromoApplyPost(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!validateSameOriginRequest(request)) {
+    return jsonCartError(403, "CSRF_ORIGIN_MISMATCH", "Cross-origin requests are not allowed.");
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return jsonCartError(400, "INVALID_REQUEST", "Invalid JSON payload.");
+  }
+
+  if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+    return jsonCartError(400, "INVALID_REQUEST", "Invalid promotion payload.");
+  }
+
+  const rawCode = (rawBody as Record<string, unknown>).code;
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
+  if (!code || code.length > 40) {
+    return jsonCartError(422, "INVALID_PROMO_CODE", "Please enter a valid promotion code.");
+  }
+
+  return withCustomerSession(cookieValue, deps, async ({ client, accessToken }) => {
+    try {
+      const data = await unwrapApiResult(
+        client.POST("/api/v1/cart/promo", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          body: { code },
+        }),
+      );
+      return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof ApiClientError) {
+        return mapCartApiError(error, "Unable to apply promotion code right now.");
+      }
+      return jsonCartError(503, "CART_SERVICE_UNAVAILABLE", "Unable to apply promotion code.");
+    }
+  });
+}
+
+export async function handleCartPromoRemoveDelete(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!validateSameOriginRequest(request)) {
+    return jsonCartError(403, "CSRF_ORIGIN_MISMATCH", "Cross-origin requests are not allowed.");
+  }
+
+  return withCustomerSession(cookieValue, deps, async ({ client, accessToken }) => {
+    try {
+      const data = await unwrapApiResult(
+        client.DELETE("/api/v1/cart/promo", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }),
+      );
+      return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof ApiClientError) {
+        return mapCartApiError(error, "Unable to remove promotion code right now.");
+      }
+      return jsonCartError(503, "CART_SERVICE_UNAVAILABLE", "Unable to remove promotion code.");
+    }
+  });
+}

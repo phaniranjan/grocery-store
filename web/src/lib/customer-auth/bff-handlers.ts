@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createApiClient, unwrapApiResult, type ApiClient } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
 import type { BffHandlerDeps } from "@/lib/auth/bff-handlers";
@@ -108,13 +109,7 @@ async function verifyCustomerIdentity(
   return { user, profile };
 }
 
-async function rotateCustomerSession(params: {
-  client: ApiClient;
-  session: StoredSession;
-  nowSec: number;
-  keyring?: SessionKeyring;
-  isProd: boolean;
-}): Promise<
+type RotateCustomerSessionResult =
   | {
       ok: true;
       user: AuthenticatedUser;
@@ -122,8 +117,70 @@ async function rotateCustomerSession(params: {
       accessToken: string;
       cookieHeader: string;
     }
-  | { ok: false; clearCookie: boolean; status: number; code: string; message: string }
-> {
+  | { ok: false; clearCookie: boolean; status: number; code: string; message: string };
+
+const inFlightCustomerRotations = new Map<string, Promise<RotateCustomerSessionResult>>();
+const fetchFnIds = new WeakMap<typeof globalThis.fetch, number>();
+let nextFetchFnId = 1;
+
+function getFetchFnId(fetchImpl: typeof globalThis.fetch): number {
+  const existing = fetchFnIds.get(fetchImpl);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const assigned = nextFetchFnId;
+  nextFetchFnId += 1;
+  fetchFnIds.set(fetchImpl, assigned);
+  return assigned;
+}
+
+async function rotateCustomerSession(params: {
+  client: ApiClient;
+  apiBaseUrl: string;
+  fetchImpl: typeof globalThis.fetch;
+  session: StoredSession;
+  nowSec: number;
+  keyring?: SessionKeyring;
+  isProd: boolean;
+}): Promise<RotateCustomerSessionResult> {
+  const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
+  if (rexp <= params.nowSec) {
+    return {
+      ok: false,
+      clearCookie: true,
+      status: 401,
+      code: "SESSION_EXPIRED",
+      message: "Your session has expired. Please sign in again.",
+    };
+  }
+
+  // Coalesce concurrent refreshes sharing the same refresh token in this BFF instance
+  // so single-use backend refresh-token rotation does not trip replay revocation.
+  const tokenDigest = createHash("sha256").update(params.session.rt).digest("hex");
+  const keyVersion = params.keyring?.activeVersion ?? "env";
+  const inflightKey = `${params.apiBaseUrl}|${getFetchFnId(params.fetchImpl)}|${params.isProd ? "1" : "0"}|${keyVersion}|${tokenDigest}`;
+
+  const existing = inFlightCustomerRotations.get(inflightKey);
+  if (existing) {
+    return existing;
+  }
+
+  const rotationPromise = executeRotateCustomerSession(params).finally(() => {
+    if (inFlightCustomerRotations.get(inflightKey) === rotationPromise) {
+      inFlightCustomerRotations.delete(inflightKey);
+    }
+  });
+  inFlightCustomerRotations.set(inflightKey, rotationPromise);
+  return rotationPromise;
+}
+
+async function executeRotateCustomerSession(params: {
+  client: ApiClient;
+  session: StoredSession;
+  nowSec: number;
+  keyring?: SessionKeyring;
+  isProd: boolean;
+}): Promise<RotateCustomerSessionResult> {
   const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
   if (rexp <= params.nowSec) {
     return {
@@ -241,9 +298,11 @@ export async function handleCustomerLoginPost(
     return jsonError(400, "INVALID_REQUEST", "Please enter both your email and password.");
   }
 
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({
-    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-    fetch: deps.fetch,
+    baseUrl: apiBaseUrl,
+    fetch: fetchImpl,
   });
 
   try {
@@ -359,9 +418,11 @@ export async function handleCustomerRegisterPost(
     );
   }
 
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({
-    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-    fetch: deps.fetch,
+    baseUrl: apiBaseUrl,
+    fetch: fetchImpl,
   });
 
   try {
@@ -458,9 +519,11 @@ export async function handleCustomerMeGet(
     );
   }
 
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({
-    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-    fetch: deps.fetch,
+    baseUrl: apiBaseUrl,
+    fetch: fetchImpl,
   });
 
   if (!isAccessTokenExpired(session, nowSec)) {
@@ -493,6 +556,8 @@ export async function handleCustomerMeGet(
 
   const rotated = await rotateCustomerSession({
     client,
+    apiBaseUrl,
+    fetchImpl,
     session,
     nowSec,
     keyring: deps.keyring,
@@ -550,9 +615,11 @@ export async function handleCustomerLogoutPost(
     );
   }
 
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({
-    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-    fetch: deps.fetch,
+    baseUrl: apiBaseUrl,
+    fetch: fetchImpl,
   });
 
   if (!isAccessTokenExpired(session, nowSec)) {
@@ -672,6 +739,8 @@ export async function withCustomerSession(
   if (isAccessTokenExpired(session, nowSec)) {
     const rotated = await rotateCustomerSession({
       client,
+      apiBaseUrl,
+      fetchImpl,
       session,
       nowSec,
       keyring: deps.keyring,
@@ -711,6 +780,8 @@ export async function withCustomerSession(
 
   const rotated = await rotateCustomerSession({
     client,
+    apiBaseUrl,
+    fetchImpl,
     session,
     nowSec,
     keyring: deps.keyring,
