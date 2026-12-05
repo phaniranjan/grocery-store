@@ -517,7 +517,7 @@ async def test_admin_manual_refund_handles_pending_failed_and_mismatched_amount(
     assert any(a.action == "ADMIN_MANUAL_REFUND_AMOUNT_MISMATCH" for a in state.audit_logs)
     mismatched_row = next(r for r in state.refunds if r.reason == "Mismatch check")
     assert mismatched_row.status == RefundStatus.PENDING.value
-    assert mismatched_row.locked_by is None
+    assert mismatched_row.locked_by == "quarantine:amount_mismatch"
 
 
 @pytest.mark.unit

@@ -23,6 +23,7 @@ from app.modules.checkout.gateway import (
     PaymentInitiationResult,
     StripePaymentIntentSnapshot,
     StripeRefundResult,
+    StripeRefundSnapshot,
 )
 from app.modules.checkout.schemas import CheckoutConfirmRequest
 from app.modules.checkout.service import CheckoutService
@@ -69,9 +70,17 @@ async def migrated_db() -> AsyncIterator[Settings]:
 class _PostgresStripeGateway:
     def __init__(self) -> None:
         self.intents: dict[str, StripePaymentIntentSnapshot] = {}
+        self.refunds: dict[str, StripeRefundSnapshot] = {}
+        self.refunds_by_idempotency_key: dict[str, StripeRefundSnapshot] = {}
         self.initiate_mode: str = "requires_payment_method"
         self.cancel_mode: str = "canceled"
+        self.next_refund_status: str = "succeeded"
+        self.next_refund_amount_delta_cents: int = 0
+        self.refund_uncertain: bool = False
+        self.record_refund_before_uncertain: bool = False
         self.refund_calls = 0
+        self.retrieve_refund_calls = 0
+        self.find_refund_by_idempotency_calls = 0
 
     async def initiate_payment(
         self,
@@ -141,13 +150,60 @@ class _PostgresStripeGateway:
         reason: str,
         idempotency_key: str,
     ) -> StripeRefundResult:
-        _ = (payment_intent_id, reason)
+        _ = reason
         self.refund_calls += 1
-        return StripeRefundResult(
-            stripe_refund_id=f"re_pg_{idempotency_key}",
-            status="succeeded",
-            amount_cents=amount_cents,
+        refund_id = f"re_pg_{idempotency_key}"
+        returned_cents = amount_cents + self.next_refund_amount_delta_cents
+        if self.refund_uncertain:
+            if self.record_refund_before_uncertain:
+                snap = StripeRefundSnapshot(
+                    stripe_refund_id=refund_id,
+                    payment_intent_id=payment_intent_id,
+                    status=self.next_refund_status,
+                    amount_cents=returned_cents,
+                    currency="EUR",
+                    idempotency_key_metadata=idempotency_key,
+                )
+                self.refunds[refund_id] = snap
+                self.refunds_by_idempotency_key[idempotency_key] = snap
+            raise ExternalServiceUnavailableError(
+                "Stripe refund network timeout", code="PAYMENT_STATUS_UNCERTAIN"
+            )
+        snap = StripeRefundSnapshot(
+            stripe_refund_id=refund_id,
+            payment_intent_id=payment_intent_id,
+            status=self.next_refund_status,
+            amount_cents=returned_cents,
+            currency="EUR",
+            idempotency_key_metadata=idempotency_key,
         )
+        self.refunds[refund_id] = snap
+        self.refunds_by_idempotency_key[idempotency_key] = snap
+        return StripeRefundResult(
+            stripe_refund_id=refund_id,
+            status=self.next_refund_status,
+            amount_cents=returned_cents,
+        )
+
+    async def retrieve_refund(
+        self,
+        *,
+        refund_id: str,
+    ) -> StripeRefundSnapshot | None:
+        self.retrieve_refund_calls += 1
+        return self.refunds.get(refund_id)
+
+    async def find_refund_by_idempotency_key(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripeRefundSnapshot | None:
+        self.find_refund_by_idempotency_calls += 1
+        snap = self.refunds_by_idempotency_key.get(idempotency_key)
+        if snap is not None and snap.payment_intent_id in (None, payment_intent_id):
+            return snap
+        return None
 
 
 @pytest.mark.integration
@@ -1637,3 +1693,583 @@ async def test_postgres_sync_payment_cancellation_expiry_and_webhook_races(
             ).one()
             assert inv_final[0] == Decimal("8.000")
             assert inv_final[1] == Decimal("0.000")
+
+
+@pytest.mark.integration
+async def test_postgres_pending_refund_recovery_convergence_mismatch_and_notifications(
+    migrated_db: Settings,
+) -> None:
+    app = create_app(migrated_db)
+    gateway = _PostgresStripeGateway()
+    app.dependency_overrides[get_payment_gateway] = lambda: gateway
+    clock = {"now": datetime.now(UTC)}
+
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
+        engine = app.state.db_engine
+        hasher = PasswordHasher()
+        cust_uid = uuid4()
+        profile_id = uuid4()
+        tax_id = uuid4()
+        cat_id = uuid4()
+        prod_id = uuid4()
+        slot_id = uuid4()
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, role, is_active) "
+                    "VALUES (:id, 'refundrec@pg.ie', :ph, 'CUSTOMER', true)"
+                ),
+                {"id": cust_uid, "ph": hasher.hash_password("RefundPass123!")},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO customer_profiles "
+                    "(id, user_id, first_name, last_name, phone, default_substitution_pref) "
+                    "VALUES (:id, :uid, 'Refund', 'Tester', '+353870007777', 'ALLOW_SIMILAR')"
+                ),
+                {"id": profile_id, "uid": cust_uid},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO tax_categories (id, code, name, rate, is_active) "
+                    "VALUES (:id, 'STANDARD_23', 'Standard', 0.2300, true)"
+                ),
+                {"id": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO store_settings "
+                    "(id, store_name, min_order_eur, delivery_fee_eur, collection_fee_eur, "
+                    "delivery_vat_mode, vat_rounding_mode, tax_config_confirmed, tax_confirmed_at, "
+                    "allowed_eircode_prefixes) "
+                    "VALUES (1, 'PG Store', 0.00, 0.00, 0.00, 'STANDARD_23', 'LINE_LEVEL', "
+                    "true, :now, ARRAY['D02'])"
+                ),
+                {"now": clock["now"]},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, sort_order, is_active) "
+                    "VALUES (:id, 'Dairy', 'dairy-pg', 1, true)"
+                ),
+                {"id": cat_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO products "
+                    "(id, category_id, tax_category_id, sku, name, slug, pricing_unit, "
+                    "unit_display_label, unit_price_incl_vat, deposit_amount_eur, is_active) "
+                    "VALUES (:id, :cid, :tid, 'PG-REC-1', 'Recovery Milk', 'rec-milk', "
+                    "'UNIT', 'each', 10.00, 0.00, true)"
+                ),
+                {"id": prod_id, "cid": cat_id, "tid": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO inventory_items (product_id, on_hand_qty, reserved_qty, version) "
+                    "VALUES (:pid, 20.000, 0.000, 1)"
+                ),
+                {"pid": prod_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO fulfilment_slots "
+                    "(id, slot_type, slot_date, starts_at, ends_at, cutoff_at, max_orders, "
+                    "reserved_count, is_blocked) "
+                    "VALUES (:id, 'COLLECTION', :sdate, :st, :en, :cut, 20, 0, false)"
+                ),
+                {
+                    "id": slot_id,
+                    "sdate": (clock["now"] + timedelta(days=2)).date(),
+                    "st": clock["now"] + timedelta(days=2),
+                    "en": clock["now"] + timedelta(days=2, hours=2),
+                    "cut": clock["now"] + timedelta(days=2) - timedelta(hours=1),
+                },
+            )
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "refundrec@pg.ie", "password": "RefundPass123!"},
+        )
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        async def _confirm_paid_order(key: str) -> tuple[UUID, str, int]:
+            await client.post(
+                "/api/v1/cart/items",
+                json={"product_id": str(prod_id), "quantity": "1"},
+                headers=hdr,
+            )
+            conf = (
+                await client.post(
+                    "/api/v1/checkout/confirm",
+                    json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                    headers={**hdr, "Idempotency-Key": key},
+                )
+            ).json()
+            oid = conf["order_id"]
+            pi_id = conf["payment_intent_id"]
+            amt_cents = to_stripe_cents(Decimal(conf["total_amount"]))
+            gateway.intents[pi_id] = StripePaymentIntentSnapshot(
+                payment_intent_id=pi_id,
+                status="succeeded",
+                amount_cents=amt_cents,
+                currency="EUR",
+                client_secret=conf["client_secret"],
+                order_id_metadata=oid,
+                amount_received_cents=amt_cents,
+            )
+            sync_resp = await client.post(f"/api/v1/orders/{oid}/sync-payment", headers=hdr)
+            assert sync_resp.status_code == 200
+            return UUID(oid), pi_id, amt_cents
+
+        lifecycle = PaymentLifecycleService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(app.state.session_factory),
+            gateway=gateway,
+            webhook_secret=_WEBHOOK_SECRET,
+            now_fn=lambda: clock["now"],
+        )
+
+        # Case 1: Stripe returns "pending" on cancel, webhook lost -> worker polls retrieve_refund
+        o1, pi1, cents1 = await _confirm_paid_order("pg-rec-ord-1")
+        gateway.next_refund_status = "pending"
+        cancel1 = await client.post(
+            f"/api/v1/orders/{o1}/cancel",
+            json={"reason": "Plans changed"},
+            headers={**hdr, "Idempotency-Key": "pg-cancel-1"},
+        )
+        assert cancel1.status_code == 200
+        async with engine.connect() as conn:
+            row1 = (
+                await conn.execute(
+                    text("SELECT id, stripe_refund_id, status FROM refunds WHERE order_id = :oid"),
+                    {"oid": o1},
+                )
+            ).one()
+            pmt1 = (
+                await conn.execute(
+                    text("SELECT status, amount_refunded FROM payments WHERE order_id = :oid"),
+                    {"oid": o1},
+                )
+            ).one()
+            cancel_mail_cnt = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_cancelled:{o1}"},
+            )
+        assert row1[1] is not None
+        assert row1[2] == "PENDING"
+        assert pmt1[0] == "SUCCEEDED"
+        assert pmt1[1] == Decimal("0.00")
+        assert cancel_mail_cnt == 0
+
+        # Worker checks while still pending -> 0 extra create_refund calls
+        clock["now"] = clock["now"] + timedelta(minutes=2)
+        calls_before_poll = gateway.refund_calls
+        summary_still_pend = await lifecycle.recover_stale_payments()
+        assert summary_still_pend.reconciled_pending_refunds == 0
+        assert gateway.refund_calls == calls_before_poll
+        assert gateway.retrieve_refund_calls == 1
+
+        # Stripe converges to succeeded (without webhook) -> worker finalizes + emits email
+        stored_re_1 = row1[1]
+        gateway.refunds[stored_re_1] = StripeRefundSnapshot(
+            stripe_refund_id=stored_re_1,
+            payment_intent_id=pi1,
+            status="succeeded",
+            amount_cents=cents1,
+            currency="EUR",
+            idempotency_key_metadata=f"refund_{row1[0]}",
+        )
+        summary_done = await lifecycle.recover_stale_payments()
+        assert summary_done.reconciled_pending_refunds == 1
+        assert gateway.refund_calls == calls_before_poll
+        assert gateway.retrieve_refund_calls == 2
+        async with engine.connect() as conn:
+            row1_after = (
+                await conn.execute(
+                    text("SELECT status, locked_by FROM refunds WHERE id = :rid"),
+                    {"rid": row1[0]},
+                )
+            ).one()
+            pmt1_after = (
+                await conn.execute(
+                    text("SELECT status, amount_refunded FROM payments WHERE order_id = :oid"),
+                    {"oid": o1},
+                )
+            ).one()
+            cancel_mail_after = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_cancelled:{o1}"},
+            )
+        assert row1_after[0] == "SUCCEEDED"
+        assert row1_after[1] is None
+        assert pmt1_after[0] == "REFUNDED"
+        assert pmt1_after[1] == Decimal("10.00")
+        assert cancel_mail_after == 1
+
+        # Case 2: Pending refund with stored ID converges to failed -> marks FAILED, 0 email
+        gateway.next_refund_status = "pending"
+        o2, pi2, cents2 = await _confirm_paid_order("pg-rec-ord-2")
+        cancel2 = await client.post(
+            f"/api/v1/orders/{o2}/cancel",
+            json={"reason": "Second cancel"},
+            headers={**hdr, "Idempotency-Key": "pg-cancel-2"},
+        )
+        assert cancel2.status_code == 200
+        async with engine.connect() as conn:
+            row2 = (
+                await conn.execute(
+                    text("SELECT id, stripe_refund_id FROM refunds WHERE order_id = :oid"),
+                    {"oid": o2},
+                )
+            ).one()
+        gateway.refunds[row2[1]] = StripeRefundSnapshot(
+            stripe_refund_id=row2[1],
+            payment_intent_id=pi2,
+            status="failed",
+            amount_cents=cents2,
+            currency="EUR",
+        )
+        clock["now"] = clock["now"] + timedelta(minutes=2)
+        summary_fail = await lifecycle.recover_stale_payments()
+        assert summary_fail.failed_pending_refunds == 1
+        async with engine.connect() as conn:
+            row2_status = await conn.scalar(
+                text("SELECT status FROM refunds WHERE id = :rid"), {"rid": row2[0]}
+            )
+            pmt2_amt = await conn.scalar(
+                text("SELECT amount_refunded FROM payments WHERE order_id = :oid"), {"oid": o2}
+            )
+            mail2_cnt = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_cancelled:{o2}"},
+            )
+        assert row2_status == "FAILED"
+        assert pmt2_amt == Decimal("0.00")
+        assert mail2_cnt == 0
+
+        # Case 3: Ambiguous create_refund timeout (stripe_refund_id=NULL in DB) reconciled by key
+        o3, _pi3, _c3 = await _confirm_paid_order("pg-rec-ord-3")
+        gateway.next_refund_status = "succeeded"
+        gateway.refund_uncertain = True
+        gateway.record_refund_before_uncertain = True
+        cancel3 = await client.post(
+            f"/api/v1/orders/{o3}/cancel",
+            json={"reason": "Network glitch"},
+            headers={**hdr, "Idempotency-Key": "pg-cancel-3"},
+        )
+        assert cancel3.status_code == 200
+        gateway.refund_uncertain = False
+        gateway.record_refund_before_uncertain = False
+        calls_after_ambig = gateway.refund_calls
+        clock["now"] = clock["now"] + timedelta(minutes=2)
+        summary_ambig = await lifecycle.recover_stale_payments()
+        assert summary_ambig.reconciled_pending_refunds == 1
+        assert gateway.refund_calls == calls_after_ambig
+        assert gateway.find_refund_by_idempotency_calls == 1
+        async with engine.connect() as conn:
+            pmt3_after = (
+                await conn.execute(
+                    text("SELECT status, amount_refunded FROM payments WHERE order_id = :oid"),
+                    {"oid": o3},
+                )
+            ).one()
+            mail3_cnt = await conn.scalar(
+                text("SELECT count(*) FROM outbox_jobs WHERE dedupe_key = :dk"),
+                {"dk": f"order_cancelled:{o3}"},
+            )
+        assert pmt3_after[0] == "REFUNDED"
+        assert pmt3_after[1] == Decimal("10.00")
+        assert mail3_cnt == 1
+
+        # Case 4: AMOUNT_MISMATCH quarantines row and prevents blind retries in Postgres
+        o4, _pi4, _c4 = await _confirm_paid_order("pg-rec-ord-4")
+        gateway.next_refund_amount_delta_cents = -100
+        cancel4 = await client.post(
+            f"/api/v1/orders/{o4}/cancel",
+            json={"reason": "Mismatch guard"},
+            headers={**hdr, "Idempotency-Key": "pg-cancel-4"},
+        )
+        assert cancel4.status_code == 200
+        gateway.next_refund_amount_delta_cents = 0
+        async with engine.connect() as conn:
+            row4 = (
+                await conn.execute(
+                    text("SELECT status, locked_by FROM refunds WHERE order_id = :oid"),
+                    {"oid": o4},
+                )
+            ).one()
+            pmt4_amt = await conn.scalar(
+                text("SELECT amount_refunded FROM payments WHERE order_id = :oid"), {"oid": o4}
+            )
+        assert row4[0] == "PENDING"
+        assert row4[1] == "quarantine:amount_mismatch"
+        assert pmt4_amt == Decimal("0.00")
+
+        calls_before_quarantined = (
+            gateway.refund_calls,
+            gateway.retrieve_refund_calls,
+            gateway.find_refund_by_idempotency_calls,
+        )
+        clock["now"] = clock["now"] + timedelta(minutes=2)
+        summary_quar = await lifecycle.recover_stale_payments()
+        assert summary_quar.reconciled_pending_refunds == 0
+        assert (
+            gateway.refund_calls,
+            gateway.retrieve_refund_calls,
+            gateway.find_refund_by_idempotency_calls,
+        ) == calls_before_quarantined
+
+
+@pytest.mark.integration
+async def test_postgres_payment_session_reservation_coverage_and_races(
+    migrated_db: Settings,
+) -> None:
+    class _BarrierSessionPgGateway(_PostgresStripeGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.pause_next = False
+
+        async def retrieve_payment_intent(
+            self, *, payment_intent_id: str
+        ) -> StripePaymentIntentSnapshot | None:
+            if self.pause_next:
+                self.pause_next = False
+                self.entered.set()
+                await self.release.wait()
+            return await super().retrieve_payment_intent(payment_intent_id=payment_intent_id)
+
+    gateway = _BarrierSessionPgGateway()
+    app = create_app(migrated_db)
+    app.dependency_overrides[get_payment_gateway] = lambda: gateway
+
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
+        engine = app.state.db_engine
+        hasher = PasswordHasher()
+        cust_uid = uuid4()
+        profile_id = uuid4()
+        tax_id = uuid4()
+        cat_id = uuid4()
+        prod_a_id = uuid4()
+        prod_b_id = uuid4()
+        slot_id = uuid4()
+        now = datetime.now(UTC)
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, role, is_active) "
+                    "VALUES (:id, 'paysess@pg.ie', :ph, 'CUSTOMER', true)"
+                ),
+                {"id": cust_uid, "ph": hasher.hash_password("SessPass123!")},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO customer_profiles "
+                    "(id, user_id, first_name, last_name, phone, default_substitution_pref) "
+                    "VALUES (:id, :uid, 'Session', 'Tester', '+353870008888', 'ALLOW_SIMILAR')"
+                ),
+                {"id": profile_id, "uid": cust_uid},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO tax_categories (id, code, name, rate, is_active) "
+                    "VALUES (:id, 'STANDARD_23', 'Standard', 0.2300, true)"
+                ),
+                {"id": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO store_settings "
+                    "(id, store_name, min_order_eur, delivery_fee_eur, collection_fee_eur, "
+                    "delivery_vat_mode, vat_rounding_mode, tax_config_confirmed, tax_confirmed_at, "
+                    "allowed_eircode_prefixes) "
+                    "VALUES (1, 'PG Store', 0.00, 0.00, 0.00, 'STANDARD_23', 'LINE_LEVEL', "
+                    "true, :now, ARRAY['D02'])"
+                ),
+                {"now": now},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, sort_order, is_active) "
+                    "VALUES (:id, 'Bakery', 'bakery-pg', 1, true)"
+                ),
+                {"id": cat_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO products "
+                    "(id, category_id, tax_category_id, sku, name, slug, pricing_unit, "
+                    "unit_display_label, unit_price_incl_vat, deposit_amount_eur, is_active) "
+                    "VALUES "
+                    "(:pa, :cid, :tid, 'SESS-A', 'Bread', 'sess-bread', 'UNIT', 'each', "
+                    "4.00, 0.00, true), "
+                    "(:pb, :cid, :tid, 'SESS-B', 'Jam', 'sess-jam', 'UNIT', 'each', "
+                    "3.00, 0.00, true)"
+                ),
+                {"pa": prod_a_id, "pb": prod_b_id, "cid": cat_id, "tid": tax_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO inventory_items (product_id, on_hand_qty, reserved_qty, version) "
+                    "VALUES (:pa, 20.000, 0.000, 1), (:pb, 20.000, 0.000, 1)"
+                ),
+                {"pa": prod_a_id, "pb": prod_b_id},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO fulfilment_slots "
+                    "(id, slot_type, slot_date, starts_at, ends_at, cutoff_at, max_orders, "
+                    "reserved_count, is_blocked) "
+                    "VALUES (:id, 'COLLECTION', :sdate, :st, :en, :cut, 20, 0, false)"
+                ),
+                {
+                    "id": slot_id,
+                    "sdate": (now + timedelta(days=2)).date(),
+                    "st": now + timedelta(days=2),
+                    "en": now + timedelta(days=2, hours=2),
+                    "cut": now + timedelta(days=2) - timedelta(hours=1),
+                },
+            )
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "paysess@pg.ie", "password": "SessPass123!"},
+        )
+        hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        await client.post(
+            "/api/v1/cart/items",
+            json={"product_id": str(prod_a_id), "quantity": "2"},
+            headers=hdr,
+        )
+        await client.post(
+            "/api/v1/cart/items",
+            json={"product_id": str(prod_b_id), "quantity": "1"},
+            headers=hdr,
+        )
+        conf1 = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-sess-1"},
+            )
+        ).json()
+        o1 = conf1["order_id"]
+
+        # 1. Partial quantity reservation -> 409 RESERVATION_NOT_ACTIVE
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE stock_reservations SET quantity = 1.000 "
+                    "WHERE order_id = :oid AND product_id = :pa"
+                ),
+                {"oid": UUID(o1), "pa": prod_a_id},
+            )
+        r_partial = await client.get(f"/api/v1/orders/{o1}/payment-session", headers=hdr)
+        assert r_partial.status_code == 409
+        assert r_partial.json()["error"]["code"] == "RESERVATION_NOT_ACTIVE"
+
+        # Restore quantity, expire only prod_b -> mixed active/expired -> 409 RESERVATION_NOT_ACTIVE
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE stock_reservations SET quantity = 2.000 "
+                    "WHERE order_id = :oid AND product_id = :pa"
+                ),
+                {"oid": UUID(o1), "pa": prod_a_id},
+            )
+            await conn.execute(
+                text(
+                    "UPDATE stock_reservations SET expires_at = :past "
+                    "WHERE order_id = :oid AND product_id = :pb"
+                ),
+                {"oid": UUID(o1), "pb": prod_b_id, "past": now - timedelta(minutes=1)},
+            )
+        r_mixed = await client.get(f"/api/v1/orders/{o1}/payment-session", headers=hdr)
+        assert r_mixed.status_code == 409
+        assert r_mixed.json()["error"]["code"] == "RESERVATION_NOT_ACTIVE"
+
+        # Missing reservation for prod_b -> 409 RESERVATION_NOT_ACTIVE
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "DELETE FROM stock_reservations WHERE order_id = :oid AND product_id = :pb"
+                ),
+                {"oid": UUID(o1), "pb": prod_b_id},
+            )
+        r_missing = await client.get(f"/api/v1/orders/{o1}/payment-session", headers=hdr)
+        assert r_missing.status_code == 409
+        assert r_missing.json()["error"]["code"] == "RESERVATION_NOT_ACTIVE"
+
+        # 2. Race during Stripe retrieve: order expires -> Phase 3 rejects RESERVATION_NOT_ACTIVE
+        await client.post(
+            "/api/v1/cart/items",
+            json={"product_id": str(prod_a_id), "quantity": "1"},
+            headers=hdr,
+        )
+        conf2 = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-sess-2"},
+            )
+        ).json()
+        o2 = conf2["order_id"]
+        gateway.pause_next = True
+        sess_task_exp = asyncio.create_task(
+            client.get(f"/api/v1/orders/{o2}/payment-session", headers=hdr)
+        )
+        await gateway.entered.wait()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE stock_reservations SET expires_at = :past WHERE order_id = :oid"),
+                {"oid": UUID(o2), "past": now - timedelta(minutes=10)},
+            )
+        gateway.release.set()
+        resp_exp = await sess_task_exp
+        assert resp_exp.status_code == 409
+        assert resp_exp.json()["error"]["code"] == "RESERVATION_NOT_ACTIVE"
+
+        # 3. Race during Stripe retrieve: order canceled -> Phase 3 rejects state transition
+        await client.post(
+            "/api/v1/cart/items",
+            json={"product_id": str(prod_a_id), "quantity": "1"},
+            headers=hdr,
+        )
+        conf3 = (
+            await client.post(
+                "/api/v1/checkout/confirm",
+                json={"fulfilment_type": "COLLECTION", "slot_id": str(slot_id)},
+                headers={**hdr, "Idempotency-Key": "pg-sess-3"},
+            )
+        ).json()
+        o3 = conf3["order_id"]
+        gateway.entered.clear()
+        gateway.release.clear()
+        gateway.pause_next = True
+        sess_task_cancel = asyncio.create_task(
+            client.get(f"/api/v1/orders/{o3}/payment-session", headers=hdr)
+        )
+        await gateway.entered.wait()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE orders SET status = 'CANCELLED' WHERE id = :oid"),
+                {"oid": UUID(o3)},
+            )
+            await conn.execute(
+                text("UPDATE payments SET status = 'CANCELLED' WHERE order_id = :oid"),
+                {"oid": UUID(o3)},
+            )
+        gateway.release.set()
+        resp_cancel = await sess_task_cancel
+        assert resp_cancel.status_code == 409
+        assert resp_cancel.json()["error"]["code"] == "ORDER_NOT_PENDING_PAYMENT"

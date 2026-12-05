@@ -1085,7 +1085,10 @@ async def test_orders_execute_refund_classifies_pending_failed_and_amount_mismat
     assert cancelled.payment.status == PaymentStatus.SUCCEEDED
     refund_row = next(r for r in state.refunds if r.order_id == order_id)
     assert refund_row.status == expected_status.value
-    assert refund_row.locked_by is None
+    if amount_delta_cents != 0:
+        assert refund_row.locked_by == "quarantine:amount_mismatch"
+    else:
+        assert refund_row.locked_by is None
     assert refund_row.lease_expires_at is None
     if expected_status == RefundStatus.PENDING and amount_delta_cents == 0:
         assert refund_row.stripe_refund_id == "re_custom_1"
@@ -1152,3 +1155,106 @@ async def test_picking_adjustment_refund_outbox_email_renders_clean_template() -
     assert "Store notification" not in rendered.subject
     assert "{" not in rendered.body_text
     assert "partial refund of EUR 5.00" in rendered.body_text
+
+
+@pytest.mark.unit
+async def test_orders_refund_distinguishes_definitive_rejection_from_uncertain_transport() -> None:
+    from app.core.exceptions import ExternalServiceUnavailableError, ValidationDomainError
+    from app.modules.payments.service import PaymentLifecycleService
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_def_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+
+    class _OutcomeSwitchGateway(_RecordingStripeGateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mode: str = "definitive_reject"
+
+        async def create_refund(
+            self,
+            *,
+            payment_intent_id: str,
+            amount_cents: int,
+            reason: str,
+            idempotency_key: str,
+        ) -> Any:
+            if self.mode == "definitive_reject":
+                raise ValidationDomainError(
+                    "Charge already refunded", code="STRIPE_REFUND_REJECTED"
+                )
+            if self.mode == "uncertain_timeout":
+                self.refund_calls += 1
+                # Simulate Stripe having recorded the refund despite client timeout
+                from app.modules.checkout.gateway import StripeRefundSnapshot
+
+                snap = StripeRefundSnapshot(
+                    stripe_refund_id=f"re_timeout_{idempotency_key}",
+                    payment_intent_id=payment_intent_id,
+                    status="succeeded",
+                    amount_cents=amount_cents,
+                    currency="EUR",
+                    idempotency_key_metadata=idempotency_key,
+                )
+                self.refunds[snap.stripe_refund_id] = snap
+                self.refunds_by_idempotency_key[idempotency_key] = snap
+                raise ExternalServiceUnavailableError(
+                    "Read timeout waiting for Stripe refund response",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            return await super().create_refund(
+                payment_intent_id=payment_intent_id,
+                amount_cents=amount_cents,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+    gw = _OutcomeSwitchGateway()
+    svc, _ = _build_service(state, gw)
+
+    # 1. Definitive rejection marks refund FAILED immediately without transport retry
+    await svc.cancel_customer_order(user_id, order_def_id, CustomerOrderCancelRequest())
+    def_refund = next(r for r in state.refunds if r.order_id == order_def_id)
+    assert def_refund.status == RefundStatus.FAILED.value
+    assert def_refund.locked_by is None
+    assert state.payments[order_def_id].amount_refunded == Decimal("0.00")
+
+    # 2. Uncertain transport outcome preserves PENDING + released lease, reconciled without dupes
+    order_unc_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    gw.mode = "uncertain_timeout"
+    await svc.cancel_customer_order(user_id, order_unc_id, CustomerOrderCancelRequest())
+    unc_refund = next(r for r in state.refunds if r.order_id == order_unc_id)
+    assert unc_refund.status == RefundStatus.PENDING.value
+    assert unc_refund.locked_by is None
+    assert state.payments[order_unc_id].amount_refunded == Decimal("0.00")
+    calls_after_timeout = gw.refund_calls
+
+    state.now = now + timedelta(minutes=5)
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        gateway=gw,
+        webhook_secret="whsec_unit_test_secret_1234567890",
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    summary = await payment_svc.recover_stale_payments()
+    assert summary.reconciled_pending_refunds == 1
+    assert gw.refund_calls == calls_after_timeout
+    assert gw.find_refund_by_idempotency_calls == 1
+    assert unc_refund.status == RefundStatus.SUCCEEDED.value
+    assert state.payments[order_unc_id].status == PaymentStatus.REFUNDED.value
+    assert any(j.dedupe_key == f"order_cancelled:{order_unc_id}" for j in state.outbox_jobs)

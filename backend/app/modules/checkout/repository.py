@@ -143,6 +143,10 @@ class CheckoutRepository(Protocol):
 
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None: ...
 
+    async def list_order_items(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[OrderItemModel]: ...
+
     async def add_order_status_history(self, entry: OrderStatusHistoryModel) -> None: ...
 
     async def add_delivery_fulfilment(self, entry: DeliveryFulfilmentModel) -> None: ...
@@ -438,6 +442,18 @@ class SqlAlchemyCheckoutRepository:
     async def add_order_items(self, items: Sequence[OrderItemModel]) -> None:
         for item in items:
             self._session.add(item)
+
+    async def list_order_items(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[OrderItemModel]:
+        stmt = (
+            select(OrderItemModel)
+            .where(OrderItemModel.order_id == order_id)
+            .order_by(OrderItemModel.id.asc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return list((await self._session.scalars(stmt)).all())
 
     async def add_order_status_history(self, entry: OrderStatusHistoryModel) -> None:
         self._session.add(entry)

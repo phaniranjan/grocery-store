@@ -1164,6 +1164,8 @@ class OrdersService:
                             )
                         )
                 elif classification == "AMOUNT_MISMATCH":
+                    target_refund.locked_by = "quarantine:amount_mismatch"
+                    target_refund.lease_expires_at = None
                     if order is not None:
                         await repo.add_audit_log(
                             AuditLogModel(

@@ -119,6 +119,19 @@ class StripeOperationsGateway(PaymentInitiationGateway, Protocol):
         idempotency_key: str,
     ) -> StripeRefundResult: ...
 
+    async def retrieve_refund(
+        self,
+        *,
+        refund_id: str,
+    ) -> StripeRefundSnapshot | None: ...
+
+    async def find_refund_by_idempotency_key(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripeRefundSnapshot | None: ...
+
 
 class StripeReconciliationGateway(Protocol):
     """Read-only Stripe list port for daily payment and refund reconciliation."""
@@ -535,6 +548,86 @@ class StripeHttpPaymentGateway:
             code="PAYMENT_STATUS_UNCERTAIN",
         )
 
+    async def retrieve_refund(
+        self,
+        *,
+        refund_id: str,
+    ) -> StripeRefundSnapshot | None:
+        response = await self._request("GET", f"/v1/refunds/{refund_id}")
+        if response.status_code == 404:
+            return None
+        if (
+            response.status_code in _RETRYABLE_UNCERTAIN_HTTP_CODES
+            or response.status_code >= 500
+            or response.status_code != 200
+        ):
+            raise ExternalServiceUnavailableError(
+                "Unable to retrieve authoritative Refund state from Stripe.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ExternalServiceUnavailableError(
+                "Invalid JSON response from Stripe Refund retrieve.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ExternalServiceUnavailableError(
+                "Unexpected Stripe Refund response structure.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+        return _snapshot_from_refund_payload(payload)
+
+    async def find_refund_by_idempotency_key(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripeRefundSnapshot | None:
+        target_key = idempotency_key[:500]
+        starting_after: str | None = None
+        while True:
+            params: dict[str, str] = {
+                "payment_intent": payment_intent_id,
+                "limit": "100",
+            }
+            if starting_after is not None:
+                params["starting_after"] = starting_after
+            response = await self._request("GET", "/v1/refunds", params=params)
+            if response.status_code != 200:
+                raise ExternalServiceUnavailableError(
+                    "Unable to query Stripe refunds by PaymentIntent.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise ExternalServiceUnavailableError(
+                    "Invalid JSON response from Stripe /v1/refunds.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                ) from exc
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise ExternalServiceUnavailableError(
+                    "Unexpected Stripe list response structure from /v1/refunds.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            page = [item for item in body["data"] if isinstance(item, dict)]
+            for item in page:
+                snapshot = _snapshot_from_refund_payload(item)
+                if (
+                    snapshot.idempotency_key_metadata == target_key
+                    and snapshot.payment_intent_id in (None, payment_intent_id)
+                ):
+                    return snapshot
+            if not body.get("has_more") or not page:
+                break
+            last_id = page[-1].get("id")
+            if not isinstance(last_id, str) or not last_id:
+                break
+            starting_after = last_id
+        return None
+
     async def _list_paginated(
         self,
         path: str,
@@ -710,6 +803,25 @@ class DeferredPaymentGateway:
             status="succeeded",
             amount_cents=amount_cents,
         )
+
+    async def retrieve_refund(
+        self,
+        *,
+        refund_id: str,
+    ) -> StripeRefundSnapshot | None:
+        _ = refund_id
+        self._require_non_prod_env()
+        return None
+
+    async def find_refund_by_idempotency_key(
+        self,
+        *,
+        payment_intent_id: str,
+        idempotency_key: str,
+    ) -> StripeRefundSnapshot | None:
+        _ = (payment_intent_id, idempotency_key)
+        self._require_non_prod_env()
+        return None
 
     async def list_payment_intents(
         self,
