@@ -24,15 +24,72 @@ export async function selectFirstAvailableSlot(
   page: Page,
   fulfilmentType: "DELIVERY" | "COLLECTION",
 ): Promise<void> {
+  await selectSlotAndCapturePreview(page, fulfilmentType, 0);
+}
+
+export async function selectSlotAndCapturePreview(
+  page: Page,
+  fulfilmentType: "DELIVERY" | "COLLECTION",
+  slotIndex = 0,
+): Promise<{ slotId: string; totalAmount: string }> {
   const groupLabel =
     fulfilmentType === "DELIVERY"
       ? "Available delivery slots"
       : "Available collection slots";
   const slotGroup = page.getByRole("radiogroup", { name: groupLabel });
-  const firstSlot = slotGroup.locator('button[role="radio"]:not([disabled])').first();
-  await expect(firstSlot).toBeVisible();
-  await firstSlot.click();
-  await expect(firstSlot).toHaveAttribute("aria-checked", "true");
+  const targetSlot = slotGroup.locator('button[role="radio"]:not([disabled])').nth(slotIndex);
+  await expect(targetSlot).toBeVisible();
+
+  const previewPromise = page.waitForResponse(
+    (resp) =>
+      resp.url().includes("/api/checkout/preview") &&
+      resp.request().method() === "POST" &&
+      resp.status() === 200,
+  );
+  await targetSlot.click();
+  await expect(targetSlot).toHaveAttribute("aria-checked", "true");
+
+  const previewResp = await previewPromise;
+  const previewJson = (await previewResp.json()) as {
+    slot_id: string;
+    total_amount: string;
+  };
+  await expect(page.getByText("Live Quote", { exact: true })).toBeVisible();
+  return {
+    slotId: previewJson.slot_id,
+    totalAmount: previewJson.total_amount,
+  };
+}
+
+export async function prepareCollectionCheckout(
+  page: Page,
+  options: {
+    productName: string;
+    quantity: number;
+    promoCode?: string;
+    slotIndex?: number;
+  },
+): Promise<{ slotId: string; totalAmount: string }> {
+  await page.goto("/catalogue");
+  await addProductFromCatalogue(page, options.productName, options.quantity);
+
+  if (options.promoCode) {
+    await page.goto("/cart");
+    await page.getByLabel("Promo code").fill(options.promoCode);
+    await page.getByRole("button", { name: "Apply" }).click();
+    await expect(page.getByText(options.promoCode, { exact: true })).toBeVisible();
+    await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+    await page.getByRole("link", { name: "Proceed to Checkout" }).click();
+  } else {
+    await page.goto("/checkout");
+  }
+
+  await expect(page).toHaveURL(/\/checkout/);
+  await expect(
+    page.getByRole("heading", { name: "Delivery, Slot & Order Review" }),
+  ).toBeVisible();
+  await page.getByRole("radio", { name: /Store Collection/i }).click();
+  return selectSlotAndCapturePreview(page, "COLLECTION", options.slotIndex ?? 0);
 }
 
 export async function fillInlineCheckoutAddress(
