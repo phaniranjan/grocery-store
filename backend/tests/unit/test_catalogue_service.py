@@ -519,8 +519,7 @@ async def test_list_category_tree_builds_dtos_before_uow_session_closes() -> Non
         async def list_active_categories(self) -> list[CategoryModel]:
             categories = await super().list_active_categories()
             return [
-                cast(CategoryModel, _DetachedGuardCategory(cat, self._uow))
-                for cat in categories
+                cast(CategoryModel, _DetachedGuardCategory(cat, self._uow)) for cat in categories
             ]
 
     uow_log: list[_ClosingUoW] = []
