@@ -20,6 +20,48 @@ export async function addProductFromCatalogue(
   }
 }
 
+export async function waitForAuthenticatedCatalogueLoad(
+  page: Page,
+  urlPath = "/catalogue",
+): Promise<void> {
+  const initialCartReady = page.waitForResponse(
+    (resp) =>
+      resp.url().includes("/api/cart") &&
+      resp.request().method() === "GET" &&
+      resp.status() === 200,
+  );
+  await page.goto(urlPath);
+  await initialCartReady;
+}
+
+export async function addProductFromDetailPage(
+  page: Page,
+  productName: string,
+  options: {
+    quantity: string;
+    substitutionPref?: "ALLOW_SIMILAR" | "REFUND";
+  },
+): Promise<void> {
+  await waitForAuthenticatedCatalogueLoad(page, "/catalogue");
+  await page.getByRole("link", { name: productName, exact: true }).click();
+  await expect(page).toHaveURL(/\/products\/[0-9a-f-]+$/);
+  await expect(page.getByRole("heading", { name: productName, exact: true })).toBeVisible();
+
+  const qtyInput = page.getByLabel(/^Quantity \(/);
+  await qtyInput.fill(options.quantity);
+
+  if (options.substitutionPref) {
+    await page
+      .getByLabel("If unavailable during picking")
+      .selectOption(options.substitutionPref);
+  }
+
+  const addBtn = page.getByRole("button", { name: "Add to Cart" });
+  await expect(addBtn).toBeEnabled();
+  await addBtn.click();
+  await expect(page.getByText(`Added ${productName} to cart.`)).toBeVisible();
+}
+
 export async function selectFirstAvailableSlot(
   page: Page,
   fulfilmentType: "DELIVERY" | "COLLECTION",
@@ -71,14 +113,7 @@ export async function prepareCollectionCheckout(
   },
 ): Promise<{ slotId: string; totalAmount: string }> {
   // Wait for StorefrontCartProvider initial auth + cart hydration before clicking Add.
-  const initialCartReady = page.waitForResponse(
-    (resp) =>
-      resp.url().includes("/api/cart") &&
-      resp.request().method() === "GET" &&
-      resp.status() === 200,
-  );
-  await page.goto("/catalogue");
-  await initialCartReady;
+  await waitForAuthenticatedCatalogueLoad(page, "/catalogue");
   await addProductFromCatalogue(page, options.productName, options.quantity);
 
   if (options.promoCode) {

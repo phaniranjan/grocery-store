@@ -58,6 +58,7 @@ export interface DbCustomerSnapshot {
     job_type: string;
     dedupe_key: string | null;
     status: string;
+    event: string | null;
     order_id_in_payload: string | null;
   }>;
   inventory_movements: Array<{
@@ -66,6 +67,31 @@ export interface DbCustomerSnapshot {
     delta_qty: string;
     reason: string;
     reference_id: string | null;
+  }>;
+  refunds: Array<{
+    id: string;
+    order_id: string;
+    stripe_refund_id: string | null;
+    amount: string;
+    reason: string;
+    status: string;
+  }>;
+  substitutions: Array<{
+    id: string;
+    order_id: string;
+    order_item_id: string;
+    original_product_id: string;
+    substitute_product_id: string;
+    substitute_name_snapshot: string;
+    refund_delta_eur: string;
+  }>;
+  delivery_attempts: Array<{
+    id: string;
+    order_id: string;
+    attempt_number: number;
+    driver_name: string;
+    outcome: string;
+    failure_reason: string | null;
   }>;
 }
 
