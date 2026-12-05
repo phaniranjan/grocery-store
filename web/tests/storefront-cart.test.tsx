@@ -16,6 +16,7 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => mockSearchParams,
 }));
 
+import { SiteHeader } from "@/components/layout/site-header";
 import { AddToCartControl } from "@/components/storefront/add-to-cart-control";
 import { StorefrontCartProvider } from "@/components/storefront/cart-provider";
 import { CartWorkspace } from "@/components/storefront/cart-workspace";
@@ -676,6 +677,7 @@ describe("Storefront cart UI flows", () => {
 
     render(
       <StorefrontCartProvider>
+        <SiteHeader variant="storefront" />
         <CartWorkspace />
       </StorefrontCartProvider>,
     );
@@ -687,7 +689,13 @@ describe("Storefront cart UI flows", () => {
     fireEvent.click(screen.getByRole("button", { name: /^remove$/i }));
 
     await waitFor(() => {
-      expect(screen.getByRole("link", { name: /sign in to checkout/i })).toBeInTheDocument();
+      expect(
+        screen.getByText(/your session has expired\. please sign in again\./i),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /^sign in$/i })).toHaveAttribute(
+        "href",
+        "/account",
+      );
     });
   });
 });

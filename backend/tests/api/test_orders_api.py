@@ -649,13 +649,13 @@ async def test_payment_session_endpoint_authorization_and_secret_isolation() -> 
     )
 
     cust_tok = create_access_token(
-        user_id=cust_user_id,
+        subject=str(cust_user_id),
         role=UserRole.CUSTOMER,
         settings=settings,
         now=now,
     )
     other_tok = create_access_token(
-        user_id=other_user_id,
+        subject=str(other_user_id),
         role=UserRole.CUSTOMER,
         settings=settings,
         now=now,

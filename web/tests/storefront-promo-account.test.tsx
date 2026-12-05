@@ -732,10 +732,10 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /save preferences/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /save profile/i })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /save preferences/i }));
+    fireEvent.click(screen.getByRole("button", { name: /save profile/i }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /sign in & sync cart/i })).toBeInTheDocument();

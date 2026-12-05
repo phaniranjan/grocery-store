@@ -1144,7 +1144,11 @@ async def test_picking_adjustment_refund_outbox_email_renders_clean_template() -
     expected_dedupe_key = f"picking_adjustment_refund:{order_id}"
     adjustment_jobs = [job for job in state.outbox_jobs if job.dedupe_key == expected_dedupe_key]
     assert len(adjustment_jobs) == 1
-    rendered = render_outbox_email(adjustment_jobs[0].payload)
+    rendered = render_outbox_email(
+        adjustment_jobs[0].job_type,
+        adjustment_jobs[0].payload,
+        outbox_encryption_key="test-key-not-used",
+    )
     assert "Store notification" not in rendered.subject
     assert "{" not in rendered.body_text
     assert "partial refund of EUR 5.00" in rendered.body_text
