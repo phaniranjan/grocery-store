@@ -405,6 +405,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0006_reconcile_metadata"
+            assert revision_reup == "0007_local_sim_intents"
     finally:
         await engine.dispose()
