@@ -161,9 +161,9 @@ export function formatOrderQuantity(qtyValue: string, pricingUnit: string): stri
     return pricingUnit === "KG" ? `${qtyValue} kg` : qtyValue;
   }
   if (pricingUnit === "KG") {
-    return `${numeric.toFixed(3).replace(/\.?0+$/, (match) => (match.startsWith(".") ? "" : match))} kg`;
+    return `${Number(numeric.toFixed(3))} kg`;
   }
-  return Number.isInteger(numeric) ? String(numeric) : String(numeric);
+  return String(numeric);
 }
 
 export type CancellationReasonCode =

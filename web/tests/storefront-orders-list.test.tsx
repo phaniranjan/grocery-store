@@ -19,12 +19,26 @@ const SLOT_2_ID = "bbbb2222-2222-4222-8222-222222222222";
 
 const AUTHENTICATED_SESSION = {
   authenticated: true,
-  customer: {
+  user: {
+    id: CUSTOMER_ID,
+    email: "aoife@example.ie",
+    role: "CUSTOMER",
+    is_active: true,
+    email_verified_at: null,
+    created_at: "2026-12-01T10:00:00Z",
+  },
+  profile: {
+    id: "77777777-7777-4777-8777-777777777777",
     user_id: CUSTOMER_ID,
-    customer_id: "77777777-7777-4777-8777-777777777777",
     email: "aoife@example.ie",
     first_name: "Aoife",
     last_name: "Byrne",
+    phone: "+353871234567",
+    default_substitution_pref: "ALLOW_SIMILAR",
+    marketing_opt_in: false,
+    anonymized_at: null,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
   },
 };
 
@@ -113,8 +127,8 @@ describe("OrdersListWorkspace", () => {
   it("shows a guest sign-in gate redirecting back to /orders when unauthenticated", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/customer/session") {
-        return Response.json({ authenticated: false, customer: null }, { status: 200 });
+      if (url === "/api/customer/auth/me") {
+        return Response.json({ authenticated: false, user: null, profile: null }, { status: 200 });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -141,7 +155,7 @@ describe("OrdersListWorkspace", () => {
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/customer/session") {
+      if (url === "/api/customer/auth/me") {
         return Response.json(AUTHENTICATED_SESSION, { status: 200 });
       }
       if (url === "/api/cart") {
@@ -176,7 +190,7 @@ describe("OrdersListWorkspace", () => {
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/customer/session") {
+      if (url === "/api/customer/auth/me") {
         return Response.json(AUTHENTICATED_SESSION, { status: 200 });
       }
       if (url === "/api/cart") {
@@ -255,7 +269,7 @@ describe("OrdersListWorkspace", () => {
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/customer/session") {
+      if (url === "/api/customer/auth/me") {
         return Response.json(AUTHENTICATED_SESSION, { status: 200 });
       }
       if (url === "/api/cart") {
