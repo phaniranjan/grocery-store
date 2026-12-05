@@ -235,13 +235,15 @@ export function CheckoutWorkspace() {
       cart.items.length > 0 &&
       selectedSlotId &&
       (fulfilmentType === "COLLECTION" ||
-        (selectedAddressId && quote?.serviceable !== false)),
+        (selectedAddressId && !slotsLoading && quote?.serviceable !== false)),
   );
 
   const loadAuthoritativePreview = useCallback(async () => {
     if (!canFetchPreview || !cart) {
+      previewRequestSeqRef.current += 1;
       setPreview(null);
       setPreviewError(null);
+      setPreviewLoading(false);
       return;
     }
 
@@ -265,13 +267,22 @@ export function CheckoutWorkspace() {
         return;
       }
       if (!resp.ok) {
-        setPreview(null);
-        setPreviewError(
-          await readBffErrorMessage(resp, "Unable to verify checkout totals right now."),
+        const errorMsg = await readBffErrorMessage(
+          resp,
+          "Unable to verify checkout totals right now.",
         );
+        if (requestId !== previewRequestSeqRef.current) {
+          return;
+        }
+        setPreview(null);
+        setPreviewError(errorMsg);
         return;
       }
-      setPreview((await resp.json()) as CheckoutPreviewResponse);
+      const nextPreview = (await resp.json()) as CheckoutPreviewResponse;
+      if (requestId !== previewRequestSeqRef.current) {
+        return;
+      }
+      setPreview(nextPreview);
     } catch {
       if (requestId === previewRequestSeqRef.current) {
         setPreview(null);
@@ -286,6 +297,9 @@ export function CheckoutWorkspace() {
 
   useEffect(() => {
     void loadAuthoritativePreview();
+    return () => {
+      previewRequestSeqRef.current += 1;
+    };
   }, [loadAuthoritativePreview]);
 
   async function handleAddInlineAddress(
@@ -326,10 +340,12 @@ export function CheckoutWorkspace() {
     if (nextType === fulfilmentType) {
       return;
     }
+    previewRequestSeqRef.current += 1;
     setFulfilmentType(nextType);
     setSelectedSlotId("");
     setPreview(null);
     setPreviewError(null);
+    setPreviewLoading(false);
     setConfirmError(null);
   }
 
@@ -609,10 +625,20 @@ export function CheckoutWorkspace() {
 
   const isServiceable =
     fulfilmentType === "COLLECTION" || (quote?.serviceable ?? true);
-  const canConfirmOrder = Boolean(
+  const hasRequiredAddress = fulfilmentType === "COLLECTION" || Boolean(selectedAddressId);
+  const hasCurrentPreview = Boolean(
     preview &&
-      preview.meets_min_order &&
-      preview.tax_config_confirmed &&
+      preview.fulfilment_type === fulfilmentType &&
+      preview.slot_id === selectedSlotId &&
+      (fulfilmentType === "COLLECTION" || preview.address_id === selectedAddressId),
+  );
+  const canConfirmOrder = Boolean(
+    selectedSlotId &&
+      hasRequiredAddress &&
+      !slotsLoading &&
+      hasCurrentPreview &&
+      preview?.meets_min_order &&
+      preview?.tax_config_confirmed &&
       !previewLoading &&
       !previewError &&
       isServiceable &&

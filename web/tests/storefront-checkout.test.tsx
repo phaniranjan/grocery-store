@@ -441,6 +441,8 @@ describe("Increment 3B Phase 1 — fulfilment, address, slot selection, and auth
 
     const fullSlotButton = screen.getByRole("radio", { name: /full/i });
     expect(fullSlotButton).toBeDisabled();
+    // Missing slot keeps Place Order disabled
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
 
     // Select open delivery slot -> triggers authoritative POST /api/checkout/preview
     fireEvent.click(screen.getByRole("radio", { name: /6 left/i }));
@@ -575,6 +577,8 @@ describe("Increment 3B Phase 1 — fulfilment, address, slot selection, and auth
     await waitFor(() => {
       expect(screen.getByLabelText("Address line 1")).toBeInTheDocument();
     });
+    // Missing required delivery address keeps Place Order disabled
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText("Address label"), { target: { value: "Home" } });
     fireEvent.change(screen.getByLabelText("Address line 1"), {
@@ -596,5 +600,147 @@ describe("Increment 3B Phase 1 — fulfilment, address, slot selection, and auth
       expect(screen.getByText(/minimum order of €30\.00/i)).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
     });
+  });
+
+  it("invalidates in-flight preview responses when selection becomes invalid before resolution", async () => {
+    let resolveDeferredPreview!: (resp: Response) => void;
+    const deferredDeliveryPreview = new Promise<Response>((resolve) => {
+      resolveDeferredPreview = resolve;
+    });
+    let previewCallCount = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(BASE_CART);
+      }
+      if (url.endsWith("/api/checkout/config")) {
+        return makeJsonResponse({
+          payment_mode: "LOCAL_SIMULATED",
+          stripe_publishable_key: null,
+          local_simulation_enabled: true,
+        });
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([ADDRESS_DUBLIN]);
+      }
+      if (url.includes("/api/slots?") && url.includes("type=DELIVERY")) {
+        return makeJsonResponse(DELIVERY_SLOTS_D02);
+      }
+      if (url.includes("/api/slots?") && url.includes("type=COLLECTION")) {
+        return makeJsonResponse(COLLECTION_SLOTS);
+      }
+      if (url.endsWith("/api/checkout/preview") && init?.method === "POST") {
+        previewCallCount += 1;
+        if (previewCallCount === 1) {
+          return deferredDeliveryPreview;
+        }
+        const collectionPreview: CheckoutPreviewResponse = {
+          fulfilment_type: "COLLECTION",
+          slot_id: COLLECTION_SLOT_1,
+          address_id: null,
+          normalized_eircode: null,
+          promo_code: null,
+          items: [],
+          vat_buckets: [],
+          subtotal_incl_vat: "24.00",
+          discount_amount: "0.00",
+          delivery_fee_incl_vat: "0.00",
+          delivery_fee_vat: "0.00",
+          deposit_total: "0.60",
+          vat_total: "4.49",
+          total_amount: "24.60",
+          tax_config_confirmed: true,
+          min_order_eur: "10.00",
+          meets_min_order: true,
+          free_delivery_applied: false,
+        };
+        return makeJsonResponse(collectionPreview);
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CheckoutWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    // Wait for default delivery address + slots
+    await waitFor(() => {
+      expect(screen.getByRole("radio", { name: /6 left/i })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    // Select delivery slot -> starts deferred preview request #1
+    fireEvent.click(screen.getByRole("radio", { name: /6 left/i }));
+    await waitFor(() => {
+      expect(previewCallCount).toBe(1);
+      expect(screen.getByText(/calculating authoritative totals/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    // Switch to COLLECTION (clears selectedSlotId -> canFetchPreview becomes false)
+    fireEvent.click(screen.getByRole("radio", { name: /store collection/i }));
+    await waitFor(() => {
+      expect(screen.getByText("7 left")).toBeInTheDocument();
+      expect(screen.queryByText(/calculating authoritative totals/i)).not.toBeInTheDocument();
+    });
+
+    // Now resolve the earlier deferred DELIVERY preview response with €29.10
+    resolveDeferredPreview(
+      makeJsonResponse({
+        fulfilment_type: "DELIVERY",
+        slot_id: DELIVERY_SLOT_1,
+        address_id: ADDRESS_1_ID,
+        normalized_eircode: "D02 X285",
+        promo_code: null,
+        items: [],
+        vat_buckets: [],
+        subtotal_incl_vat: "24.00",
+        discount_amount: "0.00",
+        delivery_fee_incl_vat: "4.50",
+        delivery_fee_vat: "0.84",
+        deposit_total: "0.60",
+        vat_total: "5.33",
+        total_amount: "29.10",
+        tax_config_confirmed: true,
+        min_order_eur: "15.00",
+        meets_min_order: true,
+        free_delivery_applied: false,
+      } satisfies CheckoutPreviewResponse),
+    );
+
+    // Allow microtasks to settle and verify stale DELIVERY preview cannot leak or enable Place Order
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.queryByText("€29.10")).not.toBeInTheDocument();
+    expect(screen.queryByText("Live Quote")).not.toBeInTheDocument();
+    expect(screen.getByText("Estimate")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    // Selecting a valid collection slot triggers a fresh preview and enables Place Order
+    fireEvent.click(screen.getByRole("radio", { name: /7 left/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Live Quote")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /place order/i })).toBeEnabled();
+    });
+    expect(previewCallCount).toBe(2);
   });
 });
