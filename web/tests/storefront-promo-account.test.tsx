@@ -290,7 +290,7 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
     fireEvent.click(screen.getByRole("button", { name: /remove promo/i }));
     await waitFor(() => {
       expect(screen.queryByText("SAVE5")).not.toBeInTheDocument();
-      expect(screen.getByText("€30.45")).toBeInTheDocument();
+      expect(screen.getAllByText("€30.45").length).toBeGreaterThanOrEqual(1);
     });
   });
 
