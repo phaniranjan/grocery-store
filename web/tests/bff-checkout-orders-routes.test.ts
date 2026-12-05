@@ -12,6 +12,7 @@ import {
 import {
   handleOrderCancelPost,
   handleOrderDetailGet,
+  handleOrderPaymentSessionGet,
   handleOrderSimulatePaymentPost,
   handleOrderSyncPaymentPost,
   handleOrdersListGet,
@@ -691,5 +692,70 @@ describe("checkout and orders BFF handlers", () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+
+  it("retrieves payment-session cleanly for PENDING_PAYMENT retry without leaking tokens", async () => {
+    const badIdResp = await handleOrderPaymentSessionGet("not-a-uuid", undefined, {
+      isProduction: false,
+    });
+    expect(badIdResp.status).toBe(400);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cookieVal = sealSessionCookie(
+      {
+        at: "cust-at-pay-session-secret",
+        rt: "cust-rt-pay-session-secret",
+        exp: nowSec + 300,
+        rexp: nowSec + DEFAULT_REFRESH_TTL_SECONDS,
+      },
+      { nowSeconds: nowSec },
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          order_id: ORDER_ID,
+          order_number: "ORD-1001",
+          payment_intent_id: "pi_retry_123",
+          client_secret: "pi_retry_123_secret_abc",
+          stripe_status: "requires_payment_method",
+          currency: "EUR",
+          amount_eur: "28.50",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse(
+          {
+            error: {
+              code: "PAYMENT_SESSION_UNUSABLE",
+              message: "Payment session can no longer be retried.",
+            },
+          },
+          409,
+        ),
+      );
+
+    const deps = {
+      apiBaseUrl: "http://api.test",
+      fetch: fetchMock,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    };
+
+    const okResp = await handleOrderPaymentSessionGet(ORDER_ID, cookieVal, deps);
+    expect(okResp.status).toBe(200);
+    const okText = await okResp.text();
+    expect(okText).not.toContain("cust-at-pay-session-secret");
+    expect(JSON.parse(okText)).toMatchObject({
+      client_secret: "pi_retry_123_secret_abc",
+      payment_intent_id: "pi_retry_123",
+    });
+
+    const unusableResp = await handleOrderPaymentSessionGet(ORDER_ID, cookieVal, deps);
+    expect(unusableResp.status).toBe(409);
+    expect(await unusableResp.json()).toMatchObject({
+      error: { code: "PAYMENT_SESSION_UNUSABLE" },
+    });
   });
 });

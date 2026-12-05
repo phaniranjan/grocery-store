@@ -1448,3 +1448,126 @@ async def test_sync_customer_order_payment_revalidates_locks_on_races_and_inacti
         await payment_svc.sync_customer_order_payment(user_id=user_id, order_id=c2.order_id)
     assert res_exc.value.code == "RESERVATION_NOT_ACTIVE"
     assert state.orders[c2.order_id].status == OrderStatus.PENDING_PAYMENT.value
+
+
+@pytest.mark.unit
+async def test_get_customer_order_payment_session_guards_ownership_status_and_usability() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _addr, _deliv, coll_slot_id, _pa, _pb = _seed_checkout_world(state)
+    gateway = _MockStripeGateway()
+    checkout_svc = CheckoutService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+    payment_svc = PaymentLifecycleService(
+        uow_factory=lambda: _SnapshotUoW(state),
+        gateway=gateway,
+        webhook_secret=WEBHOOK_SECRET,
+        repo_factory=lambda _s: _MemoryCheckoutRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    confirmed = await checkout_svc.confirm_checkout(
+        user_id,
+        CheckoutConfirmRequest(fulfilment_type=FulfilmentType.COLLECTION, slot_id=coll_slot_id),
+        idempotency_key="pay-session-1",
+    )
+
+    # 1. Retryable states (requires_payment_method, requires_action) return active client_secret
+    session = await payment_svc.get_customer_order_payment_session(
+        user_id=user_id,
+        order_id=confirmed.order_id,
+    )
+    assert session.order_id == confirmed.order_id
+    assert session.payment_intent_id == confirmed.payment_intent_id
+    assert session.client_secret == confirmed.client_secret
+    assert session.stripe_status == "requires_payment_method"
+    assert session.currency == "EUR"
+    assert session.amount_eur == confirmed.total_amount
+
+    expected_cents = to_stripe_cents(confirmed.total_amount)
+    gateway.intents[confirmed.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirmed.payment_intent_id,
+        status="requires_action",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirmed.client_secret,
+        order_id_metadata=str(confirmed.order_id),
+    )
+    action_session = await payment_svc.get_customer_order_payment_session(
+        user_id=user_id,
+        order_id=confirmed.order_id,
+    )
+    assert action_session.stripe_status == "requires_action"
+    assert action_session.client_secret == confirmed.client_secret
+
+    # 2. Another customer is rejected as ORDER_NOT_FOUND
+    with pytest.raises(NotFoundError) as idor_exc:
+        await payment_svc.get_customer_order_payment_session(
+            user_id=uuid4(),
+            order_id=confirmed.order_id,
+        )
+    assert idor_exc.value.code == "ORDER_NOT_FOUND"
+
+    # 3. Already succeeded / processing intent instructs client to sync instead of exposing secret
+    gateway.intents[confirmed.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirmed.payment_intent_id,
+        status="processing",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirmed.client_secret,
+        order_id_metadata=str(confirmed.order_id),
+    )
+    with pytest.raises(ConflictError) as proc_exc:
+        await payment_svc.get_customer_order_payment_session(
+            user_id=user_id,
+            order_id=confirmed.order_id,
+        )
+    assert proc_exc.value.code == "PAYMENT_STATUS_CONVERGE_REQUIRED"
+
+    # 4. Canceled or missing client_secret intent is unusable
+    gateway.intents[confirmed.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirmed.payment_intent_id,
+        status="canceled",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirmed.client_secret,
+        order_id_metadata=str(confirmed.order_id),
+    )
+    with pytest.raises(ConflictError) as canceled_exc:
+        await payment_svc.get_customer_order_payment_session(
+            user_id=user_id,
+            order_id=confirmed.order_id,
+        )
+    assert canceled_exc.value.code == "PAYMENT_SESSION_UNUSABLE"
+
+    # 5. Inactive reservation prevents retrying expired hold
+    gateway.intents[confirmed.payment_intent_id] = StripePaymentIntentSnapshot(
+        payment_intent_id=confirmed.payment_intent_id,
+        status="requires_payment_method",
+        amount_cents=expected_cents,
+        currency="EUR",
+        client_secret=confirmed.client_secret,
+        order_id_metadata=str(confirmed.order_id),
+    )
+    for res in state.stock_reservations:
+        if res.order_id == confirmed.order_id:
+            res.status = StockReservationStatus.EXPIRED.value
+    with pytest.raises(ConflictError) as exp_exc:
+        await payment_svc.get_customer_order_payment_session(
+            user_id=user_id,
+            order_id=confirmed.order_id,
+        )
+    assert exp_exc.value.code == "RESERVATION_NOT_ACTIVE"
+
+    # 6. Non-PENDING_PAYMENT order rejected
+    state.orders[confirmed.order_id].status = OrderStatus.CONFIRMED.value
+    with pytest.raises(ConflictError) as state_exc:
+        await payment_svc.get_customer_order_payment_session(
+            user_id=user_id,
+            order_id=confirmed.order_id,
+        )
+    assert state_exc.value.code == "ORDER_NOT_PENDING_PAYMENT"

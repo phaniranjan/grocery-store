@@ -49,6 +49,7 @@ export function OrdersListWorkspace() {
       if (resp.status === 401) {
         setUnauthorized(true);
         setOrderPage(null);
+        void cartContext?.markSessionExpired();
         return;
       }
 

@@ -934,6 +934,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orders/{order_id}/payment-session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Retrieve retryable Stripe PaymentIntent client_secret for an authenticated customer's active PENDING_PAYMENT order */
+        get: operations["get_customer_order_payment_session_api_v1_orders__order_id__payment_session_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orders/{order_id}/simulate-payment": {
         parameters: {
             query?: never;
@@ -2629,6 +2646,29 @@ export interface components {
             offset: number;
             /** Total */
             total: number;
+        };
+        /**
+         * OrderPaymentSessionResponse
+         * @description Retryable Stripe PaymentIntent session secret for a PENDING_PAYMENT order.
+         */
+        OrderPaymentSessionResponse: {
+            /** Amount Eur */
+            amount_eur: string;
+            /** Client Secret */
+            client_secret: string;
+            /** Currency */
+            currency: string;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number: string;
+            /** Payment Intent Id */
+            payment_intent_id: string;
+            /** Stripe Status */
+            stripe_status: string;
         };
         /**
          * OrderPaymentSummaryResponse
@@ -5794,6 +5834,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_customer_order_payment_session_api_v1_orders__order_id__payment_session_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderPaymentSessionResponse"];
                 };
             };
             /** @description Validation Error */

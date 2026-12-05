@@ -17,9 +17,9 @@ describe("StorefrontHomePage", () => {
 
     expect(screen.getByText(/fresh vegetables/i)).toBeInTheDocument();
     expect(screen.getByText(/dairy & essentials/i)).toBeInTheDocument();
-    expect(
-      screen.getByText(/illustrative layout.*actual catalogue data will come from the backend/i),
-    ).toBeInTheDocument();
+    expect(screen.queryByText(/shell only/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/week 3/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/awaiting live backend catalogue sync/i)).not.toBeInTheDocument();
   });
 
   it("does not embed hardcoded product prices or mock catalogue totals", () => {

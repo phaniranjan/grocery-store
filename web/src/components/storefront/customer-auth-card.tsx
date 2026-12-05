@@ -9,15 +9,33 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import type { SubstitutionPreference } from "@/lib/cart/types";
 
-function resolveSafeNextPath(rawNext: string | null): string {
-  if (!rawNext) {
+function hasUnsafeNextChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveSafeNextPath(rawNext: string | null): string {
+  if (!rawNext || hasUnsafeNextChars(rawNext)) {
     return "/cart";
   }
   const trimmed = rawNext.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) {
     return "/cart";
   }
-  return trimmed;
+  try {
+    const parsed = new URL(trimmed, "https://storefront.local");
+    if (parsed.origin !== "https://storefront.local" || !parsed.pathname.startsWith("/")) {
+      return "/cart";
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/cart";
+  }
 }
 
 export function CustomerAuthCard() {

@@ -29,6 +29,7 @@ from app.modules.orders.models import (
     OrderStatusHistoryModel,
     StockReservationStatus,
 )
+from app.modules.orders.schemas import OrderPaymentSessionResponse
 from app.modules.payments.models import (
     PaymentModel,
     PaymentStatus,
@@ -661,6 +662,108 @@ class PaymentLifecycleService:
             event_type=event_type,
             outcome="expiry_race_auto_refunded",
             order_id=refund_order_id,
+        )
+
+    async def get_customer_order_payment_session(
+        self,
+        *,
+        user_id: UUID,
+        order_id: UUID,
+    ) -> OrderPaymentSessionResponse:
+        """Retrieve a retryable Stripe PaymentIntent client_secret for an active order."""
+        current_now = self._now_fn()
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            profile = await repo.get_customer_profile_by_user_id(user_id)
+            if profile is None or profile.anonymized_at is not None:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            order = await repo.get_order_by_id(order_id)
+            if order is None or order.customer_id != profile.id:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            if order.status != OrderStatus.PENDING_PAYMENT.value:
+                raise ConflictError(
+                    "Payment retry is only available for orders awaiting payment.",
+                    code="ORDER_NOT_PENDING_PAYMENT",
+                )
+
+            payment = await repo.get_payment_by_order_id(order.id)
+            if (
+                payment is None
+                or not payment.stripe_payment_intent_id
+                or payment.status
+                in (
+                    PaymentStatus.SUCCEEDED.value,
+                    PaymentStatus.FAILED.value,
+                    PaymentStatus.CANCELLED.value,
+                    PaymentStatus.PARTIALLY_REFUNDED.value,
+                    PaymentStatus.REFUNDED.value,
+                )
+            ):
+                raise ConflictError(
+                    "Order payment session is no longer usable for retry.",
+                    code="PAYMENT_SESSION_UNUSABLE",
+                )
+
+            reservations = await repo.get_stock_reservations_for_order(order.id, for_update=False)
+            active_expiries = [
+                r.expires_at
+                for r in reservations
+                if r.status == StockReservationStatus.ACTIVE.value
+            ]
+            if (reservations and not active_expiries) or (
+                active_expiries and min(active_expiries) <= current_now
+            ):
+                raise ConflictError(
+                    "Order stock reservations are no longer active.",
+                    code="RESERVATION_NOT_ACTIVE",
+                )
+
+            order_number = order.order_number
+            total_amount = order.total_amount
+            existing_pi_id = payment.stripe_payment_intent_id
+            await uow.commit()
+
+        snapshot = await self._gateway.retrieve_payment_intent(payment_intent_id=existing_pi_id)
+        if snapshot is None:
+            raise ConflictError(
+                "Payment session is no longer available for retry.",
+                code="PAYMENT_SESSION_UNUSABLE",
+            )
+        if not _is_valid_snapshot_for_order(
+            snapshot,
+            order_id=order_id,
+            total_amount=total_amount,
+            expected_pi_id=existing_pi_id,
+        ):
+            raise ConflictError(
+                "Retrieved payment intent does not match expected order details.",
+                code="PAYMENT_VERIFICATION_MISMATCH",
+            )
+
+        pi_status = snapshot.status.strip().lower()
+        if pi_status in ("succeeded", "processing"):
+            raise ConflictError(
+                "Payment is already processing or completed; verify payment status to update your order.",
+                code="PAYMENT_STATUS_CONVERGE_REQUIRED",
+            )
+        if (
+            pi_status not in ("requires_payment_method", "requires_confirmation", "requires_action")
+            or not snapshot.client_secret
+            or not snapshot.client_secret.strip()
+        ):
+            raise ConflictError(
+                "Payment session can no longer be retried.",
+                code="PAYMENT_SESSION_UNUSABLE",
+            )
+
+        return OrderPaymentSessionResponse(
+            order_id=order_id,
+            order_number=order_number,
+            payment_intent_id=snapshot.payment_intent_id,
+            client_secret=snapshot.client_secret,
+            stripe_status=pi_status,
+            currency=snapshot.currency,
+            amount_eur=quantize_eur(total_amount),
         )
 
     async def sync_customer_order_payment(

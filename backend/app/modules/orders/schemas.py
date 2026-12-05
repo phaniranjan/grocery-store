@@ -168,6 +168,18 @@ class OrderPaymentSummaryResponse(BaseModel):
     refunds: list[OrderRefundResponse]
 
 
+class OrderPaymentSessionResponse(BaseModel):
+    """Retryable Stripe PaymentIntent session secret for a PENDING_PAYMENT order."""
+
+    order_id: UUID
+    order_number: str
+    payment_intent_id: str
+    client_secret: str
+    stripe_status: str
+    currency: str
+    amount_eur: Decimal
+
+
 class OrderSummaryResponse(BaseModel):
     """Compact order representation used in customer and admin list endpoints."""
 

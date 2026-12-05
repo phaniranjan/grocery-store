@@ -616,4 +616,169 @@ describe("Increment 3B Phase 2 — idempotent confirm, local payment simulation,
       );
     });
   });
+
+  it("recovers Stripe Payment Element after failed 3DS redirect/reload via payment-session and allows retry", async () => {
+    currentSearchParams = new URLSearchParams(`order_id=${ORDER_ID}&redirect_status=failed`);
+
+    const mountSpy = vi.fn();
+    const confirmPaymentMock = vi.fn().mockResolvedValue({
+      paymentIntent: { id: "pi_test_1042", status: "succeeded" },
+    });
+    (window as unknown as { Stripe: unknown }).Stripe = vi.fn(() => ({
+      elements: vi.fn(() => ({
+        create: vi.fn(() => ({
+          mount: mountSpy,
+          unmount: vi.fn(),
+          destroy: vi.fn(),
+        })),
+      })),
+      confirmPayment: confirmPaymentMock,
+    }));
+
+    const pendingOrderDetail: OrderDetailResponse = {
+      ...CONFIRMED_ORDER_DETAIL,
+      status: "PENDING_PAYMENT",
+      payment: {
+        ...CONFIRMED_ORDER_DETAIL.payment!,
+        status: "REQUIRES_PAYMENT",
+        amount_captured: "0.00",
+      },
+    };
+
+    let syncCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(EMPTY_CART);
+      }
+      if (url.endsWith("/api/checkout/config")) {
+        return makeJsonResponse({
+          payment_mode: "STRIPE",
+          stripe_publishable_key: "pk_test_123",
+          local_simulation_enabled: false,
+        });
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([]);
+      }
+      if (url.endsWith(`/api/orders/${ORDER_ID}/sync-payment`) && init?.method === "POST") {
+        syncCalls += 1;
+        return makeJsonResponse(syncCalls === 1 ? pendingOrderDetail : CONFIRMED_ORDER_DETAIL);
+      }
+      if (url.endsWith(`/api/orders/${ORDER_ID}/payment-session`)) {
+        return makeJsonResponse({
+          order_id: ORDER_ID,
+          order_number: "ORD-1042",
+          payment_intent_id: "pi_test_1042",
+          client_secret: "pi_test_1042_secret_recovered",
+          stripe_status: "requires_payment_method",
+          currency: "EUR",
+          amount_eur: "24.60",
+        });
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CheckoutWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    await waitFor(() => {
+      expect(mountSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: /pay €24\.60/i })).toBeInTheDocument();
+      expect(screen.getByText(/authentication did not complete/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /pay €24\.60/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("CONFIRMED")).toBeInTheDocument();
+    });
+  });
+
+  it("resets checkout auth state to guest if a checkout BFF request returns 401", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(ACTIVE_CART);
+      }
+      if (url.endsWith("/api/checkout/config")) {
+        return makeJsonResponse({
+          payment_mode: "LOCAL_SIMULATED",
+          stripe_publishable_key: null,
+          local_simulation_enabled: true,
+        });
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([]);
+      }
+      if (url.includes("/api/slots?")) {
+        return makeJsonResponse(COLLECTION_SLOTS);
+      }
+      if (url.endsWith("/api/checkout/preview") && init?.method === "POST") {
+        return makeJsonResponse(COLLECTION_PREVIEW);
+      }
+      if (url.endsWith("/api/checkout/confirm") && init?.method === "POST") {
+        return makeJsonResponse(
+          { error: { code: "SESSION_EXPIRED", message: "Your session has expired." } },
+          401,
+        );
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CheckoutWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("radio", { name: /store collection/i }));
+    fireEvent.click(await screen.findByRole("radio", { name: /7 left/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /place order/i })).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /place order/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: /sign in to continue checkout/i })).toHaveAttribute(
+        "href",
+        "/account?next=/checkout",
+      );
+    });
+  });
 });

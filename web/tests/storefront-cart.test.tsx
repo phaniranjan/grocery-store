@@ -572,4 +572,122 @@ describe("Storefront cart UI flows", () => {
     });
     expect(window.localStorage.getItem(GUEST_CART_STORAGE_KEY)).toBeNull();
   });
+
+  it("resets authStatus to guest cleanly when a cart BFF request returns 401 session expired", async () => {
+    const authCart: CartResponse = {
+      id: "99999999-9999-4999-8999-999999999999",
+      customer_id: "77777777-7777-4777-8777-777777777777",
+      promo_code: null,
+      items: [
+        {
+          id: WATER_ID,
+          product_id: WATER_ID,
+          sku: WATER_PRODUCT.sku,
+          name: WATER_PRODUCT.name,
+          slug: WATER_PRODUCT.slug,
+          brand: WATER_PRODUCT.brand,
+          image_url: null,
+          pricing_unit: "UNIT",
+          unit_display_label: WATER_PRODUCT.unit_display_label,
+          quantity: "1.000",
+          substitution_pref: "ALLOW_SIMILAR",
+          is_active: true,
+          available_qty: "8.000",
+          in_stock: true,
+          low_stock: false,
+          unit_price_incl_vat: "3.00",
+          deposit_amount_eur: "0.15",
+          tax_category: WATER_PRODUCT.tax_category,
+          unit_price_snapshot_eur: "3.00",
+          deposit_snapshot_eur: "0.15",
+          tax_rate_snapshot: "0.2300",
+          price_changed: false,
+          deposit_changed: false,
+          tax_rate_changed: false,
+          unit_price_delta_eur: "0.00",
+          insufficient_stock: false,
+          warnings: [],
+          line_subtotal_incl_vat: "3.00",
+          discount_allocated: "0.00",
+          line_deposit_total: "0.15",
+          line_vat_amount: "0.56",
+          line_total_incl_vat: "3.15",
+        },
+      ],
+      item_count: 1,
+      availability_advisory: true,
+      has_warnings: false,
+      has_price_changes: false,
+      has_stock_issues: false,
+      subtotal_incl_vat: "3.00",
+      discount_amount: "0.00",
+      deposit_total: "0.15",
+      vat_total: "0.56",
+      vat_buckets: [],
+      estimated_total_incl_vat: "3.15",
+      tax_config_confirmed: true,
+      updated_at: "2026-12-05T10:00:00Z",
+    };
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return Promise.resolve(
+          makeJsonResponse({
+            authenticated: true,
+            user: {
+              id: "88888888-8888-4888-8888-888888888888",
+              email: "aoife@example.ie",
+              role: "CUSTOMER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-01T10:00:00Z",
+            },
+            profile: {
+              id: "77777777-7777-4777-8777-777777777777",
+              user_id: "88888888-8888-4888-8888-888888888888",
+              email: "aoife@example.ie",
+              first_name: "Aoife",
+              last_name: "Byrne",
+              phone: "+353871234567",
+              default_substitution_pref: "ALLOW_SIMILAR",
+              marketing_opt_in: false,
+              anonymized_at: null,
+              created_at: "2026-12-01T10:00:00Z",
+              updated_at: "2026-12-01T10:00:00Z",
+            },
+          }),
+        );
+      }
+      if (url.endsWith("/api/cart") && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(makeJsonResponse(authCart));
+      }
+      if (url.includes("/api/cart/items/") && init?.method === "DELETE") {
+        return Promise.resolve(
+          makeJsonResponse(
+            { error: { code: "SESSION_EXPIRED", message: "Your session has expired." } },
+            401,
+          ),
+        );
+      }
+      return Promise.resolve(makeJsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CartWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: /proceed to checkout/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^remove$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: /sign in to checkout/i })).toBeInTheDocument();
+    });
+  });
 });

@@ -133,7 +133,7 @@ export function getPickStatusTone(status: string): BadgeTone {
 }
 
 export function formatSubstitutionPrefLabel(pref: string): string {
-  return pref === "NO_SUBSTITUTIONS" ? "No substitutions" : "Allow similar item";
+  return pref === "REFUND" ? "Refund if unavailable" : "Allow similar item";
 }
 
 export function formatOrderDateTime(isoString: string | null | undefined): string {

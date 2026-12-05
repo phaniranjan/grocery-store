@@ -50,6 +50,7 @@ export interface StorefrontCartContextValue {
   pendingGuestCount: number;
   errorMessage: string | null;
   refreshCart: () => Promise<void>;
+  markSessionExpired: () => Promise<void>;
   addItem: (
     product: StorefrontProduct,
     quantity: string,
@@ -126,6 +127,18 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
   const authStatusRef = useRef(authStatus);
   authStatusRef.current = authStatus;
 
+  const markSessionExpired = useCallback(async () => {
+    authStatusRef.current = "guest";
+    setAuthStatus("guest");
+    setCustomer(null);
+    setMergeNotices([]);
+    setPendingMergeError(null);
+    const localGuestEntries = readGuestCartEntries();
+    setPendingGuestCount(localGuestEntries.length);
+    const hydrated = await hydrateGuestCartFromApi(localGuestEntries);
+    setCart(hydrated);
+  }, []);
+
   const refreshCart = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
@@ -146,6 +159,11 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
             method: "GET",
             cache: "no-store",
           });
+          if (cartResp.status === 401) {
+            await markSessionExpired();
+            setErrorMessage("Your session has expired. Please sign in again.");
+            return;
+          }
           if (!cartResp.ok) {
             setErrorMessage(
               await parseErrorMessage(cartResp, "Unable to load your saved cart right now."),
@@ -169,7 +187,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [markSessionExpired]);
 
   useEffect(() => {
     void refreshCart();
@@ -210,6 +228,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
               ...(substitutionPref ? { substitution_pref: substitutionPref } : {}),
             }),
           });
+          if (resp.status === 401) {
+            await markSessionExpired();
+            return { ok: false, error: "Your session has expired. Please sign in again." };
+          }
           if (!resp.ok) {
             const msg = await parseErrorMessage(resp, "Unable to add item to cart.");
             return { ok: false, error: msg };
@@ -268,7 +290,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         setIsMutating(false);
       }
     },
-    [],
+    [markSessionExpired],
   );
 
   const updateItem = useCallback(
@@ -304,6 +326,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
                 : {}),
             }),
           });
+          if (resp.status === 401) {
+            await markSessionExpired();
+            return { ok: false, error: "Your session has expired. Please sign in again." };
+          }
           if (!resp.ok) {
             const msg = await parseErrorMessage(resp, "Unable to update cart item.");
             return { ok: false, error: msg };
@@ -376,7 +402,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         setIsMutating(false);
       }
     },
-    [],
+    [markSessionExpired],
   );
 
   const removeItem = useCallback(async (productId: string): Promise<CartActionResult> => {
@@ -387,6 +413,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         const resp = await fetch(`/api/cart/items/${productId}`, {
           method: "DELETE",
         });
+        if (resp.status === 401) {
+          await markSessionExpired();
+          return { ok: false, error: "Your session has expired. Please sign in again." };
+        }
         if (!resp.ok) {
           return { ok: false, error: await parseErrorMessage(resp, "Unable to remove item.") };
         }
@@ -403,7 +433,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsMutating(false);
     }
-  }, []);
+  }, [markSessionExpired]);
 
   const applyPromo = useCallback(async (code: string): Promise<CartActionResult> => {
     if (authStatusRef.current !== "authenticated") {
@@ -421,6 +451,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: trimmed }),
       });
+      if (resp.status === 401) {
+        await markSessionExpired();
+        return { ok: false, error: "Your session has expired. Please sign in again." };
+      }
       if (!resp.ok) {
         return {
           ok: false,
@@ -434,7 +468,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsMutating(false);
     }
-  }, []);
+  }, [markSessionExpired]);
 
   const removePromo = useCallback(async (): Promise<CartActionResult> => {
     if (authStatusRef.current !== "authenticated") {
@@ -444,6 +478,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     setErrorMessage(null);
     try {
       const resp = await fetch("/api/cart/promo", { method: "DELETE" });
+      if (resp.status === 401) {
+        await markSessionExpired();
+        return { ok: false, error: "Your session has expired. Please sign in again." };
+      }
       if (!resp.ok) {
         return {
           ok: false,
@@ -457,7 +495,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsMutating(false);
     }
-  }, []);
+  }, [markSessionExpired]);
 
   const clearCart = useCallback(async (): Promise<CartActionResult> => {
     setIsMutating(true);
@@ -465,6 +503,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     try {
       if (authStatusRef.current === "authenticated") {
         const resp = await fetch("/api/cart", { method: "DELETE" });
+        if (resp.status === 401) {
+          await markSessionExpired();
+          return { ok: false, error: "Your session has expired. Please sign in again." };
+        }
         if (!resp.ok) {
           return { ok: false, error: await parseErrorMessage(resp, "Unable to clear cart.") };
         }
@@ -481,7 +523,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsMutating(false);
     }
-  }, []);
+  }, [markSessionExpired]);
 
   const mergeGuestAfterAuth = useCallback(async (): Promise<CartActionResult> => {
     const guestEntries = readGuestCartEntries();
@@ -510,6 +552,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
           setCart(merged.cart);
           return { ok: true };
         }
+        if (mergeResp.status === 401) {
+          await markSessionExpired();
+          return { ok: false, error: "Your session has expired. Please sign in again." };
+        }
         mergeErrorMsg = await parseErrorMessage(
           mergeResp,
           "Unable to merge your browser cart items right now.",
@@ -533,11 +579,15 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
 
     setPendingMergeError(null);
     const cartResp = await fetch("/api/cart", { method: "GET", cache: "no-store" });
+    if (cartResp.status === 401) {
+      await markSessionExpired();
+      return { ok: false, error: "Your session has expired. Please sign in again." };
+    }
     if (cartResp.ok) {
       setCart((await cartResp.json()) as CartResponse);
     }
     return { ok: true };
-  }, []);
+  }, [markSessionExpired]);
 
   const retryGuestMerge = useCallback(async (): Promise<CartActionResult> => {
     if (authStatusRef.current !== "authenticated") {
@@ -671,6 +721,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       pendingGuestCount,
       errorMessage,
       refreshCart,
+      markSessionExpired,
       addItem,
       updateItem,
       removeItem,
@@ -699,6 +750,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       itemCount,
       loginCustomer,
       logoutCustomer,
+      markSessionExpired,
       mergeNotices,
       pendingGuestCount,
       pendingMergeError,
