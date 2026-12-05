@@ -4,22 +4,28 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from app.core.exceptions import (
     ConflictError,
     ExternalServiceUnavailableError,
+    NotFoundError,
     PaymentRejectedError,
     ValidationDomainError,
 )
 from app.core.money import ZERO_EUR, quantize_eur, to_stripe_cents
 from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel
-from app.modules.checkout.gateway import StripeOperationsGateway, StripePaymentIntentSnapshot
+from app.modules.checkout.gateway import (
+    LocalSimulatedPaymentGateway,
+    StripeOperationsGateway,
+    StripePaymentIntentSnapshot,
+)
 from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import (
     OrderModel,
+    OrderStatus,
     OrderStatusHistoryModel,
     StockReservationStatus,
 )
@@ -657,6 +663,407 @@ class PaymentLifecycleService:
             order_id=refund_order_id,
         )
 
+    async def sync_customer_order_payment(
+        self,
+        *,
+        user_id: UUID,
+        order_id: UUID,
+        confirmed_history_reason: str = (
+            "Confirmed succeeded PaymentIntent via customer payment sync."
+        ),
+        canceled_history_reason: str = (
+            "Stripe PaymentIntent canceled; released holds via payment sync."
+        ),
+        canceled_audit_action: str = "ORDER_PAYMENT_SYNC_CANCELED",
+    ) -> None:
+        """Verify Stripe PaymentIntent state for a customer's order and converge idempotently.
+
+        Phase 1: Read customer/order/payment without locks. Return early if non-PENDING_PAYMENT.
+        Phase 2: Retrieve (or recover) PaymentIntent snapshot from Stripe outside DB locks.
+        Phase 3: Reacquire order locks and revalidate order status, PaymentIntent linkage,
+                 amounts, and reservations before applying state transitions.
+        """
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            profile = await repo.get_customer_profile_by_user_id(user_id)
+            if profile is None or profile.anonymized_at is not None:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            order = await repo.get_order_by_id(order_id)
+            if order is None or order.customer_id != profile.id:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            if order.status != OrderStatus.PENDING_PAYMENT.value:
+                await uow.commit()
+                return
+
+            payment = await repo.get_payment_by_order_id(order.id)
+            order_number = order.order_number
+            total_amount = order.total_amount
+            existing_pi_id = payment.stripe_payment_intent_id if payment is not None else None
+            await uow.commit()
+
+        snapshot = await self._fetch_or_recover_intent(
+            order_id=order_id,
+            order_number=order_number,
+            total_amount=total_amount,
+            existing_pi_id=existing_pi_id,
+        )
+        if isinstance(snapshot, str) and snapshot != "REJECTED":
+            raise ExternalServiceUnavailableError(
+                "Unable to verify payment status with payment provider.",
+                code="PAYMENT_STATUS_UNCERTAIN",
+            )
+
+        if isinstance(snapshot, StripePaymentIntentSnapshot):
+            if not _is_valid_snapshot_for_order(
+                snapshot,
+                order_id=order_id,
+                total_amount=total_amount,
+                expected_pi_id=existing_pi_id,
+            ):
+                raise ConflictError(
+                    "Retrieved payment intent does not match expected order details.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+            if snapshot.status.strip().lower() == "succeeded":
+                expected_cents = to_stripe_cents(total_amount)
+                received_cents = (
+                    snapshot.amount_received_cents
+                    if snapshot.amount_received_cents is not None
+                    else snapshot.amount_cents
+                )
+                if received_cents != expected_cents:
+                    raise ConflictError(
+                        "Retrieved payment intent received amount does not match order total.",
+                        code="PAYMENT_VERIFICATION_MISMATCH",
+                    )
+
+        current_now = self._now_fn()
+        pending_refund: tuple[UUID, str, Decimal] | None = None
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            order = await repo.get_order_by_id(order_id, for_update=True)
+            if order is None or order.customer_id != profile.id:
+                await uow.rollback()
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+
+            payment = await repo.get_payment_by_order_id(order.id, for_update=False)
+            reservations = await repo.get_stock_reservations_for_order(order.id, for_update=False)
+
+            if existing_pi_id is not None and (
+                payment is None or payment.stripe_payment_intent_id != existing_pi_id
+            ):
+                await uow.rollback()
+                raise ConflictError(
+                    "Order payment intent linkage changed during payment sync.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+
+            locked_pi_id = payment.stripe_payment_intent_id if payment is not None else None
+            if isinstance(
+                snapshot, StripePaymentIntentSnapshot
+            ) and not _is_valid_snapshot_for_order(
+                snapshot,
+                order_id=order.id,
+                total_amount=order.total_amount,
+                expected_pi_id=locked_pi_id,
+            ):
+                await uow.rollback()
+                raise ConflictError(
+                    "Retrieved payment intent does not match locked order state.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+
+            if order.status != OrderStatus.PENDING_PAYMENT.value:
+                if (
+                    isinstance(snapshot, StripePaymentIntentSnapshot)
+                    and snapshot.status.strip().lower() == "succeeded"
+                ):
+                    captured_eur = (
+                        _cents_to_eur(snapshot.amount_received_cents)
+                        if snapshot.amount_received_cents is not None
+                        else _cents_to_eur(snapshot.amount_cents)
+                    )
+                    if order.status == OrderStatus.CANCELLED.value:
+                        pending_refund = await self._prepare_expiry_race_auto_refund_in_tx(
+                            repo,
+                            order_id=order.id,
+                            payment_intent_id=snapshot.payment_intent_id,
+                            captured_eur=captured_eur,
+                            now=current_now,
+                        )
+                        await uow.commit()
+                    else:
+                        await confirm_pending_order_payment(
+                            repo,
+                            order_id=order.id,
+                            payment_intent_id=snapshot.payment_intent_id,
+                            now=current_now,
+                            history_reason=confirmed_history_reason,
+                            amount_captured_eur=captured_eur,
+                            client_secret=snapshot.client_secret,
+                        )
+                        await uow.commit()
+                        return
+                else:
+                    await uow.commit()
+                    return
+
+            if pending_refund is None and order.status == OrderStatus.PENDING_PAYMENT.value:
+                active_expiries = [
+                    r.expires_at
+                    for r in reservations
+                    if r.status == StockReservationStatus.ACTIVE.value
+                ]
+                min_expires_at = min(active_expiries) if active_expiries else None
+
+                if snapshot == "REJECTED":
+                    await release_pending_order_holds(
+                        repo,
+                        order_id=order.id,
+                        now=current_now,
+                        target_reservation_status=StockReservationStatus.RELEASED,
+                        target_payment_status=PaymentStatus.FAILED,
+                        payment_intent_id=locked_pi_id,
+                        history_reason=(
+                            "Payment rejected during customer payment sync; released holds."
+                        ),
+                        audit_action="ORDER_PAYMENT_SYNC_REJECTED",
+                    )
+                    await uow.commit()
+                    return
+
+                if snapshot is None:
+                    if min_expires_at is None or current_now >= min_expires_at:
+                        await release_pending_order_holds(
+                            repo,
+                            order_id=order.id,
+                            now=current_now,
+                            target_reservation_status=StockReservationStatus.EXPIRED,
+                            target_payment_status=PaymentStatus.CANCELLED,
+                            payment_intent_id=locked_pi_id,
+                            history_reason="Reservation expired without Stripe PaymentIntent.",
+                            audit_action="ORDER_PAYMENT_SYNC_EXPIRED",
+                        )
+                    await uow.commit()
+                    return
+
+                assert isinstance(snapshot, StripePaymentIntentSnapshot)
+                pi_status = snapshot.status.strip().lower()
+                if pi_status == "succeeded":
+                    if reservations and not active_expiries:
+                        await uow.rollback()
+                        raise ConflictError(
+                            "Order stock reservations are no longer active.",
+                            code="RESERVATION_NOT_ACTIVE",
+                        )
+                    if payment is not None and payment.status in (
+                        PaymentStatus.FAILED.value,
+                        PaymentStatus.CANCELLED.value,
+                        PaymentStatus.PARTIALLY_REFUNDED.value,
+                        PaymentStatus.REFUNDED.value,
+                    ):
+                        await uow.rollback()
+                        raise ConflictError(
+                            "Cannot confirm payment whose local payment record is already "
+                            "terminal.",
+                            code="INVALID_PAYMENT_STATE",
+                        )
+                    captured_eur = (
+                        _cents_to_eur(snapshot.amount_received_cents)
+                        if snapshot.amount_received_cents is not None
+                        else _cents_to_eur(snapshot.amount_cents)
+                    )
+                    confirm_outcome = await confirm_pending_order_payment(
+                        repo,
+                        order_id=order.id,
+                        payment_intent_id=snapshot.payment_intent_id,
+                        now=current_now,
+                        history_reason=confirmed_history_reason,
+                        amount_captured_eur=captured_eur,
+                        client_secret=snapshot.client_secret,
+                    )
+                    if confirm_outcome == "CANCELLED_RACE":
+                        pending_refund = await self._prepare_expiry_race_auto_refund_in_tx(
+                            repo,
+                            order_id=order.id,
+                            payment_intent_id=snapshot.payment_intent_id,
+                            captured_eur=captured_eur,
+                            now=current_now,
+                        )
+                    await uow.commit()
+                    if pending_refund is None:
+                        return
+                elif pi_status in ("processing", "requires_capture"):
+                    await self._upsert_non_terminal_payment_in_tx(
+                        repo,
+                        order=order,
+                        payment_intent_id=snapshot.payment_intent_id,
+                        target_status=PaymentStatus.AUTHORIZED.value,
+                        now=current_now,
+                    )
+                    await uow.commit()
+                    return
+                elif pi_status == "canceled":
+                    await release_pending_order_holds(
+                        repo,
+                        order_id=order.id,
+                        now=current_now,
+                        target_reservation_status=StockReservationStatus.RELEASED,
+                        target_payment_status=PaymentStatus.CANCELLED,
+                        payment_intent_id=snapshot.payment_intent_id,
+                        history_reason=canceled_history_reason,
+                        audit_action=canceled_audit_action,
+                    )
+                    await uow.commit()
+                    return
+                else:
+                    await self._upsert_non_terminal_payment_in_tx(
+                        repo,
+                        order=order,
+                        payment_intent_id=snapshot.payment_intent_id,
+                        target_status=PaymentStatus.REQUIRES_PAYMENT.value,
+                        now=current_now,
+                    )
+                    await uow.commit()
+                    return
+
+        if pending_refund is not None:
+            r_order_id, r_pi_id, r_amount = pending_refund
+            await self._finish_pending_refund(
+                order_id=r_order_id,
+                payment_intent_id=r_pi_id,
+                refund_amount_eur=r_amount,
+                reason=_EXPIRY_RACE_REASON,
+                idempotency_key=f"refund_expiry_{r_order_id}",
+                stripe_event_id=None,
+            )
+
+    async def simulate_local_order_payment(
+        self,
+        *,
+        user_id: UUID,
+        order_id: UUID,
+        outcome: Literal["succeeded", "canceled"],
+        app_env: str,
+        simulation_enabled: bool,
+    ) -> None:
+        """Execute an explicit APP_ENV='local' simulated payment through standard lifecycle."""
+        if app_env != "local" or not simulation_enabled:
+            raise NotFoundError(
+                "Local payment simulation is not enabled.",
+                code="SIMULATION_DISABLED",
+            )
+        if not isinstance(self._gateway, LocalSimulatedPaymentGateway):
+            raise ConflictError(
+                "Local payment simulation requires LocalSimulatedPaymentGateway.",
+                code="SIMULATION_REQUIRES_LOCAL_GATEWAY",
+            )
+
+        now = self._now_fn()
+        should_sync = False
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            profile = await repo.get_customer_profile_by_user_id(user_id)
+            if profile is None or profile.anonymized_at is not None:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+            order = await repo.get_order_by_id(order_id, for_update=True)
+            if order is None or order.customer_id != profile.id:
+                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+
+            payment = await repo.get_payment_by_order_id(order.id, for_update=True)
+            if payment is None:
+                await uow.rollback()
+                raise ConflictError(
+                    "Order does not have an initialized simulated PaymentIntent.",
+                    code="INVALID_PAYMENT_STATE",
+                )
+            pi_id = payment.stripe_payment_intent_id
+            if not pi_id.startswith("pi_sim_"):
+                await uow.rollback()
+                raise ConflictError(
+                    "Only local simulated PaymentIntents can be simulated.",
+                    code="INVALID_SIMULATED_PAYMENT_INTENT",
+                )
+            if payment.currency.upper() != "EUR":
+                await uow.rollback()
+                raise ConflictError(
+                    "Order payment currency must be EUR for simulation.",
+                    code="PAYMENT_VERIFICATION_MISMATCH",
+                )
+
+            existing_sim = await repo.get_simulated_payment_intent(pi_id, for_update=True)
+            previous_sim_status = existing_sim.status if existing_sim is not None else None
+
+            if order.status == OrderStatus.PENDING_PAYMENT.value:
+                should_sync = True
+            elif (
+                order.status == OrderStatus.CONFIRMED.value
+                and outcome == "succeeded"
+                and payment.status
+                in (
+                    PaymentStatus.SUCCEEDED.value,
+                    PaymentStatus.PARTIALLY_REFUNDED.value,
+                    PaymentStatus.REFUNDED.value,
+                )
+                and previous_sim_status == "succeeded"
+            ) or (
+                order.status == OrderStatus.CANCELLED.value
+                and outcome == "canceled"
+                and payment.status == PaymentStatus.CANCELLED.value
+                and previous_sim_status == "canceled"
+            ):
+                should_sync = False
+            else:
+                order_status = order.status
+                await uow.rollback()
+                raise ConflictError(
+                    f"Order in status '{order_status}' cannot be simulated with '{outcome}'.",
+                    code="INVALID_ORDER_STATE_TRANSITION",
+                )
+
+            await self._gateway.simulate_payment_outcome(
+                payment_intent_id=pi_id,
+                order_id=order.id,
+                amount_cents=to_stripe_cents(order.total_amount),
+                currency=payment.currency,
+                outcome=outcome,
+                repo=repo,
+            )
+            if previous_sim_status != outcome:
+                await repo.add_audit_log(
+                    AuditLogModel(
+                        id=uuid4(),
+                        actor_user_id=user_id,
+                        actor_role="CUSTOMER",
+                        action="LOCAL_SIMULATED_PAYMENT_EXECUTED",
+                        entity_type="order",
+                        entity_id=order.id,
+                        before_state={
+                            "status": order.status,
+                            "payment_intent_id": pi_id,
+                            "simulated_intent_status": previous_sim_status,
+                        },
+                        after_state={
+                            "payment_intent_id": pi_id,
+                            "simulated_outcome": outcome,
+                            "payment_mode": "LOCAL_SIMULATED",
+                        },
+                        created_at=now,
+                    )
+                )
+            await uow.commit()
+
+        if should_sync:
+            await self.sync_customer_order_payment(
+                user_id=user_id,
+                order_id=order_id,
+                confirmed_history_reason="Confirmed simulated payment (LOCAL_SIMULATED).",
+                canceled_history_reason=(
+                    "Canceled simulated payment (LOCAL_SIMULATED); holds released."
+                ),
+                canceled_audit_action="ORDER_PAYMENT_SIMULATED_CANCELED",
+            )
+
     async def recover_stale_payments(
         self,
         *,
@@ -911,6 +1318,7 @@ class PaymentLifecycleService:
         *,
         order_id: UUID,
         snapshot: StripePaymentIntentSnapshot,
+        history_reason: str = "Confirmed succeeded PaymentIntent via RECOVER_STALE_PAYMENTS.",
     ) -> str:
         now = self._now_fn()
         captured_eur = (
@@ -928,7 +1336,7 @@ class PaymentLifecycleService:
                     order_id=order_id,
                     payment_intent_id=snapshot.payment_intent_id,
                     now=now,
-                    history_reason="Confirmed succeeded PaymentIntent via RECOVER_STALE_PAYMENTS.",
+                    history_reason=history_reason,
                     amount_captured_eur=captured_eur,
                     client_secret=snapshot.client_secret,
                 )
@@ -1021,6 +1429,8 @@ class PaymentLifecycleService:
         target_status: str,
         now: datetime,
     ) -> None:
+        if order.status != OrderStatus.PENDING_PAYMENT.value:
+            return
         payment = await repo.get_payment_by_order_id(order.id, for_update=True)
         if payment is None:
             await repo.add_payment(

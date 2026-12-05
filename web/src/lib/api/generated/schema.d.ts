@@ -743,6 +743,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/checkout/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return non-secret runtime checkout payment configuration for storefront clients */
+        get: operations["get_checkout_payment_config_api_v1_checkout_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/checkout/confirm": {
         parameters: {
             query?: never;
@@ -911,6 +928,40 @@ export interface paths {
         put?: never;
         /** Self-cancel a CONFIRMED customer order before slot cutoff and initiate full refund */
         post: operations["cancel_customer_order_api_v1_orders__order_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orders/{order_id}/simulate-payment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Explicitly complete a local simulated payment (APP_ENV=local and ENABLE_LOCAL_PAYMENT_SIMULATION=true only) */
+        post: operations["simulate_local_customer_order_payment_api_v1_orders__order_id__simulate_payment_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orders/{order_id}/sync-payment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retrieve authoritative Stripe PaymentIntent status for a customer's order and converge confirmation or hold release idempotently */
+        post: operations["sync_customer_order_payment_api_v1_orders__order_id__sync_payment_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1689,6 +1740,24 @@ export interface components {
             vat_rate: string;
         };
         /**
+         * CheckoutPaymentConfigResponse
+         * @description Non-secret runtime checkout payment configuration exposed to authenticated clients.
+         */
+        CheckoutPaymentConfigResponse: {
+            /**
+             * Local Simulation Enabled
+             * @default false
+             */
+            local_simulation_enabled: boolean;
+            /**
+             * Payment Mode
+             * @enum {string}
+             */
+            payment_mode: "STRIPE" | "LOCAL_SIMULATED" | "UNCONFIGURED";
+            /** Stripe Publishable Key */
+            stripe_publishable_key?: string | null;
+        };
+        /**
          * CheckoutPreviewRequest
          * @description Customer request payload to validate checkout preconditions and quote totals.
          */
@@ -2372,6 +2441,18 @@ export interface components {
             reason: components["schemas"]["InventoryMovementReason"];
             /** Reference Id */
             reference_id: string | null;
+        };
+        /**
+         * LocalPaymentSimulationRequest
+         * @description Explicit local-only payment simulation request payload (APP_ENV='local' only).
+         */
+        LocalPaymentSimulationRequest: {
+            /**
+             * Outcome
+             * @default succeeded
+             * @enum {string}
+             */
+            outcome: "succeeded" | "canceled";
         };
         /**
          * LoginRequest
@@ -5290,6 +5371,26 @@ export interface operations {
             };
         };
     };
+    get_checkout_payment_config_api_v1_checkout_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckoutPaymentConfigResponse"];
+                };
+            };
+        };
+    };
     confirm_checkout_api_v1_checkout_confirm_post: {
         parameters: {
             query?: never;
@@ -5685,6 +5786,72 @@ export interface operations {
                 "application/json": components["schemas"]["CustomerOrderCancelRequest"] | null;
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    simulate_local_customer_order_payment_api_v1_orders__order_id__simulate_payment_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["LocalPaymentSimulationRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_customer_order_payment_api_v1_orders__order_id__sync_payment_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

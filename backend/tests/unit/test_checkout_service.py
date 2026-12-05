@@ -42,6 +42,7 @@ from app.modules.orders.models import (
     StockReservationStatus,
 )
 from app.modules.payments.models import (
+    LocalSimulatedPaymentIntentModel,
     PaymentModel,
     PaymentStatus,
     RefundModel,
@@ -87,6 +88,7 @@ class _MemoryState:
         self.inventory_movements: list[InventoryMovementModel] = []
         self.outbox_jobs: list[OutboxJobModel] = []
         self.audit_logs: list[AuditLogModel] = []
+        self.simulated_payment_intents: dict[str, LocalSimulatedPaymentIntentModel] = {}
 
 
 class _SnapshotUoW:
@@ -131,6 +133,7 @@ class _SnapshotUoW:
         self._state.inventory_movements = self._snapshot.inventory_movements
         self._state.outbox_jobs = self._snapshot.outbox_jobs
         self._state.audit_logs = self._snapshot.audit_logs
+        self._state.simulated_payment_intents = self._snapshot.simulated_payment_intents
 
 
 class _MemoryCheckoutRepo:
@@ -533,6 +536,43 @@ class _MemoryCheckoutRepo:
                 refund.lease_expires_at = None
                 return True
         return False
+
+    async def try_insert_simulated_payment_intent(
+        self,
+        intent: LocalSimulatedPaymentIntentModel,
+    ) -> bool:
+        if any(
+            row.order_id == intent.order_id or row.payment_intent_id == intent.payment_intent_id
+            for row in self._state.simulated_payment_intents.values()
+        ):
+            return False
+        self._state.simulated_payment_intents[intent.payment_intent_id] = intent
+        return True
+
+    async def get_simulated_payment_intent(
+        self,
+        payment_intent_id: str,
+        *,
+        for_update: bool = False,
+    ) -> LocalSimulatedPaymentIntentModel | None:
+        _ = for_update
+        return self._state.simulated_payment_intents.get(payment_intent_id)
+
+    async def get_simulated_payment_intent_by_order_id(
+        self,
+        order_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> LocalSimulatedPaymentIntentModel | None:
+        _ = for_update
+        return next(
+            (
+                row
+                for row in self._state.simulated_payment_intents.values()
+                if row.order_id == order_id
+            ),
+            None,
+        )
 
 
 class _ControllableGateway:

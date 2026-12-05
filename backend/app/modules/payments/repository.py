@@ -12,6 +12,7 @@ from app.modules.inventory.models import InventoryMovementModel
 from app.modules.notifications.models import OutboxJobModel
 from app.modules.orders.models import OrderModel, StockReservationModel
 from app.modules.payments.models import (
+    LocalSimulatedPaymentIntentModel,
     PaymentModel,
     ReconciliationRunModel,
     ReconciliationRunStatus,
@@ -74,6 +75,25 @@ class PaymentWebhookRepository(CheckoutRepository, Protocol):
         refund_id: UUID,
         lease_owner: str,
     ) -> bool: ...
+
+    async def try_insert_simulated_payment_intent(
+        self,
+        intent: LocalSimulatedPaymentIntentModel,
+    ) -> bool: ...
+
+    async def get_simulated_payment_intent(
+        self,
+        payment_intent_id: str,
+        *,
+        for_update: bool = False,
+    ) -> LocalSimulatedPaymentIntentModel | None: ...
+
+    async def get_simulated_payment_intent_by_order_id(
+        self,
+        order_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> LocalSimulatedPaymentIntentModel | None: ...
 
 
 class ReconciliationRepository(PaymentWebhookRepository, Protocol):
@@ -330,6 +350,56 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         refund.locked_by = None
         refund.lease_expires_at = None
         return True
+
+    async def try_insert_simulated_payment_intent(
+        self,
+        intent: LocalSimulatedPaymentIntentModel,
+    ) -> bool:
+        stmt = (
+            pg_insert(LocalSimulatedPaymentIntentModel)
+            .values(
+                id=intent.id,
+                payment_intent_id=intent.payment_intent_id,
+                order_id=intent.order_id,
+                status=intent.status,
+                amount_cents=intent.amount_cents,
+                amount_received_cents=intent.amount_received_cents,
+                currency=intent.currency,
+                client_secret=intent.client_secret,
+                created_at=intent.created_at,
+                updated_at=intent.updated_at,
+            )
+            .on_conflict_do_nothing(index_elements=["order_id"])
+            .returning(LocalSimulatedPaymentIntentModel.id)
+        )
+        inserted_id = (await self._session.scalars(stmt)).first()
+        return inserted_id is not None
+
+    async def get_simulated_payment_intent(
+        self,
+        payment_intent_id: str,
+        *,
+        for_update: bool = False,
+    ) -> LocalSimulatedPaymentIntentModel | None:
+        stmt = select(LocalSimulatedPaymentIntentModel).where(
+            LocalSimulatedPaymentIntentModel.payment_intent_id == payment_intent_id
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def get_simulated_payment_intent_by_order_id(
+        self,
+        order_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> LocalSimulatedPaymentIntentModel | None:
+        stmt = select(LocalSimulatedPaymentIntentModel).where(
+            LocalSimulatedPaymentIntentModel.order_id == order_id
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
 
     async def try_claim_reconciliation_run(
         self,

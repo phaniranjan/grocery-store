@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -278,3 +279,9 @@ class OrderItemSubstituteRequest(BaseModel):
     @classmethod
     def _clean_reason(cls, value: str | None) -> str | None:
         return _strip_optional_text(value)
+
+
+class LocalPaymentSimulationRequest(BaseModel):
+    """Explicit local-only payment simulation request payload (APP_ENV='local' only)."""
+
+    outcome: Literal["succeeded", "canceled"] = "succeeded"

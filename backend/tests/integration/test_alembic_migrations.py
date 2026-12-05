@@ -41,6 +41,7 @@ EXPECTED_TABLES = {
     "webhook_events",
     "idempotency_keys",
     "promotion_redemptions",
+    "local_simulated_payment_intents",
     "device_tokens",
     "outbox_jobs",
     "reconciliation_runs",
@@ -97,7 +98,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0006_reconcile_metadata"
+            assert revision == "0007_local_sim_intents"
 
             extensions = set((await conn.scalars(text("SELECT extname FROM pg_extension"))).all())
             assert {"pgcrypto", "pg_trgm"}.issubset(extensions)
@@ -404,6 +405,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0006_reconcile_metadata"
+            assert revision_reup == "0007_local_sim_intents"
     finally:
         await engine.dispose()
