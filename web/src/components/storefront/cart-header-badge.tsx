@@ -24,6 +24,15 @@ export function CartHeaderBadge() {
         </span>
       </Link>
 
+      {isAuthenticated ? (
+        <Link
+          href="/orders"
+          className="rounded-lg px-2.5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+        >
+          Orders
+        </Link>
+      ) : null}
+
       <Link
         href="/account"
         className="rounded-lg px-2.5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"

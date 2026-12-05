@@ -61,6 +61,8 @@ export interface StorefrontCartContextValue {
     options?: { pricingUnit?: PricingUnit; product?: StorefrontProduct },
   ) => Promise<CartActionResult>;
   removeItem: (productId: string) => Promise<CartActionResult>;
+  applyPromo: (code: string) => Promise<CartActionResult>;
+  removePromo: () => Promise<CartActionResult>;
   clearCart: () => Promise<CartActionResult>;
   loginCustomer: (email: string, password: string) => Promise<CartActionResult>;
   registerCustomer: (payload: CustomerRegisterRequest) => Promise<CartActionResult>;
@@ -403,6 +405,60 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const applyPromo = useCallback(async (code: string): Promise<CartActionResult> => {
+    if (authStatusRef.current !== "authenticated") {
+      return { ok: false, error: "Sign in to apply a promo code." };
+    }
+    const trimmed = code.trim();
+    if (!trimmed) {
+      return { ok: false, error: "Enter a promo code to apply." };
+    }
+    setIsMutating(true);
+    setErrorMessage(null);
+    try {
+      const resp = await fetch("/api/cart/promo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: trimmed }),
+      });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: await parseErrorMessage(resp, "Unable to apply that promo code."),
+        };
+      }
+      setCart((await resp.json()) as CartResponse);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error while applying promo code." };
+    } finally {
+      setIsMutating(false);
+    }
+  }, []);
+
+  const removePromo = useCallback(async (): Promise<CartActionResult> => {
+    if (authStatusRef.current !== "authenticated") {
+      return { ok: false, error: "Sign in to manage promo codes." };
+    }
+    setIsMutating(true);
+    setErrorMessage(null);
+    try {
+      const resp = await fetch("/api/cart/promo", { method: "DELETE" });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: await parseErrorMessage(resp, "Unable to remove promo code."),
+        };
+      }
+      setCart((await resp.json()) as CartResponse);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error while removing promo code." };
+    } finally {
+      setIsMutating(false);
+    }
+  }, []);
+
   const clearCart = useCallback(async (): Promise<CartActionResult> => {
     setIsMutating(true);
     setErrorMessage(null);
@@ -619,6 +675,8 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       updateItem,
       removeItem,
       clearCart,
+      applyPromo,
+      removePromo,
       loginCustomer,
       registerCustomer,
       logoutCustomer,
@@ -628,6 +686,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     }),
     [
       addItem,
+      applyPromo,
       authStatus,
       cart,
       clearCart,
@@ -646,6 +705,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       refreshCart,
       registerCustomer,
       removeItem,
+      removePromo,
       retryGuestMerge,
       updateItem,
     ],

@@ -1,9 +1,9 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { useOptionalStorefrontCart } from "@/components/storefront/cart-provider";
+import { CustomerAccountHub } from "@/components/storefront/customer-account-hub";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -78,74 +78,7 @@ export function CustomerAuthCard() {
   }
 
   if (isAuthenticated && cartCtx?.customer) {
-    const { user, profile } = cartCtx.customer;
-    return (
-      <div className="mx-auto max-w-lg px-4 py-10 sm:px-6">
-        <Card className="space-y-5 p-6 sm:p-8">
-          <Badge tone="brand">Customer Account</Badge>
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-stone-900">
-              {profile ? `${profile.first_name} ${profile.last_name}` : user?.email}
-            </h1>
-            <p className="mt-1 text-sm text-stone-600">{user?.email}</p>
-          </div>
-
-          {cartCtx.pendingMergeError || cartCtx.pendingGuestCount > 0 ? (
-            <div
-              role="alert"
-              className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950"
-            >
-              <p className="font-bold">
-                Signed in, but your browser cart could not be merged yet.
-              </p>
-              <p>
-                {cartCtx.pendingMergeError ??
-                  `You have ${cartCtx.pendingGuestCount} unsynced item(s) saved locally in this browser.`}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  variant="primary"
-                  disabled={cartCtx.isMutating}
-                  onClick={async () => {
-                    const retry = await cartCtx.retryGuestMerge();
-                    if (retry.ok) {
-                      router.push(nextPath);
-                    }
-                  }}
-                  className="min-h-9 px-3 py-1.5 text-xs"
-                >
-                  Retry Cart Merge
-                </Button>
-                <Link
-                  href="/cart"
-                  className="inline-flex min-h-9 items-center justify-center rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-900 hover:bg-stone-50"
-                >
-                  View Saved Cart
-                </Link>
-              </div>
-            </div>
-          ) : null}
-
-          <div className="flex flex-wrap gap-3">
-            <Link
-              href="/cart"
-              className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-brand-700"
-            >
-              View Shopping Cart ({cartCtx.itemCount})
-            </Link>
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={cartCtx.isMutating}
-              onClick={() => void cartCtx.logoutCustomer()}
-            >
-              Sign Out
-            </Button>
-          </div>
-        </Card>
-      </div>
-    );
+    return <CustomerAccountHub cartCtx={cartCtx} nextPath={nextPath} />;
   }
 
   return (
