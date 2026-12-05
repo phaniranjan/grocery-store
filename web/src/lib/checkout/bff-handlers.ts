@@ -15,6 +15,16 @@ import {
   parseRequiredJsonObject,
 } from "@/lib/customer-auth/bff-response";
 
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parseCheckoutPayload(
   record: Record<string, unknown>,
 ): { ok: true; payload: CheckoutPreviewRequest & CheckoutConfirmRequest } | { ok: false; response: Response } {
@@ -184,11 +194,17 @@ export async function handleCheckoutConfirmPost(
   }
 
   const rawIdemKey = request.headers.get("Idempotency-Key");
-  const idempotencyKey = rawIdemKey ? rawIdemKey.trim() : "";
-  if (!idempotencyKey) {
+  if (!rawIdemKey || rawIdemKey.trim().length === 0) {
     return jsonBffError(422, "MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header is required.");
   }
-  if (idempotencyKey.length > 128) {
+  if (hasControlCharacters(rawIdemKey)) {
+    return jsonBffError(
+      422,
+      "INVALID_IDEMPOTENCY_KEY",
+      "Idempotency-Key header contains invalid control characters.",
+    );
+  }
+  if (rawIdemKey.length > 128) {
     return jsonBffError(
       422,
       "INVALID_IDEMPOTENCY_KEY",
@@ -212,7 +228,7 @@ export async function handleCheckoutConfirmPost(
         client.POST("/api/v1/checkout/confirm", {
           headers: {
             Authorization: `Bearer ${accessToken}`,
-            "Idempotency-Key": idempotencyKey,
+            "Idempotency-Key": rawIdemKey,
           },
           body: validated.payload,
         }),

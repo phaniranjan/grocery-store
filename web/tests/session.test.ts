@@ -183,4 +183,135 @@ describe("CSRF same-origin validation", () => {
     });
     expect(validateSameOriginRequest(evilOriginReq)).toBe(false);
   });
+
+  it("rejects forged forwarded headers, missing Origin, and malformed Origin values", () => {
+    // Attacker tries to spoof expected origin using X-Forwarded-Host / X-Forwarded-Proto
+    const forgedForwardedReq = new Request("https://shop.grocerystore.ie/api/checkout/confirm", {
+      method: "POST",
+      headers: {
+        Origin: "https://evil.example",
+        Host: "shop.grocerystore.ie",
+        "X-Forwarded-Host": "evil.example",
+        "X-Forwarded-Proto": "https",
+      },
+    });
+    expect(validateSameOriginRequest(forgedForwardedReq)).toBe(false);
+
+    // Forged forwarded proto/host cannot invalidate a legitimate request either
+    const legitWithForgedForwardedReq = new Request(
+      "https://shop.grocerystore.ie/api/checkout/confirm",
+      {
+        method: "POST",
+        headers: {
+          Origin: "https://shop.grocerystore.ie",
+          Host: "shop.grocerystore.ie",
+          "X-Forwarded-Host": "evil.example",
+          "X-Forwarded-Proto": "http",
+        },
+      },
+    );
+    expect(validateSameOriginRequest(legitWithForgedForwardedReq)).toBe(true);
+
+    // Malformed Origin headers
+    for (const malformedOrigin of [
+      "null",
+      "not-a-url",
+      "https://shop.grocerystore.ie/",
+      "https://shop.grocerystore.ie/checkout",
+      "https://shop.grocerystore.ie?foo=bar",
+      "https://user@shop.grocerystore.ie",
+      "ftp://shop.grocerystore.ie",
+    ]) {
+      const req = new Request("https://shop.grocerystore.ie/api/checkout/confirm", {
+        method: "POST",
+        headers: {
+          Origin: malformedOrigin,
+          Host: "shop.grocerystore.ie",
+        },
+      });
+      expect(validateSameOriginRequest(req)).toBe(false);
+    }
+  });
+
+  it("prefers canonical APP_ORIGIN and restricts proxy headers to explicitly trusted hosts", () => {
+    const internalProxiedReq = new Request("http://127.0.0.1:3000/api/checkout/confirm", {
+      method: "POST",
+      headers: {
+        Origin: "https://shop.grocerystore.ie",
+        Host: "127.0.0.1:3000",
+        "X-Forwarded-Host": "evil.example",
+        "X-Forwarded-Proto": "http",
+      },
+    });
+
+    // Canonical APP_ORIGIN takes precedence and accepts genuine storefront requests
+    expect(
+      validateSameOriginRequest(internalProxiedReq, {
+        canonicalOrigins: "https://shop.grocerystore.ie",
+      }),
+    ).toBe(true);
+
+    // Canonical APP_ORIGIN also works from env var
+    vi.stubEnv("APP_ORIGIN", "https://shop.grocerystore.ie");
+    try {
+      expect(validateSameOriginRequest(internalProxiedReq)).toBe(true);
+      expect(
+        validateSameOriginRequest(
+          new Request("https://shop.grocerystore.ie/api/checkout/confirm", {
+            method: "POST",
+            headers: {
+              Origin: "http://127.0.0.1:3000",
+              Host: "127.0.0.1:3000",
+            },
+          }),
+        ),
+      ).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    // Explicit proxy trust fails closed without trustedProxyHosts
+    expect(
+      validateSameOriginRequest(
+        new Request("http://127.0.0.1:3000/api/checkout/confirm", {
+          method: "POST",
+          headers: {
+            Origin: "https://shop.grocerystore.ie",
+            "X-Forwarded-Host": "shop.grocerystore.ie",
+            "X-Forwarded-Proto": "https",
+          },
+        }),
+        { trustProxyHeaders: true },
+      ),
+    ).toBe(false);
+
+    // Explicit proxy trust accepts allowlisted host and rejects non-allowlisted or comma-injected hosts
+    expect(
+      validateSameOriginRequest(
+        new Request("http://127.0.0.1:3000/api/checkout/confirm", {
+          method: "POST",
+          headers: {
+            Origin: "https://shop.grocerystore.ie",
+            "X-Forwarded-Host": "shop.grocerystore.ie",
+            "X-Forwarded-Proto": "https",
+          },
+        }),
+        { trustProxyHeaders: true, trustedProxyHosts: "shop.grocerystore.ie" },
+      ),
+    ).toBe(true);
+
+    expect(
+      validateSameOriginRequest(
+        new Request("http://127.0.0.1:3000/api/checkout/confirm", {
+          method: "POST",
+          headers: {
+            Origin: "https://evil.example",
+            "X-Forwarded-Host": "evil.example, shop.grocerystore.ie",
+            "X-Forwarded-Proto": "https",
+          },
+        }),
+        { trustProxyHeaders: true, trustedProxyHosts: "shop.grocerystore.ie" },
+      ),
+    ).toBe(false);
+  });
 });
