@@ -2010,7 +2010,7 @@ async def test_payment_session_phase3_locks_reservations_and_rejects_orphans() -
     )
     assert session.order_id == confirmed.order_id
     expected_res_locks = [f"lock_reservation:{pid}" for pid in sorted([prod_a_id, prod_b_id])]
-    assert state.lock_trace == expected_res_locks
+    assert state.lock_trace == ["lock_order", *expected_res_locks]
 
     # Orphaned reservation row for a product not in order_items fails closed
     state.stock_reservations.append(
