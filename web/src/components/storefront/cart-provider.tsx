@@ -133,6 +133,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
     setCustomer(null);
     setMergeNotices([]);
     setPendingMergeError(null);
+    setErrorMessage("Your session has expired. Please sign in again.");
     const localGuestEntries = readGuestCartEntries();
     setPendingGuestCount(localGuestEntries.length);
     const hydrated = await hydrateGuestCartFromApi(localGuestEntries);

@@ -652,13 +652,11 @@ async def test_payment_session_endpoint_authorization_and_secret_isolation() -> 
         subject=str(cust_user_id),
         role=UserRole.CUSTOMER,
         settings=settings,
-        now=now,
     )
     other_tok = create_access_token(
         subject=str(other_user_id),
         role=UserRole.CUSTOMER,
         settings=settings,
-        now=now,
     )
     cust_hdr = {"Authorization": f"Bearer {cust_tok}"}
     other_hdr = {"Authorization": f"Bearer {other_tok}"}
