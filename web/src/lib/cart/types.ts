@@ -12,6 +12,7 @@ export type CartItemAddRequest = components["schemas"]["CartItemAddRequest"];
 export type CartItemUpdateRequest = components["schemas"]["CartItemUpdateRequest"];
 export type CartMergeRequest = components["schemas"]["CartMergeRequest"];
 export type CartMergeItemRequest = components["schemas"]["CartMergeItemRequest"];
+export type CartPromoApplyRequest = components["schemas"]["CartPromoApplyRequest"];
 export type SubstitutionPreference = components["schemas"]["SubstitutionPreference"];
 export type CustomerProfileResponse = components["schemas"]["CustomerProfileResponse"];
 export type CustomerRegisterRequest = components["schemas"]["RegisterRequest"];
