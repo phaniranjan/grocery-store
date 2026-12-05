@@ -495,7 +495,7 @@ describe("checkout and orders BFF handlers", () => {
     expect(fetchMock).not.toHaveBeenCalled();
 
     // Valid 128-character key and retry forwarding preserve exact key unchanged
-    const maxValidKey = `retry_${"aB9-_".repeat(24)}end`; // 6 + 120 + 2 = 128 chars
+    const maxValidKey = `retry_${"aB9-_".repeat(24)}ok`; // 6 + 120 + 2 = 128 chars
     expect(maxValidKey.length).toBe(128);
     const confirmResponseBody = {
       order_id: ORDER_ID,
