@@ -1,0 +1,685 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AddressForm } from "@/components/storefront/address-form";
+import { useOptionalStorefrontCart } from "@/components/storefront/cart-provider";
+import { formatEur } from "@/components/storefront/catalogue-helpers";
+import { CheckoutSlotPicker } from "@/components/storefront/checkout-slot-picker";
+import { CheckoutSummarySidebar } from "@/components/storefront/checkout-summary-sidebar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { getDefaultSlotDateWindow, isSlotSelectable } from "@/lib/checkout/helpers";
+import type {
+  CheckoutPaymentConfigResponse,
+  CheckoutPreviewResponse,
+  FulfilmentType,
+} from "@/lib/checkout/types";
+import { cn } from "@/lib/cn";
+import type { CreateCustomerAddressRequest, CustomerAddressResponse } from "@/lib/customers/types";
+import type { FulfilmentQuoteResponse, PublicSlotListResponse, SlotResponse } from "@/lib/slots/types";
+
+async function readBffErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await response.json()) as { error?: { message?: string } };
+    if (payload.error?.message) {
+      return payload.error.message;
+    }
+  } catch {
+    // Keep fallback error
+  }
+  return fallback;
+}
+
+export function CheckoutWorkspace() {
+  const cartCtx = useOptionalStorefrontCart();
+  const cart = cartCtx?.cart ?? null;
+  const authStatus = cartCtx?.authStatus ?? "loading";
+  const isAuthenticated = authStatus === "authenticated" && Boolean(cartCtx?.customer?.user);
+
+  const [paymentConfig, setPaymentConfig] = useState<CheckoutPaymentConfigResponse | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
+
+  const [fulfilmentType, setFulfilmentType] = useState<FulfilmentType>("DELIVERY");
+  const [addresses, setAddresses] = useState<CustomerAddressResponse[]>([]);
+  const [addressesLoading, setAddressesLoading] = useState(true);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [selectedAddressId, setSelectedAddressId] = useState<string>("");
+  const [showNewAddressForm, setShowNewAddressForm] = useState(false);
+  const [isSavingAddress, setIsSavingAddress] = useState(false);
+
+  const [slots, setSlots] = useState<SlotResponse[]>([]);
+  const [quote, setQuote] = useState<FulfilmentQuoteResponse | null>(null);
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotsError, setSlotsError] = useState<string | null>(null);
+  const [selectedSlotId, setSelectedSlotId] = useState<string>("");
+
+  const [customerNotes, setCustomerNotes] = useState("");
+  const [preview, setPreview] = useState<CheckoutPreviewResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const slotsRequestSeqRef = useRef(0);
+  const previewRequestSeqRef = useRef(0);
+
+  const selectedAddress =
+    addresses.find((address) => address.id === selectedAddressId) ?? null;
+
+  const loadInitialCheckoutData = useCallback(async () => {
+    if (!isAuthenticated) {
+      return;
+    }
+    setAddressesLoading(true);
+    setAddressError(null);
+    setConfigError(null);
+    try {
+      const [configResp, addrResp] = await Promise.all([
+        fetch("/api/checkout/config", { method: "GET", cache: "no-store" }),
+        fetch("/api/customer/addresses", { method: "GET", cache: "no-store" }),
+      ]);
+
+      if (configResp.ok) {
+        setPaymentConfig((await configResp.json()) as CheckoutPaymentConfigResponse);
+      } else {
+        setConfigError(
+          await readBffErrorMessage(configResp, "Unable to load checkout payment configuration."),
+        );
+      }
+
+      if (addrResp.ok) {
+        const list = (await addrResp.json()) as CustomerAddressResponse[];
+        setAddresses(list);
+        const preferred = list.find((entry) => entry.is_default) ?? list[0];
+        setSelectedAddressId(preferred?.id ?? "");
+        setShowNewAddressForm(list.length === 0);
+      } else {
+        setAddressError(
+          await readBffErrorMessage(addrResp, "Unable to load saved delivery addresses."),
+        );
+      }
+    } catch {
+      setConfigError("Network error while loading checkout settings.");
+    } finally {
+      setAddressesLoading(false);
+    }
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    void loadInitialCheckoutData();
+  }, [loadInitialCheckoutData]);
+
+  const loadSlotsAndQuote = useCallback(async () => {
+    if (!isAuthenticated || !cart || cart.items.length === 0) {
+      return;
+    }
+    if (fulfilmentType === "DELIVERY" && addressesLoading) {
+      return;
+    }
+    if (fulfilmentType === "DELIVERY" && !selectedAddress) {
+      setSlots([]);
+      setQuote(null);
+      setSlotsError(null);
+      setSelectedSlotId("");
+      return;
+    }
+
+    const requestId = ++slotsRequestSeqRef.current;
+    setSlotsLoading(true);
+    setSlotsError(null);
+
+    try {
+      const { from, to } = getDefaultSlotDateWindow();
+      const params = new URLSearchParams({
+        type: fulfilmentType,
+        from,
+        to,
+        merchandise_subtotal_incl_vat: cart.subtotal_incl_vat,
+      });
+      if (fulfilmentType === "DELIVERY" && selectedAddress?.eircode) {
+        params.set("eircode", selectedAddress.eircode);
+      }
+
+      const resp = await fetch(`/api/slots?${params.toString()}`, {
+        method: "GET",
+        cache: "no-store",
+      });
+      if (requestId !== slotsRequestSeqRef.current) {
+        return;
+      }
+      if (!resp.ok) {
+        setSlotsError(await readBffErrorMessage(resp, "Unable to load time slots right now."));
+        setSlots([]);
+        setQuote(null);
+        return;
+      }
+
+      const data = (await resp.json()) as PublicSlotListResponse;
+      setSlots(data.items);
+      setQuote(data.quote ?? null);
+      setSelectedSlotId((currentId) => {
+        const stillValid = data.items.some(
+          (slot) => slot.id === currentId && slot.slot_type === fulfilmentType && isSlotSelectable(slot),
+        );
+        return stillValid ? currentId : "";
+      });
+    } catch {
+      if (requestId === slotsRequestSeqRef.current) {
+        setSlotsError("Network error while loading delivery slots.");
+      }
+    } finally {
+      if (requestId === slotsRequestSeqRef.current) {
+        setSlotsLoading(false);
+      }
+    }
+  }, [addressesLoading, cart, fulfilmentType, isAuthenticated, selectedAddress]);
+
+  useEffect(() => {
+    void loadSlotsAndQuote();
+  }, [loadSlotsAndQuote]);
+
+  const canFetchPreview = Boolean(
+    isAuthenticated &&
+      cart &&
+      cart.items.length > 0 &&
+      selectedSlotId &&
+      (fulfilmentType === "COLLECTION" ||
+        (selectedAddressId && quote?.serviceable !== false)),
+  );
+
+  const loadAuthoritativePreview = useCallback(async () => {
+    if (!canFetchPreview || !cart) {
+      setPreview(null);
+      setPreviewError(null);
+      return;
+    }
+
+    const requestId = ++previewRequestSeqRef.current;
+    setPreviewLoading(true);
+    setPreviewError(null);
+
+    try {
+      const resp = await fetch("/api/checkout/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fulfilment_type: fulfilmentType,
+          slot_id: selectedSlotId,
+          ...(fulfilmentType === "DELIVERY" ? { address_id: selectedAddressId } : {}),
+          ...(cart.promo_code ? { promo_code: cart.promo_code } : {}),
+          ...(customerNotes.trim() ? { customer_notes: customerNotes.trim() } : {}),
+        }),
+      });
+      if (requestId !== previewRequestSeqRef.current) {
+        return;
+      }
+      if (!resp.ok) {
+        setPreview(null);
+        setPreviewError(
+          await readBffErrorMessage(resp, "Unable to verify checkout totals right now."),
+        );
+        return;
+      }
+      setPreview((await resp.json()) as CheckoutPreviewResponse);
+    } catch {
+      if (requestId === previewRequestSeqRef.current) {
+        setPreview(null);
+        setPreviewError("Network error while verifying checkout totals.");
+      }
+    } finally {
+      if (requestId === previewRequestSeqRef.current) {
+        setPreviewLoading(false);
+      }
+    }
+  }, [canFetchPreview, cart, customerNotes, fulfilmentType, selectedAddressId, selectedSlotId]);
+
+  useEffect(() => {
+    void loadAuthoritativePreview();
+  }, [loadAuthoritativePreview]);
+
+  async function handleAddInlineAddress(
+    payload: CreateCustomerAddressRequest,
+  ): Promise<{ ok: boolean; error?: string }> {
+    setIsSavingAddress(true);
+    setAddressError(null);
+    try {
+      const resp = await fetch("/api/customer/addresses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: await readBffErrorMessage(resp, "Unable to save delivery address."),
+        };
+      }
+      const created = (await resp.json()) as CustomerAddressResponse;
+      setAddresses((prev) => {
+        const normalizedPrev = created.is_default
+          ? prev.map((entry) => ({ ...entry, is_default: false }))
+          : prev;
+        return [...normalizedPrev, created];
+      });
+      setSelectedAddressId(created.id);
+      setShowNewAddressForm(false);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network error while saving delivery address." };
+    } finally {
+      setIsSavingAddress(false);
+    }
+  }
+
+  function handleSelectFulfilmentType(nextType: FulfilmentType) {
+    if (nextType === fulfilmentType) {
+      return;
+    }
+    setFulfilmentType(nextType);
+    setSelectedSlotId("");
+    setPreview(null);
+    setPreviewError(null);
+  }
+
+  if (!cartCtx || authStatus === "loading" || (cartCtx.isLoading && !cart)) {
+    return (
+      <div className="mx-auto max-w-5xl px-4 py-10 sm:px-6">
+        <Card className="p-8 text-center">
+          <p className="text-sm font-medium text-stone-600">Preparing your checkout...</p>
+        </Card>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-10 sm:px-6">
+        <Card className="space-y-4 p-6 text-center sm:p-8">
+          <Badge tone="brand">Checkout</Badge>
+          <h1 className="text-2xl font-bold text-stone-900">Sign in to complete your order</h1>
+          <p className="text-sm text-stone-600">
+            Sign in or create an account to choose your delivery address or collection slot and pay
+            securely. Your browser cart will sync automatically.
+          </p>
+          <div className="pt-2">
+            <Link
+              href="/account?next=/checkout"
+              className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-brand-700"
+            >
+              Sign in to Continue Checkout
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  const hasCartBlockers = Boolean(
+    !cart ||
+      cart.items.length === 0 ||
+      cart.has_warnings ||
+      cartCtx.pendingGuestCount > 0 ||
+      cartCtx.pendingMergeError,
+  );
+
+  if (hasCartBlockers || !cart) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-10 sm:px-6">
+        <Card className="space-y-4 p-6 text-center sm:p-8">
+          <Badge tone="amber">Cart Review Needed</Badge>
+          <h1 className="text-2xl font-bold text-stone-900">
+            {!cart || cart.items.length === 0
+              ? "Your shopping cart is empty"
+              : "Review your cart before checkout"}
+          </h1>
+          <p className="text-sm text-stone-600">
+            {!cart || cart.items.length === 0
+              ? "Add groceries to your basket before choosing a delivery or collection slot."
+              : "Please review item price updates, stock notices, or pending cart sync items in your cart."}
+          </p>
+          <div className="flex flex-wrap justify-center gap-3 pt-2">
+            <Link
+              href="/cart"
+              className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-brand-700"
+            >
+              Review Cart Before Checkout
+            </Link>
+            <Link
+              href="/catalogue"
+              className="inline-flex min-h-11 items-center justify-center rounded-lg border border-stone-300 bg-white px-5 py-2.5 text-sm font-semibold text-stone-900 hover:bg-stone-50"
+            >
+              Browse Catalogue
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  const isServiceable =
+    fulfilmentType === "COLLECTION" || (quote?.serviceable ?? true);
+  const canConfirmOrder = Boolean(
+    preview &&
+      preview.meets_min_order &&
+      preview.tax_config_confirmed &&
+      !previewLoading &&
+      !previewError &&
+      isServiceable &&
+      paymentConfig &&
+      paymentConfig.payment_mode !== "UNCONFIGURED",
+  );
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 sm:py-10">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-stone-200 pb-6">
+        <div>
+          <Badge tone="brand">Checkout</Badge>
+          <h1 className="mt-2.5 text-3xl font-bold tracking-tight text-stone-900">
+            Delivery, Slot &amp; Order Review
+          </h1>
+          <p className="mt-1 text-sm text-stone-600">
+            Choose home delivery or store collection, reserve your slot, and verify live Irish
+            VAT and Re-turn DRS totals.
+          </p>
+        </div>
+
+        <Link
+          href="/cart"
+          className="inline-flex min-h-10 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-900 hover:bg-stone-50"
+        >
+          Back to Cart
+        </Link>
+      </div>
+
+      {configError ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
+        >
+          {configError}
+        </div>
+      ) : null}
+
+      <div className="grid gap-8 lg:grid-cols-[1fr_360px] lg:items-start">
+        <div className="space-y-6">
+          {/* 1. Fulfilment type */}
+          <Card className="space-y-4 p-5 sm:p-6">
+            <div>
+              <h2 className="text-lg font-bold text-stone-900">1. Fulfilment Method</h2>
+              <p className="mt-0.5 text-xs text-stone-600">
+                Home delivery checks your Eircode catchment; store collection provides a pickup code
+                when packed.
+              </p>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Fulfilment method"
+              className="grid gap-3 sm:grid-cols-2"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={fulfilmentType === "DELIVERY"}
+                onClick={() => handleSelectFulfilmentType("DELIVERY")}
+                className={cn(
+                  "rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600",
+                  fulfilmentType === "DELIVERY"
+                    ? "border-brand-600 bg-brand-50/70 ring-1 ring-brand-600"
+                    : "border-stone-200 bg-white hover:bg-stone-50",
+                )}
+              >
+                <span className="block text-sm font-bold text-stone-900">Home Delivery</span>
+                <span className="mt-1 block text-xs text-stone-600">
+                  Delivered to your saved Eircode within your chosen 2-hour window.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={fulfilmentType === "COLLECTION"}
+                onClick={() => handleSelectFulfilmentType("COLLECTION")}
+                className={cn(
+                  "rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600",
+                  fulfilmentType === "COLLECTION"
+                    ? "border-brand-600 bg-brand-50/70 ring-1 ring-brand-600"
+                    : "border-stone-200 bg-white hover:bg-stone-50",
+                )}
+              >
+                <span className="block text-sm font-bold text-stone-900">Store Collection</span>
+                <span className="mt-1 block text-xs text-stone-600">
+                  Click &amp; Collect in-store with an instant pickup verification code.
+                </span>
+              </button>
+            </div>
+          </Card>
+
+          {/* 2. Delivery Address & Serviceability */}
+          {fulfilmentType === "DELIVERY" ? (
+            <Card className="space-y-4 p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-bold text-stone-900">2. Delivery Address</h2>
+                  <p className="mt-0.5 text-xs text-stone-600">
+                    Select a saved Irish address or add a new delivery location.
+                  </p>
+                </div>
+                {!addressesLoading && addresses.length > 0 ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => setShowNewAddressForm((prev) => !prev)}
+                    className="min-h-9 px-3 py-1.5 text-xs"
+                  >
+                    {showNewAddressForm ? "Hide Address Form" : "+ Add New Address"}
+                  </Button>
+                ) : null}
+              </div>
+
+              {addressError ? (
+                <p
+                  role="alert"
+                  className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800"
+                >
+                  {addressError}
+                </p>
+              ) : null}
+
+              {addressesLoading ? (
+                <p className="text-xs text-stone-500">Loading your saved addresses...</p>
+              ) : (
+                <>
+                  {addresses.length > 0 ? (
+                    <div
+                      role="radiogroup"
+                      aria-label="Delivery address"
+                      className="grid gap-3 sm:grid-cols-2"
+                    >
+                      {addresses.map((address) => {
+                        const selected = selectedAddressId === address.id;
+                        return (
+                          <button
+                            key={address.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => setSelectedAddressId(address.id)}
+                            className={cn(
+                              "flex flex-col items-start gap-1 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600",
+                              selected
+                                ? "border-brand-600 bg-brand-50/70 ring-1 ring-brand-600"
+                                : "border-stone-200 bg-white hover:bg-stone-50",
+                            )}
+                          >
+                            <div className="flex w-full items-center justify-between gap-2">
+                              <span className="text-sm font-bold text-stone-900">
+                                {address.label}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {address.is_default ? <Badge tone="brand">Default</Badge> : null}
+                                <Badge tone="neutral">{address.eircode}</Badge>
+                              </div>
+                            </div>
+                            <span className="text-xs text-stone-700">{address.line_1}</span>
+                            {address.line_2 ? (
+                              <span className="text-xs text-stone-600">{address.line_2}</span>
+                            ) : null}
+                            <span className="text-xs text-stone-600">
+                              {address.city}, Co. {address.county}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {showNewAddressForm ? (
+                    <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-4">
+                      <h3 className="mb-3 text-sm font-bold text-stone-900">
+                        New Delivery Address
+                      </h3>
+                      <AddressForm
+                        idPrefix="checkout-addr"
+                        submitLabel="Use This Address"
+                        isSubmitting={isSavingAddress}
+                        defaultIsDefault={addresses.length === 0}
+                        onSubmitAddress={handleAddInlineAddress}
+                        onCancel={
+                          addresses.length > 0 ? () => setShowNewAddressForm(false) : undefined
+                        }
+                      />
+                    </div>
+                  ) : null}
+                </>
+              )}
+
+              {quote ? (
+                quote.serviceable ? (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-brand-600/20 bg-brand-50 px-3.5 py-2.5 text-xs text-brand-950"
+                  >
+                    Delivery available for{" "}
+                    <span className="font-bold">
+                      {quote.normalized_eircode ?? selectedAddress?.eircode}
+                    </span>
+                    {" · "}
+                    Fee {formatEur(quote.fee_incl_vat)}
+                    {quote.free_delivery_threshold_eur
+                      ? ` (Free delivery over ${formatEur(quote.free_delivery_threshold_eur)})`
+                      : ""}
+                    . Minimum order {formatEur(quote.min_order_eur)}.
+                  </div>
+                ) : (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-900"
+                  >
+                    {quote.message ??
+                      "This Eircode is currently outside our delivery zone. Choose another address or switch to Store Collection."}
+                  </div>
+                )
+              ) : null}
+            </Card>
+          ) : null}
+
+          {/* 3. Fulfilment Slot Picker */}
+          <Card className="space-y-4 p-5 sm:p-6">
+            <div>
+              <h2 className="text-lg font-bold text-stone-900">
+                {fulfilmentType === "DELIVERY" ? "3. Delivery Slot" : "2. Collection Slot"}
+              </h2>
+              <p className="mt-0.5 text-xs text-stone-600">
+                Times are shown in local store time (Europe/Dublin).
+              </p>
+            </div>
+
+            {fulfilmentType === "DELIVERY" && !addressesLoading && !selectedAddress ? (
+              <p className="rounded-xl border border-stone-200 bg-stone-50 px-4 py-4 text-xs text-stone-600">
+                Save or select a delivery address above to check delivery slots and fee quotes.
+              </p>
+            ) : (
+              <CheckoutSlotPicker
+                fulfilmentType={fulfilmentType}
+                slots={slots}
+                isLoading={slotsLoading}
+                errorMessage={slotsError}
+                selectedSlotId={selectedSlotId}
+                onSelectSlot={setSelectedSlotId}
+                onRetry={() => void loadSlotsAndQuote()}
+              />
+            )}
+          </Card>
+
+          {/* 4. Order Notes & Itemized Quote */}
+          <Card className="space-y-4 p-5 sm:p-6">
+            <div>
+              <label
+                htmlFor="checkout-customer-notes"
+                className="block text-sm font-bold text-stone-900"
+              >
+                Order Notes for Picker / Driver (optional)
+              </label>
+              <textarea
+                id="checkout-customer-notes"
+                rows={2}
+                maxLength={500}
+                value={customerNotes}
+                onChange={(event) => setCustomerNotes(event.target.value)}
+                placeholder="Bananas slightly green, leave chilled bag by side gate..."
+                className="mt-1.5 w-full rounded-lg border border-stone-300 bg-white p-3 text-sm text-stone-900 placeholder:text-stone-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              />
+            </div>
+
+            {preview && preview.items.length > 0 ? (
+              <div className="space-y-2 border-t border-stone-100 pt-4">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-stone-600">
+                  Authoritative Item Breakdown
+                </h3>
+                <ul className="divide-y divide-stone-100 text-xs">
+                  {preview.items.map((item) => (
+                    <li
+                      key={item.product_id}
+                      className="flex flex-wrap items-center justify-between gap-2 py-2"
+                    >
+                      <div>
+                        <p className="font-semibold text-stone-900">{item.name}</p>
+                        <p className="text-stone-500">
+                          {item.ordered_qty} × {formatEur(item.unit_price_incl_vat)} (
+                          {item.unit_display_label})
+                          {Number(item.deposit_amount) > 0
+                            ? ` + ${formatEur(item.deposit_amount)} DRS`
+                            : ""}
+                        </p>
+                      </div>
+                      <span className="font-bold text-stone-900">
+                        {formatEur(item.line_total)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </Card>
+        </div>
+
+        <CheckoutSummarySidebar
+          cart={cart}
+          fulfilmentType={fulfilmentType}
+          preview={preview}
+          previewLoading={previewLoading}
+          previewError={previewError}
+          paymentConfig={paymentConfig}
+          isMutatingCart={cartCtx.isMutating}
+          isSubmittingConfirm={false}
+          confirmError={null}
+          canConfirm={canConfirmOrder}
+          onApplyPromo={cartCtx.applyPromo}
+          onRemovePromo={cartCtx.removePromo}
+          onConfirmOrder={() => {}}
+        />
+      </div>
+    </div>
+  );
+}
