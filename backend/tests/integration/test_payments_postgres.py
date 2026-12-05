@@ -1025,7 +1025,7 @@ async def test_postgres_seed_local_database_is_non_destructive_and_supports_opt_
                 text(
                     "INSERT INTO inventory_movements "
                     "(id, product_id, delta_qty, reason, reference_id, note, created_at) "
-                    "VALUES (gen_random_uuid(), :pid, -41.000, 'MANUAL_ADJUSTMENT', "
+                    "VALUES (gen_random_uuid(), :pid, -41.000, 'STOCK_TAKE', "
                     "NULL, 'Stock count correction', now())"
                 ),
                 {"pid": milk_id},
@@ -1278,14 +1278,19 @@ async def test_postgres_sync_payment_cancellation_expiry_and_webhook_races(
             self.entered = asyncio.Event()
             self.release = asyncio.Event()
             self.pause_next = False
+            self.pause_snapshot_override: StripePaymentIntentSnapshot | None = None
 
         async def retrieve_payment_intent(
             self, *, payment_intent_id: str
         ) -> StripePaymentIntentSnapshot | None:
             if self.pause_next:
                 self.pause_next = False
+                override = self.pause_snapshot_override
+                self.pause_snapshot_override = None
                 self.entered.set()
                 await self.release.wait()
+                if override is not None:
+                    return override
             return await super().retrieve_payment_intent(payment_intent_id=payment_intent_id)
 
     gateway = _BarrierPostgresGateway()
@@ -1570,6 +1575,14 @@ async def test_postgres_sync_payment_cancellation_expiry_and_webhook_races(
         pi3 = conf3["payment_intent_id"]
         c3_cents = to_stripe_cents(Decimal(conf3["total_amount"]))
         gateway.intents[pi3] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi3,
+            status="requires_payment_method",
+            amount_cents=c3_cents,
+            currency="EUR",
+            client_secret=conf3["client_secret"],
+            order_id_metadata=o3,
+        )
+        gateway.pause_snapshot_override = StripePaymentIntentSnapshot(
             payment_intent_id=pi3,
             status="processing",
             amount_cents=c3_cents,

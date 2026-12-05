@@ -1014,9 +1014,10 @@ class PaymentLifecycleService:
             ):
                 should_sync = False
             else:
+                order_status = order.status
                 await uow.rollback()
                 raise ConflictError(
-                    f"Order in status '{order.status}' cannot be simulated with '{outcome}'.",
+                    f"Order in status '{order_status}' cannot be simulated with '{outcome}'.",
                     code="INVALID_ORDER_STATE_TRANSITION",
                 )
 
