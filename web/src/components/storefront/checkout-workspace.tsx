@@ -1,23 +1,32 @@
 "use client";
 
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AddressForm } from "@/components/storefront/address-form";
 import { useOptionalStorefrontCart } from "@/components/storefront/cart-provider";
 import { formatEur } from "@/components/storefront/catalogue-helpers";
 import { CheckoutSlotPicker } from "@/components/storefront/checkout-slot-picker";
 import { CheckoutSummarySidebar } from "@/components/storefront/checkout-summary-sidebar";
+import { OrderPaymentPanel } from "@/components/storefront/order-payment-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { getDefaultSlotDateWindow, isSlotSelectable } from "@/lib/checkout/helpers";
+import {
+  buildCheckoutAttemptFingerprint,
+  createCheckoutIdempotencyKey,
+  getDefaultSlotDateWindow,
+  isSlotSelectable,
+} from "@/lib/checkout/helpers";
 import type {
+  CheckoutConfirmResponse,
   CheckoutPaymentConfigResponse,
   CheckoutPreviewResponse,
   FulfilmentType,
 } from "@/lib/checkout/types";
 import { cn } from "@/lib/cn";
 import type { CreateCustomerAddressRequest, CustomerAddressResponse } from "@/lib/customers/types";
+import type { OrderDetailResponse } from "@/lib/orders/types";
 import type { FulfilmentQuoteResponse, PublicSlotListResponse, SlotResponse } from "@/lib/slots/types";
 
 async function readBffErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -33,6 +42,9 @@ async function readBffErrorMessage(response: Response, fallback: string): Promis
 }
 
 export function CheckoutWorkspace() {
+  const searchParams = useSearchParams();
+  const returnOrderId = searchParams.get("order_id");
+
   const cartCtx = useOptionalStorefrontCart();
   const cart = cartCtx?.cart ?? null;
   const authStatus = cartCtx?.authStatus ?? "loading";
@@ -60,8 +72,17 @@ export function CheckoutWorkspace() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
+  const [isSubmittingConfirm, setIsSubmittingConfirm] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [confirmedCheckout, setConfirmedCheckout] = useState<CheckoutConfirmResponse | null>(null);
+  const [convergedOrder, setConvergedOrder] = useState<OrderDetailResponse | null>(null);
+  const [redirectSyncLoading, setRedirectSyncLoading] = useState(false);
+  const [redirectSyncError, setRedirectSyncError] = useState<string | null>(null);
+
   const slotsRequestSeqRef = useRef(0);
   const previewRequestSeqRef = useRef(0);
+  const confirmAttemptRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const syncedReturnOrderRef = useRef<string | null>(null);
 
   const selectedAddress =
     addresses.find((address) => address.id === selectedAddressId) ?? null;
@@ -108,6 +129,36 @@ export function CheckoutWorkspace() {
   useEffect(() => {
     void loadInitialCheckoutData();
   }, [loadInitialCheckoutData]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !returnOrderId || syncedReturnOrderRef.current === returnOrderId) {
+      return;
+    }
+    syncedReturnOrderRef.current = returnOrderId;
+    setRedirectSyncLoading(true);
+    setRedirectSyncError(null);
+
+    void fetch(`/api/orders/${encodeURIComponent(returnOrderId)}/sync-payment`, {
+      method: "POST",
+    })
+      .then(async (resp) => {
+        if (!resp.ok) {
+          setRedirectSyncError(
+            await readBffErrorMessage(resp, "Unable to confirm redirected payment status."),
+          );
+          return;
+        }
+        const order = (await resp.json()) as OrderDetailResponse;
+        setConvergedOrder(order);
+        await cartCtx?.refreshCart();
+      })
+      .catch(() => {
+        setRedirectSyncError("Network error while confirming redirected payment.");
+      })
+      .finally(() => {
+        setRedirectSyncLoading(false);
+      });
+  }, [cartCtx, isAuthenticated, returnOrderId]);
 
   const loadSlotsAndQuote = useCallback(async () => {
     if (!isAuthenticated || !cart || cart.items.length === 0) {
@@ -279,6 +330,64 @@ export function CheckoutWorkspace() {
     setSelectedSlotId("");
     setPreview(null);
     setPreviewError(null);
+    setConfirmError(null);
+  }
+
+  async function handleConfirmOrder() {
+    if (!cart || !selectedSlotId) {
+      return;
+    }
+
+    const fingerprint = buildCheckoutAttemptFingerprint({
+      cartUpdatedAt: cart.updated_at,
+      subtotalInclVat: cart.subtotal_incl_vat,
+      fulfilmentType,
+      slotId: selectedSlotId,
+      addressId: selectedAddressId || null,
+      promoCode: cart.promo_code ?? null,
+      customerNotes,
+    });
+
+    if (confirmAttemptRef.current?.fingerprint !== fingerprint) {
+      confirmAttemptRef.current = {
+        fingerprint,
+        key: createCheckoutIdempotencyKey(),
+      };
+    }
+
+    setIsSubmittingConfirm(true);
+    setConfirmError(null);
+
+    try {
+      const resp = await fetch("/api/checkout/confirm", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": confirmAttemptRef.current.key,
+        },
+        body: JSON.stringify({
+          fulfilment_type: fulfilmentType,
+          slot_id: selectedSlotId,
+          ...(fulfilmentType === "DELIVERY" ? { address_id: selectedAddressId } : {}),
+          ...(cart.promo_code ? { promo_code: cart.promo_code } : {}),
+          ...(customerNotes.trim() ? { customer_notes: customerNotes.trim() } : {}),
+        }),
+      });
+
+      if (!resp.ok) {
+        setConfirmError(await readBffErrorMessage(resp, "Unable to place order right now."));
+        return;
+      }
+
+      const confirmed = (await resp.json()) as CheckoutConfirmResponse;
+      setConfirmedCheckout(confirmed);
+      confirmAttemptRef.current = null;
+      await cartCtx?.refreshCart();
+    } catch {
+      setConfirmError("Network error while placing order. Your attempt key is preserved for retry.");
+    } finally {
+      setIsSubmittingConfirm(false);
+    }
   }
 
   if (!cartCtx || authStatus === "loading" || (cartCtx.isLoading && !cart)) {
@@ -310,6 +419,148 @@ export function CheckoutWorkspace() {
             </Link>
           </div>
         </Card>
+      </div>
+    );
+  }
+
+  if (redirectSyncLoading) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-10 sm:px-6">
+        <Card className="p-8 text-center">
+          <p className="text-sm font-medium text-stone-600">
+            Verifying your returned payment status...
+          </p>
+        </Card>
+      </div>
+    );
+  }
+
+  if (redirectSyncError) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-10 sm:px-6">
+        <Card className="space-y-4 p-6 sm:p-8">
+          <Badge tone="amber">Payment Verification Needed</Badge>
+          <h1 className="text-2xl font-bold text-stone-900">Unable to verify payment</h1>
+          <p className="text-sm text-red-700">{redirectSyncError}</p>
+          <div className="flex flex-wrap gap-3">
+            <Link
+              href={returnOrderId ? `/orders/${returnOrderId}` : "/orders"}
+              className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-brand-700"
+            >
+              Open Order Status
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (convergedOrder) {
+    const pickupCode = convergedOrder.collection_fulfilment?.pickup_code;
+    const isConfirmed = convergedOrder.status === "CONFIRMED";
+    const isCancelled = convergedOrder.status === "CANCELLED";
+
+    return (
+      <div className="mx-auto max-w-2xl space-y-6 px-4 py-10 sm:px-6">
+        <Card className="space-y-5 p-6 sm:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <Badge tone={isConfirmed ? "brand" : isCancelled ? "neutral" : "amber"}>
+                {convergedOrder.status}
+              </Badge>
+              <h1 className="mt-2.5 text-2xl font-bold text-stone-900">
+                {isConfirmed
+                  ? "Order Confirmed"
+                  : isCancelled
+                    ? "Order Cancelled"
+                    : "Order Updated"}
+              </h1>
+              <p className="mt-1 text-sm text-stone-600">
+                Order reference:{" "}
+                <span className="font-bold text-stone-900">{convergedOrder.order_number}</span>
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="text-xs text-stone-500">Total</p>
+              <p className="text-xl font-bold text-stone-900">
+                {formatEur(convergedOrder.total_amount)}
+              </p>
+            </div>
+          </div>
+
+          {pickupCode && isConfirmed ? (
+            <div className="rounded-xl border border-brand-600/20 bg-brand-50 p-4">
+              <p className="text-xs font-semibold uppercase tracking-wide text-brand-900">
+                Click &amp; Collect Pickup Code
+              </p>
+              <p className="mt-1 text-2xl font-bold tracking-wider text-brand-900">{pickupCode}</p>
+            </div>
+          ) : null}
+
+          {convergedOrder.status === "PENDING_PAYMENT" ? (
+            <OrderPaymentPanel
+              orderId={convergedOrder.id}
+              orderNumber={convergedOrder.order_number}
+              totalAmount={convergedOrder.total_amount}
+              clientSecret={confirmedCheckout?.client_secret ?? null}
+              paymentConfig={paymentConfig}
+              paymentStatus={convergedOrder.payment?.status ?? "REQUIRES_PAYMENT"}
+              orderStatus={convergedOrder.status}
+              onOrderConverged={setConvergedOrder}
+            />
+          ) : null}
+
+          <div className="flex flex-wrap gap-3 border-t border-stone-100 pt-4">
+            <Link
+              href={`/orders/${convergedOrder.id}`}
+              className="inline-flex min-h-11 items-center justify-center rounded-lg bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-brand-700"
+            >
+              View Order Details
+            </Link>
+            <Link
+              href="/catalogue"
+              className="inline-flex min-h-11 items-center justify-center rounded-lg border border-stone-300 bg-white px-5 py-2.5 text-sm font-semibold text-stone-900 hover:bg-stone-50"
+            >
+              Continue Shopping
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (confirmedCheckout) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-6 px-4 py-10 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <Badge tone="brand">Order Created</Badge>
+            <h1 className="mt-2 text-2xl font-bold text-stone-900">
+              {confirmedCheckout.order_number}
+            </h1>
+            <p className="mt-1 text-xs text-stone-600">
+              Your slot and stock holds are reserved while you complete payment.
+            </p>
+          </div>
+          <Link
+            href={`/orders/${confirmedCheckout.order_id}`}
+            className="inline-flex min-h-10 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-900 hover:bg-stone-50"
+          >
+            View Order Details
+          </Link>
+        </div>
+
+        <OrderPaymentPanel
+          orderId={confirmedCheckout.order_id}
+          orderNumber={confirmedCheckout.order_number}
+          totalAmount={confirmedCheckout.total_amount}
+          clientSecret={confirmedCheckout.client_secret}
+          paymentConfig={paymentConfig}
+          paymentStatus={confirmedCheckout.payment_status}
+          orderStatus={confirmedCheckout.status}
+          reservationExpiresAt={confirmedCheckout.reservation_expires_at}
+          onOrderConverged={setConvergedOrder}
+        />
       </div>
     );
   }
@@ -672,12 +923,12 @@ export function CheckoutWorkspace() {
           previewError={previewError}
           paymentConfig={paymentConfig}
           isMutatingCart={cartCtx.isMutating}
-          isSubmittingConfirm={false}
-          confirmError={null}
+          isSubmittingConfirm={isSubmittingConfirm}
+          confirmError={confirmError}
           canConfirm={canConfirmOrder}
           onApplyPromo={cartCtx.applyPromo}
           onRemovePromo={cartCtx.removePromo}
-          onConfirmOrder={() => {}}
+          onConfirmOrder={() => void handleConfirmOrder()}
         />
       </div>
     </div>
