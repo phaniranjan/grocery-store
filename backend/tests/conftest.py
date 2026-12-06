@@ -7,6 +7,16 @@ from app.main import create_app
 from httpx import ASGITransport, AsyncClient
 
 
+@pytest.fixture(autouse=True)
+def _isolate_non_integration_tests_from_dotenv(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent developer `.env` files from leaking into unit and API tests."""
+    if request.node.get_closest_marker("integration") is None:
+        monkeypatch.setitem(Settings.model_config, "env_file", None)
+
+
 @pytest.fixture
 def test_settings() -> Settings:
     """Return isolated test settings without requiring a live PostgreSQL server."""

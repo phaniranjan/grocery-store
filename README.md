@@ -1,74 +1,144 @@
-# Irish Single-Store Grocery Commerce Platform
+# Grocery Store Commerce Platform
 
-Production-grade modular monolithic grocery commerce platform for a single-store Irish retail startup (`EUR`, Home Delivery & Store Collection across iOS, Android, Customer Web, and Store Admin Portal).
+Full-stack grocery e-commerce platform with a FastAPI + PostgreSQL 16 modular monolith (`backend/`), background outbox/reconciliation worker (`backend/app/worker.py`), Next.js 15 App Router storefront and admin BFF (`web/`), and Playwright end-to-end suite (`e2e/`).
 
-## Stack Overview
-- **Backend**: Python 3.12+, FastAPI, PostgreSQL 16, SQLAlchemy 2.x, Pydantic v2, Pytest, Ruff, Mypy
-- **Customer Web & Admin Portal**: Next.js (App Router), React, TypeScript *(scheduled Task 1.5)*
-- **Mobile Apps**: Flutter, Dart (iOS & Android) *(scheduled Task 1.5)*
-- **Payments & Notifications**: Stripe (`EUR`), Firebase Cloud Messaging (FCM), AWS SES (`eu-west-1`)
-- **Infrastructure**: Docker, GitHub Actions, AWS (`eu-west-1`, Dublin)
+## Repository Layout
 
-## Repository Structure
-- [`backend/`](./backend/) — FastAPI modular monolith scaffold, configuration, health probes, and tests
-- [`web/`](./web/) — Reserved for Next.js Customer Storefront & Admin Portal (Task 1.5)
-- [`mobile/`](./mobile/) — Reserved for Flutter iOS & Android app (Task 1.5)
-- [`scripts/`](./scripts/) — Reserved for OpenAPI client generation scripts (Task 1.5)
-- [`docs/`](./docs/) — Phase 0 architecture, domain, database, API, and planning docs
+```text
+grocery-store/
+├── backend/                  # FastAPI API, Alembic migrations, PostgreSQL models, Pytest suite
+├── web/                      # Next.js 15 storefront + /admin operations UI + BFF API routes
+├── e2e/                      # Playwright full-stack E2E suite (LOCAL_SIMULATED & mocked Stripe)
+├── scripts/                  # Windows PowerShell setup/dev scripts + OpenAPI client export
+├── docker-compose.yml        # PostgreSQL 16 (default) + optional `fullstack` container profile
+├── .env.example              # Backend & PostgreSQL local environment template
+└── web/.env.example          # Next.js storefront & BFF environment template
+```
 
-## Local Developer Setup (Backend + PostgreSQL 16)
+## Windows 11 Quickstart (Clean Machine)
 
-1. **Copy environment template**:
-   ```bash
-   cp .env.example .env
-   ```
+### 1. Required System Dependencies
 
-2. **Start PostgreSQL 16 via Docker Compose** (bound to `127.0.0.1:5432`):
-   ```bash
-   docker compose up -d postgres
-   ```
-   *(Note: Mailpit for local transactional email testing is intentionally deferred from Task 1.1 to Task 1.4 / Week 6 when password-reset emails and the `notifications` outbox are implemented.)*
+| Dependency | Version | Purpose | Windows Install Command |
+| :--- | :--- | :--- | :--- |
+| **Git** | 2.x+ | Repository clone | `winget install Git.Git` |
+| **Python** | 3.12+ | FastAPI backend, Alembic, Pytest | `winget install Python.Python.3.12` |
+| **Node.js (includes npm)** | 22 LTS | Next.js web app & Playwright | `winget install OpenJS.NodeJS.LTS` |
+| **Docker Desktop** *(recommended)* | Current | PostgreSQL 16 container (`docker compose`) | `winget install Docker.DockerDesktop` |
+| **PostgreSQL 16** *(alternative if no Docker)* | 16.x | Local database when not using Docker | `winget install PostgreSQL.PostgreSQL.16` |
 
-3. **Create Python virtual environment and install dependencies**:
-   ```bash
-   cd backend
-   python -m venv .venv
-   # Windows PowerShell:
-   .\.venv\Scripts\Activate.ps1
-   # macOS / Linux:
-   # source .venv/bin/activate
-   pip install --upgrade pip
-   pip install -e ".[dev]"
-   ```
+Run the dependency doctor first to verify your machine:
 
-4. **Run FastAPI locally**:
-   ```bash
-   uvicorn app.main:app --reload
-   ```
-   - Liveness probe (no DB dependency): `GET http://localhost:8000/health/live`
-   - Readiness probe (`SELECT 1` against PostgreSQL): `GET http://localhost:8000/health/ready`
-   - *Production safeguard*: when `APP_ENV=production`, `APP_DEBUG` must be `false`, `DATABASE_URL` must be explicitly configured, and development credentials/local host defaults are rejected at startup.
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\doctor.ps1
+```
 
-5. **Run Quality Checks & Tests**:
-   ```bash
-   ruff check .
-   ruff format --check .
-   mypy app tests
-   pytest -m "not integration"   # Unit & API tests (no live DB required)
-   pytest                        # Full suite including PostgreSQL 16 connectivity test
-   ```
+> If you install Node.js, Python, or Docker Desktop during setup, open a **new terminal** so updated `PATH` entries take effect. Docker Desktop must also be **running** before PostgreSQL can be started automatically.
 
-## Phase 0 Architecture & Planning Documentation
-All architecture, domain, database, API, and planning documents live in [`docs/`](./docs/):
+### 2. One-Time Setup
 
-- [Project Context](./docs/PROJECT_CONTEXT.md) — Business context, stakeholders, MVP vs. future scope, budget & timeline feasibility.
-- [System Architecture](./docs/SYSTEM_ARCHITECTURE.md) — Modular monolith design, global lock ordering, concurrency & payment recovery, outbox SQL & reliability, financial integrity, GDPR/RBAC, repository layout.
-- [Domain Model](./docs/DOMAIN_MODEL.md) — Entity relationships, order lifecycle state machine, and specifications across all 16 modules.
-- [Database Design](./docs/DATABASE_DESIGN.md) — PostgreSQL 16 schema, constraints, webhook semantics, concurrent refund locking, and retention rules.
-- [API Design](./docs/API_DESIGN.md) — REST `/api/v1` conventions, RBAC matrix, and complete endpoint inventory.
-- [Acceptance Criteria](./docs/ACCEPTANCE_CRITERIA.md) — TDD workflow, CI gates, and Given/When/Then scenarios.
-- [Implementation Plan](./docs/IMPLEMENTATION_PLAN.md) — Eight-week roadmap, blocker classification, MVP exclusions, and Phase 1 tasks.
-- [Open Questions](./docs/OPEN_QUESTIONS.md) — Unresolved decisions classified into Development Blockers, MVP Scope Confirmations, and Production Launch Blockers.
+Run once after cloning (safe and non-destructive if `.env`, `web/.env.local`, or database data already exist):
 
-## Branching & Workflow
-All changes are developed on feature branches and merged via Pull Request into `main`.
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+```
+
+What `setup.ps1` does:
+1. Verifies Python `>= 3.12`, Node.js `>= 20` (`22 LTS` recommended), and `npm`.
+2. Creates `.env` from `.env.example` and `web/.env.local` from `web/.env.example` **only if missing** (never overwrites existing developer configuration).
+3. Creates `backend\.venv` and installs `backend` with `pip install -e ".[dev]"`.
+4. Runs `npm ci` in `web/` and `e2e/`, and installs the Playwright Chromium browser (`npx playwright install chromium`).
+5. Starts `postgres` via `docker compose up -d postgres` (if Docker is running and port `5432` is free) or connects to an already-running PostgreSQL 16 instance.
+6. Runs `alembic upgrade head` and idempotent seed `python -m scripts.seed_local_dev`.
+
+Useful flags:
+- `-SkipE2E` — skip `e2e/` dependencies & Chromium download.
+- `-RefreshCatalogue` — refresh seeded category/product metadata without overwriting inventory or store settings.
+- `-SkipDbInit` — prepare Python/Node dependencies and `.env` files before PostgreSQL is started.
+
+### 3. Starting and Stopping the Local Stack
+
+Start PostgreSQL (if using Docker), ensure migrations/rolling slots are up to date, launch FastAPI (`127.0.0.1:8000`) and Next.js (`localhost:3000`), and wait for health checks:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+Optional flags:
+- `-WithWorker` — also start the outbox & notification background worker (`python -m app.worker`).
+- `-ProdWeb` — build and serve `web` in production mode instead of `next dev`.
+- `-SkipDbMigrations` — skip `alembic upgrade head` and `seed_local_dev` on repeat restarts.
+
+Stop running app processes cleanly (preserving database state):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1
+```
+
+Add `-StopPostgres` if you also want to stop the `grocery-postgres` Docker container (volumes remain intact):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1 -StopPostgres
+```
+
+### 4. Local URLs, Health Checks, and Seeded Accounts
+
+- **Storefront**: http://localhost:3000
+- **Admin Login**: http://localhost:3000/admin/login
+- **Frontend Health (Shallow)**: http://localhost:3000/api/health
+- **Frontend Health (Deep + Backend Readiness)**: http://localhost:3000/api/health?deep=true
+- **Backend Live / Ready**: http://127.0.0.1:8000/health/live and http://127.0.0.1:8000/health/ready
+- **Backend Swagger Docs**: http://127.0.0.1:8000/docs
+
+Seeded local accounts (from `backend/scripts/seed_local_dev.py`, `APP_ENV=local` only):
+- **Customer**: `customer@local.grocerystore.ie` / `CustomerLocal123!`
+- **Store Manager**: `manager@local.grocerystore.ie` / `ManagerLocal123!`
+
+Local simulated checkout:
+- `.env.example` enables `ENABLE_LOCAL_PAYMENT_SIMULATION=true` (strictly restricted by `backend/app/config.py` to `APP_ENV=local` with empty `STRIPE_SECRET_KEY`), allowing end-to-end checkout without Stripe credentials.
+
+## Alternative: Full Containerized Stack (`docker compose`)
+
+By default, `docker compose up -d` starts only `postgres` so you can develop FastAPI and Next.js natively with hot reload. To build and run the entire stack inside containers (`postgres`, `backend`, `worker`, `web`):
+
+```powershell
+docker compose --profile fullstack up -d --build
+```
+
+All services include healthchecks (`pg_isready`, `/health/ready`, `/api/health`).
+
+## Running Quality Checks & Tests
+
+**Backend (Python 3.12+ venv):**
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m ruff check app tests
+.\.venv\Scripts\python.exe -m mypy app tests
+.\.venv\Scripts\python.exe -m pytest
+```
+
+**Frontend (Node 22+):**
+
+```powershell
+cd web
+npm run lint
+npm run typecheck
+npm test
+npm run build
+```
+
+**Playwright E2E (requires PostgreSQL 16 + Chromium):**
+
+```powershell
+cd e2e
+npx playwright test
+```
+
+Playwright `global-setup.ts` runs Alembic migrations and `python -m scripts.seed_local_dev --refresh-catalogue`, starts the fake Stripe mock server (`8002`), simulated + mocked-Stripe FastAPI servers (`8000` / `8001`), and Next.js storefront servers (`3000` / `3001`), and executes both `local-simulated-chromium` and `stripe-mocked-chromium` projects.
+
+## Database Migrations & Seeding Notes
+
+- Migrations are managed in `backend/alembic/` (`alembic upgrade head`).
+- `python -m scripts.seed_local_dev` is non-destructive (`ON CONFLICT DO NOTHING`) for store tax settings, user accounts, addresses, inventory quantities, and rolling 3-day delivery/collection slots, and is safe to run repeatedly.
+- Pass `--refresh-catalogue` if you want to refresh seeded category/product copy without altering inventory counts.
