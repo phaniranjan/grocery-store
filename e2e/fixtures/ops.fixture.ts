@@ -44,8 +44,9 @@ export async function adminApiRequest(
   token: string,
   data?: Record<string, unknown>,
   apiBaseUrl: string = E2E_API_ORIGIN,
+  extraHeaders: Record<string, string> = {},
 ): Promise<APIResponse> {
-  const headers = { Authorization: `Bearer ${token}` };
+  const headers = { Authorization: `Bearer ${token}`, ...extraHeaders };
   if (method === "GET") {
     return request.get(`${apiBaseUrl}${urlPath}`, { headers });
   }
@@ -106,8 +107,22 @@ export async function startMockSesServer(): Promise<MockSesServerHandle> {
   };
 }
 
-export async function runOutboxWorkerOnce(sesEndpointUrl: string): Promise<void> {
+export interface OutboxWorkerRunOptions {
+  stripeMode?: boolean;
+  reconciliationAlertEmail?: string;
+  stripeApiBaseUrl?: string;
+}
+
+export async function runOutboxWorkerOnce(
+  sesEndpointUrl: string,
+  options: OutboxWorkerRunOptions = {},
+): Promise<void> {
   const backendDir = path.resolve(__dirname, "../../backend");
+  const stripeMode = options.stripeMode ?? false;
+  const stripeApiBaseUrl =
+    options.stripeApiBaseUrl ??
+    (process.env.E2E_STRIPE_API_BASE_URL?.trim() || "http://127.0.0.1:8002");
+
   await execFileAsync(resolveBackendPython(), ["-m", "app.worker", "--once"], {
     cwd: backendDir,
     timeout: 30_000,
@@ -116,10 +131,19 @@ export async function runOutboxWorkerOnce(sesEndpointUrl: string): Promise<void>
       APP_ENV: "local",
       APP_DEBUG: "false",
       DATABASE_URL: resolveDatabaseUrl(),
-      ENABLE_LOCAL_PAYMENT_SIMULATION: "true",
-      STRIPE_SECRET_KEY: "",
-      STRIPE_PUBLISHABLE_KEY: "",
-      STRIPE_WEBHOOK_SECRET: "",
+      ENABLE_LOCAL_PAYMENT_SIMULATION: stripeMode ? "false" : "true",
+      STRIPE_SECRET_KEY: stripeMode ? "sk_test_e2e_mock" : "",
+      STRIPE_PUBLISHABLE_KEY: stripeMode ? "pk_test_e2e_mock" : "",
+      STRIPE_WEBHOOK_SECRET: stripeMode ? "whsec_test_e2e_mock" : "",
+      ...(stripeMode
+        ? {
+            STRIPE_API_BASE_URL: stripeApiBaseUrl,
+            STRIPE_TIMEOUT_SECONDS: "1.5",
+          }
+        : {}),
+      ...(options.reconciliationAlertEmail
+        ? { RECONCILIATION_ALERT_EMAIL: options.reconciliationAlertEmail }
+        : {}),
       OUTBOX_BATCH_SIZE: "200",
       SES_ENABLED: "true",
       SES_REGION: "eu-west-1",

@@ -9,7 +9,30 @@ export interface DbOrderRow {
   promotion_id: string | null;
   fulfilment_type: "DELIVERY" | "COLLECTION";
   status: string;
+  subtotal_incl_vat: string;
+  discount_amount: string;
+  delivery_fee_incl_vat: string;
+  delivery_fee_vat: string;
+  deposit_total: string;
+  vat_total: string;
   total_amount: string;
+}
+
+export interface DbOrderItemRow {
+  id: string;
+  order_id: string;
+  product_id: string;
+  sku_snapshot: string;
+  pricing_unit: "UNIT" | "KG";
+  ordered_qty: string;
+  picked_qty: string | null;
+  unit_price_incl_vat: string;
+  discount_allocated: string;
+  vat_rate: string;
+  vat_amount: string;
+  deposit_amount: string;
+  line_total: string;
+  pick_status: string;
 }
 
 export interface DbPaymentRow {
@@ -39,6 +62,7 @@ export interface DbCustomerSnapshot {
   cart_item_count: number;
   cart_promo_code: string | null;
   orders: DbOrderRow[];
+  order_items: DbOrderItemRow[];
   payments: DbPaymentRow[];
   reservations: DbReservationRow[];
   promotion_redemptions: Array<{
@@ -75,6 +99,9 @@ export interface DbCustomerSnapshot {
     amount: string;
     reason: string;
     status: string;
+    locked_by: string | null;
+    lease_expires_at: string | null;
+    initiated_by_user_id: string | null;
   }>;
   substitutions: Array<{
     id: string;
@@ -92,6 +119,14 @@ export interface DbCustomerSnapshot {
     driver_name: string;
     outcome: string;
     failure_reason: string | null;
+  }>;
+  audit_logs: Array<{
+    id: string;
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    after_state: Record<string, unknown> | null;
+    created_at: string;
   }>;
 }
 
@@ -164,6 +199,66 @@ export function setSlotReservedCountDbState(slotId: string, reservedCount: numbe
   });
 }
 
+export interface DbInventoryValuationItem {
+  product_id: string;
+  sku: string;
+  name: string;
+  pricing_unit: "UNIT" | "KG";
+  unit_price_incl_vat: string;
+  deposit_amount_eur: string;
+  vat_rate: string;
+  on_hand_qty: string;
+  reserved_qty: string;
+  available_qty: string;
+  movement_delta_sum: string;
+  retail_value_incl_vat_eur: string;
+  deposit_liability_eur: string;
+  gross_value_incl_drs_eur: string;
+}
+
+export interface DbInventoryValuationSnapshot {
+  items: DbInventoryValuationItem[];
+  total_retail_value_incl_vat_eur: string;
+  total_deposit_liability_eur: string;
+  total_gross_value_incl_drs_eur: string;
+  total_reserved_retail_value_eur: string;
+}
+
+export interface DbReconciliationRunRow {
+  id: string;
+  period_start: string;
+  period_end: string;
+  stripe_net_eur: string;
+  ledger_net_eur: string;
+  discrepancy_count: number;
+  discrepancies_json: Array<Record<string, unknown>>;
+  summary_json: Record<string, unknown>;
+  status: string;
+  error_message: string | null;
+  started_at: string;
+  completed_at: string | null;
+}
+
+export interface DbReconciliationSnapshot {
+  runs: DbReconciliationRunRow[];
+  alert_jobs: Array<{
+    id: string;
+    job_type: string;
+    dedupe_key: string | null;
+    status: string;
+    event: string | null;
+    to_email: string | null;
+    run_id: string | null;
+  }>;
+  audit_logs: Array<{
+    id: string;
+    action: string;
+    entity_id: string | null;
+    after_state: Record<string, unknown> | null;
+    created_at: string;
+  }>;
+}
+
 export function inspectPromoDbState(code: string): {
   id: string;
   code: string;
@@ -171,4 +266,36 @@ export function inspectPromoDbState(code: string): {
   max_total_uses: number | null;
 } {
   return runDbHelper("inspect_promo", { code });
+}
+
+export function inspectInventoryValuationDbState(): DbInventoryValuationSnapshot {
+  return runDbHelper<DbInventoryValuationSnapshot>("inspect_inventory_valuation", {});
+}
+
+export function agePendingRefundsDbState(
+  orderId: string,
+  secondsAgo = 180,
+): { updated_count: number } {
+  return runDbHelper<{ updated_count: number }>("age_pending_refunds", {
+    order_id: orderId,
+    seconds_ago: secondsAgo,
+  });
+}
+
+export function enqueueReconcileStripeJob(params: {
+  dedupeKey: string;
+  periodStart: string;
+  periodEnd: string;
+  rerun?: boolean;
+}): { enqueued: boolean; dedupe_key: string; job_id: string } {
+  return runDbHelper("enqueue_reconcile_stripe", {
+    dedupe_key: params.dedupeKey,
+    period_start: params.periodStart,
+    period_end: params.periodEnd,
+    rerun: params.rerun ?? false,
+  });
+}
+
+export function inspectReconciliationDbState(): DbReconciliationSnapshot {
+  return runDbHelper<DbReconciliationSnapshot>("inspect_reconciliation_runs", {});
 }

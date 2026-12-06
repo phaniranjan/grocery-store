@@ -6,9 +6,10 @@ import asyncio
 import json
 import os
 import sys
-from decimal import Decimal
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 
@@ -40,6 +41,7 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         "cart_item_count": 0,
         "cart_promo_code": None,
         "orders": [],
+        "order_items": [],
         "payments": [],
         "reservations": [],
         "promotion_redemptions": [],
@@ -49,6 +51,7 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         "refunds": [],
         "substitutions": [],
         "delivery_attempts": [],
+        "audit_logs": [],
     }
     if user_row is None:
         return empty_result
@@ -80,7 +83,9 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
 
     order_rows = await conn.fetch(
         """
-        SELECT id, order_number, slot_id, promotion_id, fulfilment_type, status, total_amount
+        SELECT id, order_number, slot_id, promotion_id, fulfilment_type, status,
+               subtotal_incl_vat, discount_amount, delivery_fee_incl_vat,
+               delivery_fee_vat, deposit_total, vat_total, total_amount
         FROM orders
         WHERE customer_id = $1
         ORDER BY created_at ASC
@@ -88,6 +93,23 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         customer_id,
     )
     order_ids = [r["id"] for r in order_rows]
+
+    order_item_rows = (
+        await conn.fetch(
+            """
+            SELECT id, order_id, product_id, sku_snapshot, pricing_unit,
+                   ordered_qty, picked_qty, unit_price_incl_vat,
+                   discount_allocated, vat_rate, vat_amount, deposit_amount,
+                   line_total, pick_status
+            FROM order_items
+            WHERE order_id = ANY($1::uuid[])
+            ORDER BY sku_snapshot ASC, id ASC
+            """,
+            order_ids,
+        )
+        if order_ids
+        else []
+    )
 
     payment_rows = (
         await conn.fetch(
@@ -163,7 +185,8 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
     refund_rows = (
         await conn.fetch(
             """
-            SELECT id, order_id, stripe_refund_id, amount, reason, status
+            SELECT id, order_id, stripe_refund_id, amount, reason, status,
+                   locked_by, lease_expires_at, initiated_by_user_id
             FROM refunds
             WHERE order_id = ANY($1::uuid[])
             ORDER BY created_at ASC, id ASC
@@ -218,6 +241,20 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         else []
     )
 
+    audit_rows = (
+        await conn.fetch(
+            """
+            SELECT id, action, entity_type, entity_id, after_state, created_at
+            FROM audit_logs
+            WHERE entity_id = ANY($1::uuid[])
+            ORDER BY created_at ASC, id ASC
+            """,
+            order_ids,
+        )
+        if order_ids
+        else []
+    )
+
     idempotency_keys = []
     for row in idem_rows:
         body = row["response_body"]
@@ -233,6 +270,13 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
             }
         )
 
+    parsed_audits = []
+    for row in audit_rows:
+        item = dict(row)
+        if isinstance(item.get("after_state"), str):
+            item["after_state"] = json.loads(item["after_state"])
+        parsed_audits.append(item)
+
     return {
         "found": True,
         "user_id": user_id,
@@ -240,6 +284,7 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         "cart_item_count": cart_item_count,
         "cart_promo_code": cart_promo_code,
         "orders": [dict(r) for r in order_rows],
+        "order_items": [dict(r) for r in order_item_rows],
         "payments": [dict(r) for r in payment_rows],
         "reservations": [dict(r) for r in reservation_rows],
         "promotion_redemptions": [dict(r) for r in redemption_rows],
@@ -249,6 +294,7 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         "refunds": [dict(r) for r in refund_rows],
         "substitutions": [dict(r) for r in substitution_rows],
         "delivery_attempts": [dict(r) for r in delivery_attempt_rows],
+        "audit_logs": parsed_audits,
     }
 
 
@@ -332,6 +378,190 @@ async def _run(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             if row is None:
                 raise ValueError(f"Unknown promo code: {payload['code']}")
             return dict(row)
+
+        if action == "inspect_inventory_valuation":
+            rows = await conn.fetch(
+                """
+                SELECT ii.product_id,
+                       p.sku,
+                       p.name,
+                       p.pricing_unit,
+                       p.unit_price_incl_vat,
+                       p.deposit_amount_eur,
+                       tc.rate AS vat_rate,
+                       ii.on_hand_qty,
+                       ii.reserved_qty,
+                       COALESCE(mv.delta_sum, 0) AS movement_delta_sum
+                FROM inventory_items ii
+                JOIN products p ON p.id = ii.product_id
+                JOIN tax_categories tc ON tc.id = p.tax_category_id
+                LEFT JOIN (
+                    SELECT product_id, SUM(delta_qty) AS delta_sum
+                    FROM inventory_movements
+                    GROUP BY product_id
+                ) mv ON mv.product_id = ii.product_id
+                ORDER BY p.sku ASC
+                """
+            )
+            items_out: list[dict[str, Any]] = []
+            total_retail_eur = Decimal("0.00")
+            total_deposit_eur = Decimal("0.00")
+            total_reserved_retail_eur = Decimal("0.00")
+            for row in rows:
+                on_hand = Decimal(row["on_hand_qty"])
+                reserved = Decimal(row["reserved_qty"])
+                unit_price = Decimal(row["unit_price_incl_vat"])
+                deposit_unit = Decimal(row["deposit_amount_eur"])
+                retail_val = (on_hand * unit_price).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                deposit_val = (on_hand * deposit_unit).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                reserved_val = (reserved * unit_price).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                total_retail_eur += retail_val
+                total_deposit_eur += deposit_val
+                total_reserved_retail_eur += reserved_val
+                items_out.append(
+                    {
+                        "product_id": row["product_id"],
+                        "sku": row["sku"],
+                        "name": row["name"],
+                        "pricing_unit": row["pricing_unit"],
+                        "unit_price_incl_vat": unit_price,
+                        "deposit_amount_eur": deposit_unit,
+                        "vat_rate": Decimal(row["vat_rate"]),
+                        "on_hand_qty": on_hand,
+                        "reserved_qty": reserved,
+                        "available_qty": max(Decimal("0.000"), on_hand - reserved),
+                        "movement_delta_sum": Decimal(row["movement_delta_sum"]),
+                        "retail_value_incl_vat_eur": retail_val,
+                        "deposit_liability_eur": deposit_val,
+                        "gross_value_incl_drs_eur": (retail_val + deposit_val).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        ),
+                    }
+                )
+            return {
+                "items": items_out,
+                "total_retail_value_incl_vat_eur": total_retail_eur.quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                ),
+                "total_deposit_liability_eur": total_deposit_eur.quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                ),
+                "total_gross_value_incl_drs_eur": (
+                    total_retail_eur + total_deposit_eur
+                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                "total_reserved_retail_value_eur": total_reserved_retail_eur.quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                ),
+            }
+
+        if action == "age_pending_refunds":
+            order_id = UUID(str(payload["order_id"]))
+            seconds_ago = int(payload.get("seconds_ago", 180))
+            updated = await conn.fetch(
+                """
+                UPDATE refunds
+                SET created_at = NOW() - make_interval(secs => $2),
+                    lease_expires_at = CASE
+                        WHEN locked_by IS NOT NULL AND locked_by LIKE 'quarantine:%'
+                        THEN lease_expires_at
+                        ELSE NULL
+                    END
+                WHERE order_id = $1::uuid AND status = 'PENDING'
+                RETURNING id, status, locked_by
+                """,
+                order_id,
+                seconds_ago,
+            )
+            return {
+                "updated_count": len(updated),
+                "refunds": [dict(r) for r in updated],
+            }
+
+        if action == "enqueue_reconcile_stripe":
+            job_id = uuid4()
+            dedupe_key = str(payload["dedupe_key"])
+            job_payload = {
+                "event": "RECONCILE_STRIPE",
+                "period_start": str(payload["period_start"]),
+                "period_end": str(payload["period_end"]),
+                "rerun": bool(payload.get("rerun", False)),
+            }
+            now = datetime.now(UTC)
+            await conn.execute(
+                """
+                INSERT INTO outbox_jobs
+                    (id, job_type, dedupe_key, payload, status, attempts,
+                     max_attempts, next_retry_at, created_at)
+                VALUES
+                    ($1::uuid, 'RECONCILE_STRIPE', $2, $3::jsonb, 'PENDING', 0, 5, $4, $4)
+                ON CONFLICT (dedupe_key) DO NOTHING
+                """,
+                job_id,
+                dedupe_key,
+                json.dumps(job_payload),
+                now,
+            )
+            return {"enqueued": True, "dedupe_key": dedupe_key, "job_id": job_id}
+
+        if action == "inspect_reconciliation_runs":
+            run_rows = await conn.fetch(
+                """
+                SELECT id, period_start, period_end, stripe_net_eur, ledger_net_eur,
+                       discrepancy_count, discrepancies_json, summary_json,
+                       status, error_message, started_at, completed_at
+                FROM reconciliation_runs
+                ORDER BY created_at DESC
+                LIMIT 20
+                """
+            )
+            runs_out: list[dict[str, Any]] = []
+            for row in run_rows:
+                item = dict(row)
+                if isinstance(item.get("discrepancies_json"), str):
+                    item["discrepancies_json"] = json.loads(item["discrepancies_json"])
+                if isinstance(item.get("summary_json"), str):
+                    item["summary_json"] = json.loads(item["summary_json"])
+                runs_out.append(item)
+
+            alert_jobs = await conn.fetch(
+                """
+                SELECT id, job_type, dedupe_key, status, payload->>'event' AS event,
+                       payload->>'to_email' AS to_email,
+                       payload->>'run_id' AS run_id
+                FROM outbox_jobs
+                WHERE payload->>'event' = 'RECONCILIATION_MISMATCH_ALERT'
+                ORDER BY created_at DESC
+                """
+            )
+            mismatch_audits = await conn.fetch(
+                """
+                SELECT id, action, entity_id, after_state, created_at
+                FROM audit_logs
+                WHERE action IN (
+                    'STRIPE_RECONCILIATION_MISMATCH',
+                    'RECONCILE_SAFE_PENDING_REFUND_FINALIZED'
+                )
+                ORDER BY created_at DESC
+                """
+            )
+            parsed_mismatch_audits = []
+            for row in mismatch_audits:
+                a_item = dict(row)
+                if isinstance(a_item.get("after_state"), str):
+                    a_item["after_state"] = json.loads(a_item["after_state"])
+                parsed_mismatch_audits.append(a_item)
+
+            return {
+                "runs": runs_out,
+                "alert_jobs": [dict(r) for r in alert_jobs],
+                "audit_logs": parsed_mismatch_audits,
+            }
 
         raise ValueError(f"Unsupported action: {action}")
     finally:
