@@ -84,7 +84,9 @@ export default defineConfig({
         STRIPE_PUBLISHABLE_KEY: "",
         STRIPE_WEBHOOK_SECRET: "",
         LOGIN_RATE_LIMIT_REQUESTS: "1000",
+        REGISTER_RATE_LIMIT_REQUESTS: "1000",
         PASSWORD_RESET_RATE_LIMIT_REQUESTS: "1000",
+        PASSWORD_RESET_CONFIRM_RATE_LIMIT_REQUESTS: "1000",
       },
     },
     {
@@ -124,7 +126,9 @@ export default defineConfig({
         STRIPE_API_BASE_URL: stripeApiBaseURL,
         STRIPE_TIMEOUT_SECONDS: "1.5",
         LOGIN_RATE_LIMIT_REQUESTS: "1000",
+        REGISTER_RATE_LIMIT_REQUESTS: "1000",
         PASSWORD_RESET_RATE_LIMIT_REQUESTS: "1000",
+        PASSWORD_RESET_CONFIRM_RATE_LIMIT_REQUESTS: "1000",
       },
     },
     {
