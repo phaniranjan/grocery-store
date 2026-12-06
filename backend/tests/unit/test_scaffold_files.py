@@ -128,17 +128,35 @@ def test_docker_compose_multi_instance_port_configurability_and_script_isolation
             assert legacy_name not in text
 
     common_ps1 = (REPO_ROOT / "scripts/lib/common.ps1").read_text(encoding="utf-8")
+    doctor_ps1 = (REPO_ROOT / "scripts/doctor.ps1").read_text(encoding="utf-8")
+    setup_ps1 = (REPO_ROOT / "scripts/setup.ps1").read_text(encoding="utf-8")
     start_ps1 = (REPO_ROOT / "scripts/start.ps1").read_text(encoding="utf-8")
     stop_ps1 = (REPO_ROOT / "scripts/stop.ps1").read_text(encoding="utf-8")
 
-    assert "compose ps -q postgres" in common_ps1
-    assert "Resolve-WorktreePorts" in start_ps1
+    # Compose explicit project scoping across start/setup/stop
+    assert "Get-WorktreeComposeArgs" in common_ps1
+    assert '"-p", $ProjectName' in common_ps1
+    assert "Get-WorktreeComposeArgs" in stop_ps1
+    assert "-ProjectName $portsConfig.ComposeProjectName" in setup_ps1
+    assert "-ProjectName $portsConfig.ComposeProjectName" in start_ps1
+
+    # Fail-closed process ownership & verified startup failure cleanup
+    assert "Stop-StartedWorktreeProcesses" in start_ps1
+    assert "Stop-ProcessTreeById" not in start_ps1
     assert "Test-WorktreeProcessActive" in start_ps1
     assert "$portsConfig.BackendHealthUrl" in start_ps1
     assert "$portsConfig.WebDeepHealthUrl" in start_ps1
     assert "http://127.0.0.1:8000" not in start_ps1
     assert "http://localhost:3000" not in start_ps1
     assert "Stop-WorktreeProcessById" in stop_ps1
+
+    # Fail closed in Test-WorktreeProcessActive (no executable-family fallback)
+    assert '@("python", "python3", "node", "cmd")' not in common_ps1
+
+    # Every Resolve-WorktreePorts caller treats DB port mismatches / errors as blocking
+    for caller_text in (doctor_ps1, setup_ps1, start_ps1, stop_ps1):
+        assert "Resolve-WorktreePorts" in caller_text
+        assert "Errors.Count -gt 0" in caller_text
 
 
 @pytest.mark.unit

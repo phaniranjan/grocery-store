@@ -698,6 +698,7 @@ function Test-WorktreeProcessActive {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [string]$StateRepoRoot = $null,
         [string]$ExpectedMarker = $null,
+        [Nullable[datetime]]$ExpectedStartTime = $null,
         [scriptblock]$ProcessLookup,
         [scriptblock]$CommandLineLookup
     )
@@ -713,14 +714,31 @@ function Test-WorktreeProcessActive {
         return $false
     }
 
-    $cmdLine = if ($CommandLineLookup) { & $CommandLineLookup $ProcessId } else { Get-ProcessCommandLine -ProcessId $ProcessId }
-    if ([string]::IsNullOrWhiteSpace($cmdLine)) {
-        # Fallback if CIM command line is unavailable on restricted hosts: require runtime.json repoRoot match + expected executable family.
-        if ([string]::IsNullOrWhiteSpace($StateRepoRoot)) {
+    if ($null -ne $ExpectedStartTime) {
+        $actualStart = $null
+        try {
+            if ($proc -is [System.Collections.IDictionary]) {
+                if ($proc.Contains("StartTime") -and $null -ne $proc["StartTime"]) {
+                    $actualStart = ([datetime]$proc["StartTime"]).ToUniversalTime()
+                }
+            } elseif ($proc.PSObject.Properties["StartTime"] -and $null -ne $proc.StartTime) {
+                $actualStart = ([datetime]$proc.StartTime).ToUniversalTime()
+            }
+        } catch {
+            $actualStart = $null
+        }
+        if ($null -eq $actualStart) {
             return $false
         }
-        $procName = if ($proc.PSObject.Properties["ProcessName"]) { ([string]$proc.ProcessName).ToLowerInvariant() } else { "" }
-        return ($procName -in @("python", "python3", "node", "cmd"))
+        if ([Math]::Abs(($actualStart - $ExpectedStartTime.ToUniversalTime()).TotalMilliseconds) -ge 50) {
+            return $false
+        }
+    }
+
+    $cmdLine = if ($CommandLineLookup) { & $CommandLineLookup $ProcessId } else { Get-ProcessCommandLine -ProcessId $ProcessId }
+    if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+        # Fail closed when command-line inspection is unavailable: never assume ownership from PID/executable family alone.
+        return $false
     }
 
     $normalizedCmd = ($cmdLine -replace '/', '\').ToLowerInvariant()
@@ -745,6 +763,7 @@ function Stop-WorktreeProcessById {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [string]$StateRepoRoot = $null,
         [string]$ExpectedMarker = $null,
+        [Nullable[datetime]]$ExpectedStartTime = $null,
         [scriptblock]$ProcessLookup,
         [scriptblock]$CommandLineLookup,
         [scriptblock]$StopTreeImpl
@@ -755,6 +774,7 @@ function Stop-WorktreeProcessById {
         -RepoRoot $RepoRoot `
         -StateRepoRoot $StateRepoRoot `
         -ExpectedMarker $ExpectedMarker `
+        -ExpectedStartTime $ExpectedStartTime `
         -ProcessLookup $ProcessLookup `
         -CommandLineLookup $CommandLineLookup
 
@@ -768,32 +788,106 @@ function Stop-WorktreeProcessById {
     return (Stop-ProcessTreeById -ProcessId $ProcessId)
 }
 
+function Stop-StartedWorktreeProcesses {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$StartedProcesses,
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [scriptblock]$ProcessLookup,
+        [scriptblock]$CommandLineLookup,
+        [scriptblock]$StopTreeImpl
+    )
+
+    $stoppedIds = New-Object System.Collections.Generic.List[int]
+    if (-not $StartedProcesses) {
+        return @()
+    }
+
+    for ($idx = $StartedProcesses.Count - 1; $idx -ge 0; $idx--) {
+        $entry = $StartedProcesses[$idx]
+        if (-not $entry -or -not $entry.Id) {
+            continue
+        }
+        $pidVal = [int]$entry.Id
+        $marker = if ($entry.Contains("ExpectedMarker")) { [string]$entry.ExpectedMarker } else { $null }
+        $startTime = if ($entry.Contains("StartTime")) { $entry.StartTime } else { $null }
+
+        if (Stop-WorktreeProcessById `
+            -ProcessId $pidVal `
+            -RepoRoot $RepoRoot `
+            -ExpectedMarker $marker `
+            -ExpectedStartTime $startTime `
+            -ProcessLookup $ProcessLookup `
+            -CommandLineLookup $CommandLineLookup `
+            -StopTreeImpl $StopTreeImpl) {
+            $stoppedIds.Add($pidVal)
+        }
+    }
+
+    return @($stoppedIds.ToArray())
+}
+
+function Get-WorktreeComposeArgs {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$ProjectName,
+        [Parameter(Mandatory = $true)][string[]]$ComposeArgs
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ProjectName)) {
+        throw "Compose ProjectName must be non-empty."
+    }
+
+    return @("compose", "--project-directory", $RepoRoot, "-p", $ProjectName) + $ComposeArgs
+}
+
 function Start-ComposePostgresAndWait {
     param(
         [Parameter(Mandatory = $true)][string]$DockerPath,
         [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$ProjectName = $null,
         [string]$HostName = "127.0.0.1",
         [int]$Port = 5432,
-        [int]$TimeoutSeconds = 60
+        [int]$TimeoutSeconds = 60,
+        [scriptblock]$DockerCommandRunner,
+        [scriptblock]$TcpPortCheck
     )
+
+    if ([string]::IsNullOrWhiteSpace($ProjectName)) {
+        $resolved = Resolve-WorktreePorts -RepoRoot $RepoRoot
+        $ProjectName = $resolved.ComposeProjectName
+    }
 
     $hadPrevPgPort = Test-Path Env:POSTGRES_PORT
     $prevPgPort = $env:POSTGRES_PORT
     $env:POSTGRES_PORT = [string]$Port
 
+    $invokeDocker = {
+        param([string[]]$DockerArgs)
+        if ($DockerCommandRunner) {
+            return (& $DockerCommandRunner $DockerPath $DockerArgs)
+        }
+        $output = (& $DockerPath @DockerArgs)
+        return @{ ExitCode = $LASTEXITCODE; Output = $output }
+    }
+
     Push-Location $RepoRoot
     try {
-        & $DockerPath compose up -d postgres
-        if ($LASTEXITCODE -ne 0) {
-            throw "docker compose up -d postgres failed."
+        $upArgs = Get-WorktreeComposeArgs -RepoRoot $RepoRoot -ProjectName $ProjectName -ComposeArgs @("up", "-d", "postgres")
+        $upRes = & $invokeDocker $upArgs
+        if ($upRes.ExitCode -ne 0) {
+            throw ("docker compose (-p {0}) up -d postgres failed." -f $ProjectName)
         }
 
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         while ((Get-Date) -lt $deadline) {
-            $containerId = (& $DockerPath compose ps -q postgres 2>$null | Select-Object -First 1)
+            $psArgs = Get-WorktreeComposeArgs -RepoRoot $RepoRoot -ProjectName $ProjectName -ComposeArgs @("ps", "-q", "postgres")
+            $psRes = & $invokeDocker $psArgs
+            $containerId = if ($psRes.Output) { ($psRes.Output | Select-Object -First 1) } else { $null }
             if ($containerId -and -not [string]::IsNullOrWhiteSpace([string]$containerId)) {
-                $health = (& $DockerPath inspect --format "{{.State.Health.Status}}" ([string]$containerId).Trim() 2>$null | Select-Object -First 1)
-                if ($health -eq "healthy" -and (Test-TcpPort -HostName $HostName -Port $Port -TimeoutMs 500)) {
+                $inspectRes = & $invokeDocker @("inspect", "--format", "{{.State.Health.Status}}", ([string]$containerId).Trim())
+                $health = if ($inspectRes.Output) { ($inspectRes.Output | Select-Object -First 1) } else { $null }
+                $tcpReady = if ($TcpPortCheck) { & $TcpPortCheck $HostName $Port } else { Test-TcpPort -HostName $HostName -Port $Port -TimeoutMs 500 }
+                if ($health -eq "healthy" -and $tcpReady) {
                     return $true
                 }
             }

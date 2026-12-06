@@ -69,6 +69,23 @@ if (-not (Test-Path -LiteralPath $webEnvLocal) -and -not (Test-Path -LiteralPath
     Write-StatusLine -Level "INFO" -Label "Web env" -Message "Existing web env file detected; preserved without modification"
 }
 
+$portsConfig = $null
+try {
+    $portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot -PostgresPort $PostgresPort
+} catch {
+    Write-StatusLine -Level "FAIL" -Label "Port config" -Message $_.Exception.Message
+    exit 1
+}
+if ($portsConfig.Errors.Count -gt 0) {
+    foreach ($cfgErr in $portsConfig.Errors) {
+        Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgErr
+    }
+    exit 1
+}
+foreach ($cfgWarn in $portsConfig.Warnings) {
+    Write-StatusLine -Level "WARN" -Label "Port config" -Message $cfgWarn
+}
+
 # 3. Backend virtual environment + packages
 $venvDir = Join-Path $backendDir ".venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
@@ -144,24 +161,13 @@ if (-not $SkipE2E) {
 
 # 6. PostgreSQL startup, Alembic migrations, and idempotent local seed
 if (-not $SkipDbInit) {
-    $portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot -PostgresPort $PostgresPort
-    if ($portsConfig.Errors.Count -gt 0) {
-        foreach ($cfgErr in $portsConfig.Errors) {
-            Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgErr
-        }
-        exit 1
-    }
-    foreach ($cfgWarn in $portsConfig.Warnings) {
-        Write-StatusLine -Level "WARN" -Label "Port config" -Message $cfgWarn
-    }
-
     $dbReachable = Test-TcpPort -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutMs 500
     $dockerInfo = Get-DockerInfo
 
     if (-not $dbReachable) {
         if ($dockerInfo.Installed -and $dockerInfo.ComposeAvailable -and $dockerInfo.DaemonRunning) {
             Write-StatusLine -Level "INFO" -Label "PostgreSQL 16" -Message ("Starting postgres container ({0}) on port {1} via docker compose..." -f $portsConfig.ComposeProjectName, $portsConfig.PostgresPort)
-            $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutSeconds 60
+            $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -ProjectName $portsConfig.ComposeProjectName -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutSeconds 60
         }
     }
 

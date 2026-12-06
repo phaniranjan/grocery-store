@@ -48,7 +48,13 @@ if (-not $nodeInfo.Found -or -not $npmInfo.Found) {
 Ensure-DirectoryInProcessPath -ExecutablePath $nodeInfo.Path
 Ensure-DirectoryInProcessPath -ExecutablePath $npmInfo.Path
 
-$portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot -BackendPort $BackendPort -WebPort $WebPort -PostgresPort $PostgresPort
+$portsConfig = $null
+try {
+    $portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot -BackendPort $BackendPort -WebPort $WebPort -PostgresPort $PostgresPort
+} catch {
+    Write-StatusLine -Level "FAIL" -Label "Port config" -Message $_.Exception.Message
+    exit 1
+}
 if ($portsConfig.Errors.Count -gt 0) {
     foreach ($cfgErr in $portsConfig.Errors) {
         Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgErr
@@ -65,16 +71,24 @@ if (Test-Path -LiteralPath $pidFile) {
         $prev = Get-Content -LiteralPath $pidFile -Raw | ConvertFrom-Json
         $prevRepo = if ($prev.PSObject.Properties["repoRoot"]) { [string]$prev.repoRoot } else { $null }
         $prevMarkers = if ($prev.PSObject.Properties["markers"]) { $prev.markers } else { $null }
+        $prevStartTimes = if ($prev.PSObject.Properties["startTimes"]) { $prev.startTimes } else { $null }
         $stillAlive = $false
         foreach ($entry in @(
-            @{ Prop = "backendPid"; MarkerProp = "backend" },
-            @{ Prop = "workerPid"; MarkerProp = "worker" },
-            @{ Prop = "webPid"; MarkerProp = "web" }
+            @{ Prop = "backendPid"; Key = "backend" },
+            @{ Prop = "workerPid"; Key = "worker" },
+            @{ Prop = "webPid"; Key = "web" }
         )) {
             $pidProp = $prev.PSObject.Properties[$entry.Prop]
             $pidVal = if ($pidProp) { $pidProp.Value } else { $null }
-            $markerVal = if ($prevMarkers -and $prevMarkers.PSObject.Properties[$entry.MarkerProp]) { [string]$prevMarkers.($entry.MarkerProp) } else { $null }
-            if ($pidVal -and (Test-WorktreeProcessActive -ProcessId ([int]$pidVal) -RepoRoot $repoRoot -StateRepoRoot $prevRepo -ExpectedMarker $markerVal)) {
+            $markerVal = if ($prevMarkers -and $prevMarkers.PSObject.Properties[$entry.Key]) { [string]$prevMarkers.($entry.Key) } else { $null }
+            $expectedStart = $null
+            if ($prevStartTimes -and $prevStartTimes.PSObject.Properties[$entry.Key] -and -not [string]::IsNullOrWhiteSpace([string]$prevStartTimes.($entry.Key))) {
+                $parsedStart = [datetime]::MinValue
+                if ([datetime]::TryParse([string]$prevStartTimes.($entry.Key), [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedStart)) {
+                    $expectedStart = $parsedStart
+                }
+            }
+            if ($pidVal -and (Test-WorktreeProcessActive -ProcessId ([int]$pidVal) -RepoRoot $repoRoot -StateRepoRoot $prevRepo -ExpectedMarker $markerVal -ExpectedStartTime $expectedStart)) {
                 $stillAlive = $true
             }
         }
@@ -103,7 +117,7 @@ $dockerInfo = Get-DockerInfo
 
 if (-not $dbReachable -and $dockerInfo.Installed -and $dockerInfo.ComposeAvailable -and $dockerInfo.DaemonRunning) {
     Write-StatusLine -Level "INFO" -Label "PostgreSQL 16" -Message ("Starting postgres container ({0}) on port {1} via docker compose..." -f $portsConfig.ComposeProjectName, $portsConfig.PostgresPort)
-    $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutSeconds 60
+    $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -ProjectName $portsConfig.ComposeProjectName -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutSeconds 60
 }
 
 if (-not $dbReachable) {
@@ -136,10 +150,13 @@ if (-not $SkipDbMigrations) {
     Write-StatusLine -Level "PASS" -Label "Database state" -Message "Schema and seed state verified"
 }
 
-$startedPids = New-Object System.Collections.Generic.List[int]
+$startedProcesses = New-Object System.Collections.Generic.List[hashtable]
 $backendProc = $null
 $workerProc = $null
 $webProc = $null
+$backendStartTime = $null
+$workerStartTime = $null
+$webStartTime = $null
 
 $backendOutLog = Join-Path $logsDir "backend.out.log"
 $backendErrLog = Join-Path $logsDir "backend.err.log"
@@ -164,7 +181,8 @@ try {
         -RedirectStandardError $backendErrLog `
         -WindowStyle Hidden `
         -PassThru
-    $startedPids.Add($backendProc.Id)
+    $backendStartTime = try { $backendProc.StartTime.ToUniversalTime() } catch { $null }
+    $startedProcesses.Add(@{ Id = $backendProc.Id; ExpectedMarker = $backendMarker; StartTime = $backendStartTime })
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $backendReady = $false
@@ -193,7 +211,8 @@ try {
             -RedirectStandardError $workerErrLog `
             -WindowStyle Hidden `
             -PassThru
-        $startedPids.Add($workerProc.Id)
+        $workerStartTime = try { $workerProc.StartTime.ToUniversalTime() } catch { $null }
+        $startedProcesses.Add(@{ Id = $workerProc.Id; ExpectedMarker = $workerMarker; StartTime = $workerStartTime })
         Start-Sleep -Seconds 1
         if ($workerProc.HasExited) {
             throw ("Worker exited early with code {0}. Inspect {1}" -f $workerProc.ExitCode, $workerErrLog)
@@ -241,7 +260,8 @@ try {
             -RedirectStandardError $webErrLog `
             -WindowStyle Hidden `
             -PassThru
-        $startedPids.Add($webProc.Id)
+        $webStartTime = try { $webProc.StartTime.ToUniversalTime() } catch { $null }
+        $startedProcesses.Add(@{ Id = $webProc.Id; ExpectedMarker = $webMarker; StartTime = $webStartTime })
     } finally {
         foreach ($kv in $savedWebEnv.GetEnumerator()) {
             [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value)
@@ -284,6 +304,11 @@ try {
             worker = $workerMarker
             web = $webMarker
         }
+        startTimes = @{
+            backend = if ($backendStartTime) { $backendStartTime.ToString("o") } else { $null }
+            worker = if ($workerStartTime) { $workerStartTime.ToString("o") } else { $null }
+            web = if ($webStartTime) { $webStartTime.ToString("o") } else { $null }
+        }
         logsDir = $logsDir
     }
     $runtimeState | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $pidFile -Encoding UTF8
@@ -306,9 +331,7 @@ try {
 } catch {
     Write-Host ""
     Write-StatusLine -Level "FAIL" -Label "Startup failed" -Message $_.Exception.Message
-    foreach ($pidToStop in $startedPids) {
-        Stop-ProcessTreeById -ProcessId $pidToStop | Out-Null
-    }
+    Stop-StartedWorktreeProcesses -StartedProcesses @($startedProcesses.ToArray()) -RepoRoot $repoRoot | Out-Null
     foreach ($logCandidate in @($backendErrLog, $workerErrLog, $webErrLog)) {
         if (Test-Path -LiteralPath $logCandidate) {
             $tail = Get-Content -LiteralPath $logCandidate -Tail 15 -ErrorAction SilentlyContinue

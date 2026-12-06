@@ -96,17 +96,32 @@ $rootEnvPath = Join-Path $repoRoot ".env"
 $webEnvLocalPath = Join-Path $repoRoot "web\.env.local"
 $webEnvFallbackPath = Join-Path $repoRoot "web\.env"
 $rootEnvMap = Read-DotEnvFile -Path $rootEnvPath
-$portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot
-foreach ($cfgErr in $portsConfig.Errors) {
-    Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgErr
-    $failures.Add($cfgErr)
+$portsConfig = $null
+try {
+    $portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot
+} catch {
+    $cfgMsg = $_.Exception.Message
+    Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgMsg
+    $failures.Add($cfgMsg)
 }
-foreach ($cfgWarn in $portsConfig.Warnings) {
-    Write-StatusLine -Level "WARN" -Label "Port config" -Message $cfgWarn
-    $warnings.Add($cfgWarn)
+
+$hasPortConfigErrors = ($null -eq $portsConfig) -or ($portsConfig.Errors.Count -gt 0)
+if ($null -ne $portsConfig) {
+    foreach ($cfgErr in $portsConfig.Errors) {
+        Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgErr
+        $failures.Add($cfgErr)
+    }
+    foreach ($cfgWarn in $portsConfig.Warnings) {
+        Write-StatusLine -Level "WARN" -Label "Port config" -Message $cfgWarn
+        $warnings.Add($cfgWarn)
+    }
+    Write-StatusLine -Level "INFO" -Label "Compose project" -Message $portsConfig.ComposeProjectName
 }
-Write-StatusLine -Level "INFO" -Label "Compose project" -Message $portsConfig.ComposeProjectName
-$dbReachable = Test-TcpPort -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutMs 500
+
+$dbReachable = $false
+if (-not $hasPortConfigErrors) {
+    $dbReachable = Test-TcpPort -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutMs 500
+}
 
 # 6. PostgreSQL 16 runtime: Docker Desktop (recommended) OR reachable local PostgreSQL instance
 $dockerInfo = Get-DockerInfo
@@ -115,14 +130,16 @@ $psqlInfo = Resolve-ExecutableInfo -CommandName "psql" -FallbackPaths @(
     "C:\Program Files\PostgreSQL\17\bin\psql.exe"
 )
 
-if ($dockerInfo.Installed -and $dockerInfo.ComposeAvailable -and $dockerInfo.DaemonRunning) {
+if ($hasPortConfigErrors) {
+    Write-StatusLine -Level "FAIL" -Label "PostgreSQL 16" -Message "Skipped PostgreSQL reachability check because port configuration has blocking errors."
+} elseif ($dockerInfo.Installed -and $dockerInfo.ComposeAvailable -and $dockerInfo.DaemonRunning) {
     Write-StatusLine -Level "PASS" -Label "Docker / Compose" -Message ("{0}; {1} (daemon running)" -f $dockerInfo.Version, $dockerInfo.ComposeVersion)
 } elseif ($dockerInfo.Installed) {
     Write-StatusLine -Level "WARN" -Label "Docker / Compose" -Message ("Installed ({0}), but daemon/compose is not running" -f $dockerInfo.Path)
     if ($dbReachable) {
         Write-StatusLine -Level "PASS" -Label "PostgreSQL TCP" -Message ("Reachable at {0}:{1}" -f $portsConfig.PostgresHost, $portsConfig.PostgresPort)
     } else {
-        $failures.Add("Start Docker Desktop so `docker compose up -d postgres` can start PostgreSQL 16, or start local PostgreSQL on $($portsConfig.PostgresHost):$($portsConfig.PostgresPort).")
+        $failures.Add("Start Docker Desktop so `docker compose -p $($portsConfig.ComposeProjectName) up -d postgres` can start PostgreSQL 16, or start local PostgreSQL on $($portsConfig.PostgresHost):$($portsConfig.PostgresPort).")
     }
 } elseif ($dbReachable) {
     Write-StatusLine -Level "WARN" -Label "Docker / Compose" -Message "Docker Desktop not installed (using existing PostgreSQL listener)."
@@ -196,15 +213,17 @@ if ($Mode -eq "all" -or $Mode -eq "e2e") {
 }
 
 # 8. Ports summary
-$backendUp = Test-TcpPort -HostName $portsConfig.BackendHost -Port $portsConfig.BackendPort -TimeoutMs 300
-$webUp = Test-TcpPort -HostName "127.0.0.1" -Port $portsConfig.WebPort -TimeoutMs 300
-Write-StatusLine -Level "INFO" -Label "Ports" -Message ("Postgres({0})={1}, Backend({2})={3}, Web({4})={5}" -f `
-    $portsConfig.PostgresPort, `
-    $(if ($dbReachable) { "listening" } else { "closed" }), `
-    $portsConfig.BackendPort, `
-    $(if ($backendUp) { "listening" } else { "free" }), `
-    $portsConfig.WebPort, `
-    $(if ($webUp) { "listening" } else { "free" }))
+if (-not $hasPortConfigErrors) {
+    $backendUp = Test-TcpPort -HostName $portsConfig.BackendHost -Port $portsConfig.BackendPort -TimeoutMs 300
+    $webUp = Test-TcpPort -HostName "127.0.0.1" -Port $portsConfig.WebPort -TimeoutMs 300
+    Write-StatusLine -Level "INFO" -Label "Ports" -Message ("Postgres({0})={1}, Backend({2})={3}, Web({4})={5}" -f `
+        $portsConfig.PostgresPort, `
+        $(if ($dbReachable) { "listening" } else { "closed" }), `
+        $portsConfig.BackendPort, `
+        $(if ($backendUp) { "listening" } else { "free" }), `
+        $portsConfig.WebPort, `
+        $(if ($webUp) { "listening" } else { "free" }))
+}
 
 Write-Host ""
 if ($warnings.Count -gt 0) {
