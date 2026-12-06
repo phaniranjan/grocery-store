@@ -698,4 +698,47 @@ describe("Storefront cart UI flows", () => {
       );
     });
   });
+
+  it("renders product photography with object-contain and runtime error fallback in the cart", async () => {
+    writeGuestCartEntries([
+      {
+        product_id: APPLES_ID,
+        quantity: "1.000",
+        substitution_pref: "ALLOW_SIMILAR",
+        unit_price_snapshot_eur: "2.40",
+        deposit_snapshot_eur: "0.00",
+        tax_rate_snapshot: "0.0000",
+      },
+    ]);
+
+    const applesWithImage: StorefrontProduct = {
+      ...APPLES_PRODUCT,
+      image_url: "/images/products/rooster-potatoes-kg.webp",
+    };
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return Promise.resolve(makeJsonResponse({ authenticated: false, user: null, profile: null }));
+      }
+      if (url.includes(`/api/catalogue/products/${APPLES_ID}`)) {
+        return Promise.resolve(makeJsonResponse(applesWithImage));
+      }
+      return Promise.resolve(makeJsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CartWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    const cartImg = await screen.findByAltText("Irish Honeycrisp Apples");
+    expect(cartImg).toHaveClass("object-contain");
+
+    fireEvent.error(cartImg);
+    expect(screen.queryByAltText("Irish Honeycrisp Apples")).not.toBeInTheDocument();
+    expect(screen.getByTestId("product-image-fallback")).toBeInTheDocument();
+  });
 });

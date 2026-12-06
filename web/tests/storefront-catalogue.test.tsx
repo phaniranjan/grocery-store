@@ -666,4 +666,38 @@ describe("Image URL allowlist sanitization and rendering", () => {
     rerender(<ProductImageFrame product={SAMPLE_PRODUCT_B} />);
     expect(screen.getByRole("img", { name: "Sparkling Ballygowan Water" })).toBeInTheDocument();
   });
+
+  it("uses object-contain, renders local product imagery across card/detail, and falls back on load error", () => {
+    const milkProduct: StorefrontProduct = {
+      ...SAMPLE_PRODUCT_A,
+      name: "Organic Irish Whole Milk 2L",
+      image_url: "/images/products/organic-irish-whole-milk-2l.webp",
+    };
+
+    const { rerender } = render(<ProductImageFrame product={milkProduct} size="detail" />);
+    const img = screen.getByRole("img", { name: "Organic Irish Whole Milk 2L" });
+    expect(img).toHaveClass("object-contain");
+    expect(img).toHaveAttribute("fetchpriority", "high");
+
+    // Runtime image load failure triggers clean fallback placeholder instead of broken img
+    fireEvent.error(img);
+    expect(
+      screen.queryByRole("img", { name: "Organic Irish Whole Milk 2L" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("product-image-fallback")).toBeInTheDocument();
+
+    // Updating image_url resets error state so a new valid image renders
+    rerender(
+      <ProductImageFrame
+        product={{
+          ...milkProduct,
+          image_url: "/images/products/free-range-large-eggs-6.webp",
+        }}
+        size="card"
+      />,
+    );
+    const recoveredImg = screen.getByRole("img", { name: "Organic Irish Whole Milk 2L" });
+    expect(recoveredImg).toHaveClass("object-contain");
+    expect(recoveredImg).not.toHaveAttribute("fetchpriority", "high");
+  });
 });

@@ -90,7 +90,7 @@ function CartItemRow({
           >
             <ProductImageFrame
               product={{ name: item.name, image_url: item.image_url }}
-              size="card"
+              size="cart"
             />
           </Link>
         </div>

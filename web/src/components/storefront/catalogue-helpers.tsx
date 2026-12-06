@@ -1,7 +1,8 @@
-import Image from "next/image";
 import { Badge } from "@/components/ui/badge";
 import { getAllowedImageOrigins } from "@/lib/env";
-import type { CategoryNode, CategoryTreeNode, StorefrontProduct } from "@/lib/catalogue/types";
+import type { CategoryNode, CategoryTreeNode } from "@/lib/catalogue/types";
+
+export { ProductImageFrame, type ProductImageSize } from "@/components/storefront/product-image-frame";
 
 export function formatEur(rawAmount: string): string {
   const trimmed = rawAmount.trim();
@@ -115,61 +116,4 @@ export function ProductAvailabilityBadge({
     return <Badge tone="amber">Low Stock</Badge>;
   }
   return <Badge tone="brand">In Stock</Badge>;
-}
-
-export function ProductImageFrame({
-  product,
-  size = "card",
-}: {
-  product: Pick<StorefrontProduct, "name" | "image_url">;
-  size?: "card" | "detail";
-}) {
-  const safeSrc = sanitizeSafeImageUrl(product.image_url);
-
-  return (
-    <div
-      className={
-        size === "detail"
-          ? "relative aspect-square w-full overflow-hidden rounded-2xl border border-stone-200 bg-brand-50/50"
-          : "relative aspect-[4/3] w-full overflow-hidden rounded-xl border border-stone-200/80 bg-brand-50/50"
-      }
-    >
-      {safeSrc ? (
-        <Image
-          src={safeSrc}
-          alt={product.name}
-          fill
-          sizes={size === "detail" ? "(min-width: 768px) 45vw, 100vw" : "(min-width: 1280px) 25vw, (min-width: 640px) 50vw, 100vw"}
-          className="object-cover"
-        />
-      ) : (
-        <div className="flex h-full w-full items-center justify-center">
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 80 64"
-            className={size === "detail" ? "h-24 w-28 text-brand-600/70" : "h-14 w-16 text-brand-600/70"}
-            fill="none"
-          >
-            <rect
-              x="18"
-              y="18"
-              width="44"
-              height="34"
-              rx="6"
-              fill="currentColor"
-              fillOpacity="0.12"
-              stroke="currentColor"
-              strokeWidth="2.2"
-            />
-            <path
-              d="M28 18v-3a12 12 0 0 1 24 0v3M28 33h24"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              strokeLinecap="round"
-            />
-          </svg>
-        </div>
-      )}
-    </div>
-  );
 }

@@ -18,6 +18,26 @@ test.describe("Storefront & Backend Smoke", () => {
     await expect(
       page.getByRole("heading", { name: SEED_PRODUCTS.gingerBeer.name, exact: true }),
     ).toBeVisible();
+
+    for (const item of Object.values(SEED_PRODUCTS)) {
+      const img = page.locator(`img[alt="${item.name}"]`);
+      await img.scrollIntoViewIfNeeded();
+      await expect(img).toBeVisible();
+      await expect
+        .poll(async () =>
+          img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0),
+        )
+        .toBe(true);
+    }
+
+    await page.getByRole("link", { name: SEED_PRODUCTS.milk.name, exact: true }).click();
+    const detailImg = page.getByRole("img", { name: SEED_PRODUCTS.milk.name, exact: true });
+    await expect(detailImg).toBeVisible();
+    await expect
+      .poll(async () =>
+        detailImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0),
+      )
+      .toBe(true);
   });
 
   test("guest cart persists across page reload before checkout sign-in", async ({ page }) => {
@@ -28,6 +48,13 @@ test.describe("Storefront & Backend Smoke", () => {
     await expect(
       page.getByRole("heading", { name: SEED_PRODUCTS.milk.name, exact: true }),
     ).toBeVisible();
+    const cartImg = page.locator(`img[alt="${SEED_PRODUCTS.milk.name}"]`);
+    await expect(cartImg).toBeVisible();
+    await expect
+      .poll(async () =>
+        cartImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0),
+      )
+      .toBe(true);
 
     await page.reload();
     await expect(
