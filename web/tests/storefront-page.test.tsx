@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({
@@ -13,7 +13,36 @@ vi.mock("next/navigation", () => ({
 }));
 
 import StorefrontHomePage from "@/app/(storefront)/page";
-import type { StorefrontProductListResponse } from "@/lib/catalogue/types";
+import { CategoryImageFrame } from "@/components/storefront/category-image-frame";
+import type { CategoryTreeNode, StorefrontProductListResponse } from "@/lib/catalogue/types";
+
+const DAIRY_CAT_ID = "11111111-1111-4111-8111-111111111101";
+const PRODUCE_CAT_ID = "11111111-1111-4111-8111-111111111102";
+
+const SAMPLE_CATEGORIES: CategoryTreeNode[] = [
+  {
+    id: DAIRY_CAT_ID,
+    name: "Dairy & Eggs",
+    slug: "dairy-eggs",
+    parent_id: null,
+    sort_order: 1,
+    image_url: null,
+    is_active: true,
+    created_at: "2026-01-10T10:00:00Z",
+    children: [],
+  },
+  {
+    id: PRODUCE_CAT_ID,
+    name: "Fresh Produce",
+    slug: "fresh-produce",
+    parent_id: null,
+    sort_order: 2,
+    image_url: null,
+    is_active: true,
+    created_at: "2026-01-10T10:00:00Z",
+    children: [],
+  },
+];
 
 const FEATURED_PRODUCTS: StorefrontProductListResponse = {
   items: [
@@ -24,7 +53,7 @@ const FEATURED_PRODUCTS: StorefrontProductListResponse = {
       slug: "organic-irish-whole-milk-2l",
       description: "Rich pasture-raised organic Irish whole milk in a 2L family carton.",
       brand: "clonakilty",
-      category_id: "11111111-1111-4111-8111-111111111111",
+      category_id: DAIRY_CAT_ID,
       pricing_unit: "UNIT",
       unit_display_label: "2 L",
       estimated_weight_grams: 2050,
@@ -62,15 +91,26 @@ describe("StorefrontHomePage", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders featured groceries from live catalogue data alongside hero and fulfilment copy", async () => {
+  it("renders Daily Aisles photography, department links, Live Catalogue badge, and featured groceries", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify(FEATURED_PRODUCTS), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      ),
+      vi.fn((input: RequestInfo | URL) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/api/v1/categories")) {
+          return Promise.resolve(
+            new Response(JSON.stringify(SAMPLE_CATEGORIES), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(FEATURED_PRODUCTS), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
     );
 
     const element = await StorefrontHomePage();
@@ -79,8 +119,34 @@ describe("StorefrontHomePage", () => {
     expect(
       screen.getByRole("heading", { name: /fresh groceries, delivered to your door\./i }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/fresh vegetables/i)).toBeInTheDocument();
-    expect(screen.getByText(/dairy & essentials/i)).toBeInTheDocument();
+    expect(screen.getByText("Daily Aisles")).toBeInTheDocument();
+    expect(screen.getByText("Live Catalogue")).toBeInTheDocument();
+
+    const vegImg = screen.getByRole("img", {
+      name: /selection of fresh seasonal vegetables and produce/i,
+    });
+    expect(vegImg).toHaveAttribute(
+      "src",
+      expect.stringContaining("fresh-vegetables.webp"),
+    );
+    expect(vegImg).toHaveClass("object-cover");
+    expect(vegImg.closest("a")).toHaveAttribute(
+      "href",
+      `/catalogue?category_id=${PRODUCE_CAT_ID}`,
+    );
+
+    const dairyImg = screen.getByRole("img", {
+      name: /irish milk, free-range eggs, cheese, and dairy essentials/i,
+    });
+    expect(dairyImg).toHaveAttribute(
+      "src",
+      expect.stringContaining("dairy-essentials.webp"),
+    );
+    expect(dairyImg).toHaveClass("object-cover");
+    expect(dairyImg.closest("a")).toHaveAttribute(
+      "href",
+      `/catalogue?category_id=${DAIRY_CAT_ID}`,
+    );
 
     expect(
       screen.getByRole("heading", { name: /featured groceries/i }),
@@ -94,7 +160,7 @@ describe("StorefrontHomePage", () => {
     ).toHaveAttribute("href", "/catalogue");
   });
 
-  it("degrades gracefully without hardcoded prices when catalogue backend is unavailable", async () => {
+  it("degrades gracefully when backend is unavailable without static prices and falls back on image error", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
 
     const element = await StorefrontHomePage();
@@ -104,8 +170,23 @@ describe("StorefrontHomePage", () => {
       screen.getByRole("heading", { name: /fresh groceries, delivered to your door\./i }),
     ).toBeInTheDocument();
     expect(screen.queryByText(/€\d+\.\d{2}/)).not.toBeInTheDocument();
+
+    const vegLink = screen.getByRole("link", { name: /fresh vegetables/i });
+    const dairyLink = screen.getByRole("link", { name: /dairy & essentials/i });
+    expect(vegLink).toHaveAttribute("href", "/catalogue");
+    expect(dairyLink).toHaveAttribute("href", "/catalogue");
     expect(
       screen.getByRole("link", { name: /browse full catalogue/i }),
     ).toHaveAttribute("href", "/catalogue");
+
+    render(
+      <CategoryImageFrame
+        src="/images/categories/fresh-vegetables.webp"
+        alt="Fresh seasonal vegetables"
+      />,
+    );
+    const isolatedImg = screen.getByRole("img", { name: "Fresh seasonal vegetables" });
+    fireEvent.error(isolatedImg);
+    expect(screen.getByTestId("category-image-fallback")).toBeInTheDocument();
   });
 });
