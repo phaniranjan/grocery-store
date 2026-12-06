@@ -23,7 +23,7 @@ export function ProductCard({
   const showDrs = hasPositiveDecimal(product.deposit_amount_eur);
 
   return (
-    <Card className="flex h-full flex-col justify-between overflow-hidden p-4 transition-shadow hover:shadow-md">
+    <Card className="flex h-full flex-col justify-between overflow-hidden p-4 transition-shadow hover:shadow-md sm:p-5">
       <div>
         <Link
           href={`/products/${product.id}`}
@@ -41,7 +41,7 @@ export function ProductCard({
           <ProductAvailabilityBadge inStock={product.in_stock} lowStock={product.low_stock} />
         </div>
 
-        <h3 className="mt-1.5 text-base font-bold leading-snug text-stone-900">
+        <h3 className="mt-1.5 line-clamp-2 min-h-[2.75rem] text-base font-bold leading-snug text-stone-900">
           <Link
             href={`/products/${product.id}`}
             className="rounded hover:text-brand-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
@@ -56,18 +56,20 @@ export function ProductCard({
           {product.pricing_unit === "KG" ? " (per kg)" : ""}
         </p>
 
-        {product.dietary_tags.length > 0 ? (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
-            {product.dietary_tags.slice(0, 3).map((tag) => (
-              <Badge key={tag} tone="neutral">
-                {tag}
-              </Badge>
-            ))}
-          </div>
-        ) : null}
+        <div className="mt-2.5 min-h-[1.625rem]">
+          {product.dietary_tags.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {product.dietary_tags.slice(0, 3).map((tag) => (
+                <Badge key={tag} tone="neutral">
+                  {tag}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+        </div>
       </div>
 
-      <div className="mt-4 border-t border-stone-100 pt-3">
+      <div className="mt-4 flex flex-col gap-2.5 border-t border-stone-100 pt-3">
         <div className="flex flex-wrap items-baseline gap-2">
           <span className="text-lg font-bold text-stone-900">
             {formatEur(product.unit_price_incl_vat)}
@@ -83,13 +85,15 @@ export function ProductCard({
           </span>
         </div>
 
-        {showDrs ? (
-          <p className="mt-1 text-xs font-medium text-amber-900">
-            + {formatEur(product.deposit_amount_eur)} DRS deposit (0% VAT)
-          </p>
-        ) : null}
+        <div className="min-h-[1rem]">
+          {showDrs ? (
+            <p className="text-xs font-medium text-amber-900">
+              + {formatEur(product.deposit_amount_eur)} DRS deposit (0% VAT)
+            </p>
+          ) : null}
+        </div>
 
-        <div className="mt-3 space-y-2">
+        <div className="space-y-2 pt-0.5">
           <AddToCartControl product={product} variant="card" />
           <Link
             href={`/products/${product.id}`}

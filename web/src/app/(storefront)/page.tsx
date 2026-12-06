@@ -1,10 +1,24 @@
 import Link from "next/link";
+import { ProductCard } from "@/components/storefront/product-card";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import { fetchPublicProducts } from "@/lib/catalogue/api";
+import type { StorefrontProduct } from "@/lib/catalogue/types";
 
-export default function StorefrontHomePage() {
+export const dynamic = "force-dynamic";
+
+export default async function StorefrontHomePage() {
+  let featuredProducts: StorefrontProduct[] = [];
+  let featuredUnavailable = false;
+  try {
+    const response = await fetchPublicProducts({ limit: 4, sort: "relevance" });
+    featuredProducts = response.items;
+  } catch {
+    featuredUnavailable = true;
+  }
+
   return (
-    <div className="mx-auto max-w-6xl space-y-12 px-4 py-10 sm:px-6 sm:py-14">
+    <div className="mx-auto max-w-7xl space-y-12 px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
       <section className="grid gap-8 lg:grid-cols-[1.15fr_0.85fr] lg:items-center">
         <div className="space-y-6">
           <Badge tone="brand">Online Grocery · Ireland</Badge>
@@ -124,6 +138,56 @@ export default function StorefrontHomePage() {
             </p>
           </div>
         </Card>
+      </section>
+
+      <section aria-labelledby="featured-groceries-heading" className="space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <Badge tone="brand">In Store Today</Badge>
+            <h2
+              id="featured-groceries-heading"
+              className="mt-2 text-2xl font-bold tracking-tight text-stone-900 sm:text-3xl"
+            >
+              Featured groceries
+            </h2>
+            <p className="mt-1 text-sm text-stone-700">
+              Hand-picked staples with live store stock, EUR VAT, and Irish Re-turn deposit breakdown.
+            </p>
+          </div>
+          <Link
+            href="/catalogue"
+            className="inline-flex min-h-10 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
+          >
+            View all groceries
+          </Link>
+        </div>
+
+        {featuredProducts.length > 0 ? (
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+            {featuredProducts.map((product) => (
+              <ProductCard key={product.id} product={product} />
+            ))}
+          </div>
+        ) : (
+          <Card className="flex flex-wrap items-center justify-between gap-4 border-stone-200 bg-white p-6">
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-stone-900">
+                {featuredUnavailable
+                  ? "Live product highlights are temporarily offline."
+                  : "Browse the live grocery aisles in our full catalogue."}
+              </p>
+              <p className="text-sm text-stone-600">
+                Visit the catalogue for real-time EUR pricing, dietary filters, and stock availability.
+              </p>
+            </div>
+            <Link
+              href="/catalogue"
+              className="inline-flex min-h-10 items-center justify-center rounded-lg bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
+            >
+              Browse full catalogue
+            </Link>
+          </Card>
+        )}
       </section>
 
       <section id="fulfilment-options" className="grid gap-6 md:grid-cols-2">

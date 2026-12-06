@@ -700,4 +700,51 @@ describe("Image URL allowlist sanitization and rendering", () => {
     expect(recoveredImg).toHaveClass("object-contain");
     expect(recoveredImg).not.toHaveAttribute("fetchpriority", "high");
   });
+
+  it("applies consistent studio image framing, balanced card layout, wide container, and responsive department nav", () => {
+    const milkProduct: StorefrontProduct = {
+      ...SAMPLE_PRODUCT_A,
+      name: "Organic Irish Whole Milk 2L",
+      image_url: "/images/products/organic-irish-whole-milk-2l.webp",
+    };
+    const { container } = render(
+      <StorefrontCatalogueBrowser
+        initialCategories={SAMPLE_CATEGORIES}
+        initialProducts={{
+          items: [milkProduct, SAMPLE_PRODUCT_B],
+          total: 2,
+          limit: 24,
+          offset: 0,
+        }}
+        initialQuery={{
+          q: "",
+          categoryId: null,
+          dietary: [],
+          inStockOnly: false,
+          sort: "relevance",
+          offset: 0,
+        }}
+      />,
+    );
+
+    // Wide container uses max-w-7xl
+    expect(container.firstElementChild).toHaveClass("max-w-7xl");
+
+    // Card image frame maximizes visible image space with p-1 and aspect-[5/4]
+    const img = container.querySelector('img[alt="Organic Irish Whole Milk 2L"]');
+    expect(img).not.toBeNull();
+    expect(img?.parentElement?.parentElement).toHaveClass("aspect-[5/4]", "p-1");
+
+    // Department nav stays a single accessible list with responsive sticky desktop aside
+    const aside = container.querySelector("aside");
+    expect(aside).toHaveClass("lg:sticky");
+    const categoryList = screen
+      .getByRole("navigation", { name: "Product categories" })
+      .querySelector("ul");
+    expect(categoryList).toHaveClass("overflow-x-auto");
+
+    // Cards preserve balanced heading rhythm (line-clamp-2 + fixed minimum height)
+    const cardHeading = screen.getByRole("link", { name: "Organic Irish Whole Milk 2L" }).closest("h3");
+    expect(cardHeading).toHaveClass("line-clamp-2", "min-h-[2.75rem]");
+  });
 });
