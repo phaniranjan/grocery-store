@@ -804,6 +804,16 @@ describe("Increment 3B Phase 2 — idempotent confirm, local payment simulation,
       }
       if (url.endsWith("/api/cart")) {
         cartCalls += 1;
+        if (confirmCalls > 0) {
+          return makeJsonResponse({
+            ...ACTIVE_CART,
+            items: [],
+            total_quantity: "0",
+            subtotal_incl_vat: "0.00",
+            subtotal_after_promo_incl_vat: "0.00",
+            total_deposit_amount: "0.00",
+          });
+        }
         return makeJsonResponse(ACTIVE_CART);
       }
       if (url.endsWith("/api/checkout/config")) {
@@ -864,5 +874,8 @@ describe("Increment 3B Phase 2 — idempotent confirm, local payment simulation,
       expect(confirmCalls).toBe(1);
       expect(cartCalls).toBeGreaterThan(baselineCartCalls);
     });
+    expect(
+      await screen.findByText("Payment provider rejected order confirmation."),
+    ).toBeVisible();
   });
 });

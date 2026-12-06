@@ -28,7 +28,9 @@ test.describe("Customer Journey Validation & Payment Recovery", () => {
     await page.getByLabel("Mobile phone (Ireland)").fill("123");
     await page.getByRole("button", { name: "Create Account & Sync Cart" }).click();
 
-    await expect(page.getByRole("alert")).toContainText(/valid Irish/i);
+    await expect(
+      page.getByRole("alert").filter({ hasText: /valid Irish/i }),
+    ).toBeVisible();
     await expect(page).toHaveURL(/\/account/);
 
     await page.getByLabel("Mobile phone (Ireland)").fill("087 123 4567");
@@ -76,6 +78,10 @@ async function fillInlineAddressWithInvalidEircodeCheck(page: import("@playwrigh
   await page.getByLabel("Delivery instructions (optional)").fill(DUBLIN_DELIVERY_ADDRESS.delivery_notes);
   await page.getByRole("button", { name: "Use This Address" }).click();
 
-  await expect(page.getByRole("alert")).toContainText("Enter a valid Irish Eircode (e.g. D02 X285).");
+  await expect(
+    page
+      .getByRole("alert")
+      .filter({ hasText: "Enter a valid Irish Eircode (e.g. D02 X285)." }),
+  ).toBeVisible();
   await fillInlineCheckoutAddress(page);
 }

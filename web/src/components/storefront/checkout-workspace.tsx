@@ -523,11 +523,6 @@ export function CheckoutWorkspace() {
         if (parsedError.code === "PAYMENT_REJECTED") {
           confirmAttemptRef.current = null;
           await cartCtx?.refreshCart();
-        } else if (
-          parsedError.code === "SLOT_FULL" ||
-          parsedError.code === "SLOT_CUTOFF_PASSED"
-        ) {
-          void loadSlotsAndQuote();
         }
         return;
       }
@@ -757,6 +752,14 @@ export function CheckoutWorkspace() {
               ? "Add groceries to your basket before choosing a delivery or collection slot."
               : "Please review item price updates, stock notices, or pending cart sync items in your cart."}
           </p>
+          {confirmError ? (
+            <p
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800"
+            >
+              {confirmError}
+            </p>
+          ) : null}
           <div className="flex flex-wrap justify-center gap-3 pt-2">
             <Link
               href="/cart"
