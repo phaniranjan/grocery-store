@@ -100,6 +100,7 @@ class OutboxWorker:
         worker_id: str | None = None,
         rate_limit_cleanup_fn: Callable[[], Awaitable[int]] | None = None,
         heartbeat_path: str | Path | None = None,
+        utc_now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._processor = processor
         self._settings = settings
@@ -109,6 +110,7 @@ class OutboxWorker:
             heartbeat_path if heartbeat_path is not None else settings.worker_heartbeat_path
         )
         self._heartbeat_path = Path(raw_heartbeat) if str(raw_heartbeat).strip() else None
+        self._utc_now_fn = utc_now_fn
         self._stop_event = asyncio.Event()
 
     def request_stop(self) -> None:
@@ -157,12 +159,14 @@ class OutboxWorker:
         last_reap = 0.0
         last_stale_schedule = 0.0
         last_reconcile_schedule = 0.0
+        last_reconcile_utc_date = None
         last_cleanup = 0.0
         consecutive_errors = 0
 
         while not self._stop_event.is_set():
             try:
                 now_mono = time.monotonic()
+                now_utc_date = self._utc_now_fn().astimezone(UTC).date()
                 if (
                     last_reap == 0.0
                     or now_mono - last_reap >= self._settings.outbox_reap_interval_seconds
@@ -181,13 +185,21 @@ class OutboxWorker:
                     )
                     last_stale_schedule = now_mono
 
-                if (
-                    last_reconcile_schedule == 0.0
-                    or now_mono - last_reconcile_schedule
+                should_reconcile = False
+                if last_reconcile_utc_date is None:
+                    should_reconcile = True
+                elif self._settings.outbox_reconcile_interval_seconds >= 86400:
+                    should_reconcile = now_utc_date != last_reconcile_utc_date
+                elif (
+                    now_mono - last_reconcile_schedule
                     >= self._settings.outbox_reconcile_interval_seconds
                 ):
+                    should_reconcile = True
+
+                if should_reconcile:
                     await self._processor.schedule_daily_stripe_reconciliation()
                     last_reconcile_schedule = now_mono
+                    last_reconcile_utc_date = now_utc_date
 
                 if self._rate_limit_cleanup_fn is not None and (
                     last_cleanup == 0.0

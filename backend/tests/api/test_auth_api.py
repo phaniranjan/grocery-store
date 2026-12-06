@@ -650,3 +650,84 @@ def test_extract_client_ip_only_trusts_forwarded_headers_from_configured_proxies
         }
     )
     assert extract_client_ip(bff_req, trusted_proxy_ips="127.0.0.1,10.0.0.0/8") == "203.0.113.77"
+
+
+@pytest.mark.api
+async def test_login_trust_boundary_blocks_spoofed_xff_and_isolates_trusted_proxy_clients() -> None:
+    from app.modules.auth.dependencies import extract_client_ip
+
+    _client, users, tokens, clock_box, outbox_jobs, _rl = _create_test_client(
+        login_rate_limit_requests=2
+    )
+    settings = Settings(
+        app_env="test",
+        login_rate_limit_requests=2,
+        trusted_proxy_ips="10.0.0.0/8,127.0.0.1",
+    )
+    app = create_app(settings)
+    profiles: dict[UUID, CustomerProfileModel] = {}
+    reset_tokens: list[PasswordResetTokenModel] = []
+    login_rl = InMemorySlidingWindowRateLimiter(
+        max_requests=2,
+        window_seconds=900,
+        clock=lambda: clock_box[0],
+        error_message="Too many login attempts. Try again later.",
+    )
+    service = AuthService(
+        uow_factory=lambda: _ApiFakeUoW(),  # type: ignore[arg-type,return-value]
+        settings=settings,
+        password_hasher=PasswordHasher(),
+        auth_repo_factory=lambda _s: _MemoryAuthRepo(users, tokens, reset_tokens),
+        customer_repo_factory=lambda _s: _MemoryCustomerRepo(profiles),
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(outbox_jobs),
+        clock=lambda: clock_box[0],
+    )
+    app.dependency_overrides[get_auth_service] = lambda: service
+    app.dependency_overrides[get_login_rate_limiter] = lambda: login_rl
+
+    # 1. Direct untrusted peer cannot evade rate limiting by rotating X-Forwarded-For
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("198.51.100.10", 40000)),
+        base_url="http://testserver",
+    ) as direct_client:
+        for idx, spoofed in enumerate(("203.0.113.1", "203.0.113.2")):
+            resp = await direct_client.post(
+                "/api/v1/auth/login",
+                json={"email": f"direct-{idx}@example.ie", "password": "WrongPassword123!"},
+                headers={"X-Forwarded-For": spoofed},
+            )
+            assert resp.status_code == 401
+        blocked = await direct_client.post(
+            "/api/v1/auth/login",
+            json={"email": "direct-2@example.ie", "password": "WrongPassword123!"},
+            headers={"X-Forwarded-For": "203.0.113.3"},
+        )
+        assert blocked.status_code == 429
+
+    # 2. Trusted proxy peer isolates distinct forwarded clients behind same BFF IP
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("127.0.0.1", 40001)),
+        base_url="http://testserver",
+    ) as bff_client:
+        for idx in range(2):
+            resp = await bff_client.post(
+                "/api/v1/auth/login",
+                json={"email": f"c1-{idx}@example.ie", "password": "WrongPassword123!"},
+                headers={"X-Forwarded-For": "203.0.113.50, 10.0.1.8"},
+            )
+            assert resp.status_code == 401
+        throttled_c1 = await bff_client.post(
+            "/api/v1/auth/login",
+            json={"email": "c1-2@example.ie", "password": "WrongPassword123!"},
+            headers={"X-Forwarded-For": "203.0.113.50, 10.0.1.8"},
+        )
+        assert throttled_c1.status_code == 429
+
+        # Distinct customer behind same trusted proxy is NOT locked out
+        isolated_c2 = await bff_client.post(
+            "/api/v1/auth/login",
+            json={"email": "c2-0@example.ie", "password": "WrongPassword123!"},
+            headers={"X-Forwarded-For": "203.0.113.51, 10.0.1.8"},
+        )
+        assert isolated_c2.status_code == 401
+    _ = extract_client_ip

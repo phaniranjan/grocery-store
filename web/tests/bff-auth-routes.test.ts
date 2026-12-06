@@ -650,65 +650,83 @@ describe("BFF auth handlers", () => {
     expect(resNet.headers.get("Set-Cookie")).toBeNull();
   });
 
-  it("forwards X-Forwarded-For and X-Real-IP headers on login so proxy rate limits isolate callers", async () => {
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            access_token: "jwt-access-fwd",
-            refresh_token: "opaque-refresh-fwd",
-            token_type: "bearer",
-            expires_in: 900,
-            user: {
+  it("strips spoofed X-Forwarded-For / X-Real-IP unless proxy trust is enabled with an allowlisted host, and sanitizes hops when enabled", async () => {
+    const buildFetchMock = () =>
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              access_token: "jwt-access-fwd",
+              refresh_token: "opaque-refresh-fwd",
+              token_type: "bearer",
+              expires_in: 900,
+              user: {
+                id: "11111111-1111-1111-1111-111111111111",
+                email: "manager@grocerystore.ie",
+                role: "STORE_MANAGER",
+                is_active: true,
+                email_verified_at: null,
+                created_at: "2026-12-03T10:00:00Z",
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
               id: "11111111-1111-1111-1111-111111111111",
               email: "manager@grocerystore.ie",
               role: "STORE_MANAGER",
               is_active: true,
               email_verified_at: null,
               created_at: "2026-12-03T10:00:00Z",
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            id: "11111111-1111-1111-1111-111111111111",
-            email: "manager@grocerystore.ie",
-            role: "STORE_MANAGER",
-            is_active: true,
-            email_verified_at: null,
-            created_at: "2026-12-03T10:00:00Z",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
 
-    const req = new Request("http://localhost:3000/api/auth/login", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Origin: "http://localhost:3000",
-        Host: "localhost:3000",
-        "X-Forwarded-For": "203.0.113.55",
-        "X-Real-IP": "203.0.113.55",
-      },
-      body: JSON.stringify({ email: "manager@grocerystore.ie", password: "StrongPassword123!" }),
-    });
+    const makeProxyReq = () =>
+      new Request("http://localhost:3000/api/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+          "X-Forwarded-For": "203.0.113.55, invalid-hop, 10.0.0.2",
+          "X-Real-IP": "203.0.113.55",
+        },
+        body: JSON.stringify({ email: "manager@grocerystore.ie", password: "StrongPassword123!" }),
+      });
 
-    const resp = await handleAdminLoginPost(req, {
+    // 1. Direct/untrusted proxy mode: spoofed headers are dropped before calling backend
+    const directFetch = buildFetchMock();
+    const directResp = await handleAdminLoginPost(makeProxyReq(), {
       apiBaseUrl: "http://localhost:8000",
-      fetch: fetchMock,
+      fetch: directFetch,
       keyring: TEST_KEYRING,
       isProduction: false,
+      trustProxyHeaders: false,
     });
-    expect(resp.status).toBe(200);
-    const loginRequestArg = fetchMock.mock.calls[0]?.[0];
-    expect(loginRequestArg).toBeInstanceOf(Request);
-    const forwardedHeaders = (loginRequestArg as Request).headers;
-    expect(forwardedHeaders.get("X-Forwarded-For")).toBe("203.0.113.55");
+    expect(directResp.status).toBe(200);
+    const directReq = directFetch.mock.calls[0]?.[0] as Request;
+    expect(directReq.headers.get("X-Forwarded-For")).toBeNull();
+    expect(directReq.headers.get("X-Real-IP")).toBeNull();
+
+    // 2. Trusted edge proxy mode: valid IPs sanitized & forwarded, malformed hops stripped
+    const proxyFetch = buildFetchMock();
+    const proxyResp = await handleAdminLoginPost(makeProxyReq(), {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: proxyFetch,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      trustProxyHeaders: true,
+      trustedProxyHosts: "localhost:3000",
+    });
+    expect(proxyResp.status).toBe(200);
+    const forwardedHeaders = (proxyFetch.mock.calls[0]?.[0] as Request).headers;
+    expect(forwardedHeaders.get("X-Forwarded-For")).toBe("203.0.113.55, 10.0.0.2");
     expect(forwardedHeaders.get("X-Real-IP")).toBe("203.0.113.55");
   });
 });

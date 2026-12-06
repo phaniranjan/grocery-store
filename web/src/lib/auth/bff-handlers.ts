@@ -22,6 +22,8 @@ export interface BffHandlerDeps {
   keyring?: SessionKeyring;
   isProduction?: boolean;
   nowMs?: number;
+  trustProxyHeaders?: boolean;
+  trustedProxyHosts?: string;
 }
 
 function jsonError(status: number, code: string, message: string, headers?: HeadersInit): Response {
@@ -258,7 +260,10 @@ export async function handleAdminLoginPost(
     fetch: deps.fetch,
   });
 
-  const forwardedHeaders = extractForwardedClientHeaders(request);
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
 
   try {
     const tokens = await unwrapApiResult(

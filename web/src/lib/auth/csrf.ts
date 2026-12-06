@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 export interface SameOriginOptions {
   /** Comma-separated canonical app origins (e.g. "https://shop.grocerystore.ie"). */
   canonicalOrigins?: string;
@@ -217,15 +219,57 @@ export function validateSameOriginRequest(
   return expectedOrigins.has(parsedOrigin);
 }
 
-export function extractForwardedClientHeaders(request: Request): Record<string, string> {
+export interface ForwardedClientOptions {
+  trustProxyHeaders?: boolean;
+  trustedProxyHosts?: string;
+}
+
+export function extractForwardedClientHeaders(
+  request: Request,
+  options: ForwardedClientOptions = {},
+): Record<string, string> {
+  const trustProxy =
+    options.trustProxyHeaders !== undefined
+      ? options.trustProxyHeaders
+      : process.env.CSRF_TRUST_PROXY?.trim() === "true" ||
+        process.env.TRUST_PROXY_HEADERS?.trim() === "true";
+  if (!trustProxy) {
+    return {};
+  }
+
+  const rawTrustedHosts =
+    options.trustedProxyHosts !== undefined
+      ? options.trustedProxyHosts
+      : process.env.CSRF_TRUSTED_HOSTS?.trim() || process.env.TRUSTED_PROXY_HOSTS?.trim();
+  const trustedHosts = parseTrustedProxyHosts(rawTrustedHosts);
+  if (trustedHosts.size === 0) {
+    return {};
+  }
+
+  const requestHost =
+    normalizeHostToken(request.headers.get("x-forwarded-host")) ||
+    normalizeHostToken(request.headers.get("host"));
+  if (!requestHost || !trustedHosts.has(requestHost)) {
+    return {};
+  }
+
   const headers: Record<string, string> = {};
-  const xff = request.headers.get("x-forwarded-for")?.trim();
-  if (xff) {
-    headers["X-Forwarded-For"] = xff;
+  const rawXff = request.headers.get("x-forwarded-for");
+  if (rawXff) {
+    const validHops = rawXff
+      .split(",")
+      .map((part) => part.trim())
+      .filter((hop) => hop.length > 0 && isIP(hop) !== 0)
+      .slice(-10);
+    if (validHops.length > 0) {
+      headers["X-Forwarded-For"] = validHops.join(", ");
+    }
   }
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) {
-    headers["X-Real-IP"] = realIp;
+
+  const rawRealIp = request.headers.get("x-real-ip")?.trim();
+  if (rawRealIp && isIP(rawRealIp) !== 0) {
+    headers["X-Real-IP"] = rawRealIp;
   }
+
   return headers;
 }

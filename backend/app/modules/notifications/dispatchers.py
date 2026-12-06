@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 import jwt
@@ -366,6 +367,28 @@ class SesEmailDispatcher:
 
 _FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 _DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+_APPROVED_GOOGLE_TOKEN_HOSTS = frozenset({"oauth2.googleapis.com", "accounts.google.com"})
+_APPROVED_GOOGLE_TOKEN_PATHS = frozenset({"/token", "/o/oauth2/token"})
+
+
+def _validate_google_token_uri(raw_token_uri: str) -> str:
+    """Restrict service-account token exchange to approved HTTPS Google OAuth endpoints."""
+    parsed = urlsplit(raw_token_uri.strip())
+    hostname = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or hostname not in _APPROVED_GOOGLE_TOKEN_HOSTS
+        or parsed.path not in _APPROVED_GOOGLE_TOKEN_PATHS
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "FCM service account token_uri must be an approved HTTPS Google OAuth2 endpoint."
+        )
+    return f"https://{hostname}{parsed.path}"
 
 
 class GoogleServiceAccountTokenProvider:
@@ -401,7 +424,7 @@ class GoogleServiceAccountTokenProvider:
 
         self._client_email = client_email.strip()
         self._private_key = private_key
-        self._token_uri = token_uri.strip()
+        self._token_uri = _validate_google_token_uri(token_uri)
         self._http_client = http_client
         self._clock = clock
         self._refresh_margin_seconds = refresh_margin_seconds

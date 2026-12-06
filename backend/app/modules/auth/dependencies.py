@@ -75,7 +75,7 @@ def extract_client_ip(request: Request, *, trusted_proxy_ips: str = "") -> str:
 
     xff = request.headers.get("X-Forwarded-For", "")
     if xff:
-        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        hops = [part.strip() for part in xff.split(",") if part.strip()][-20:]
         for hop in reversed(hops):
             try:
                 parsed_hop = str(ipaddress.ip_address(hop))

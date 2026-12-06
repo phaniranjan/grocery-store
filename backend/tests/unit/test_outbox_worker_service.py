@@ -1002,3 +1002,114 @@ async def test_google_service_account_token_provider_caches_and_refreshes_oauth_
     )
     with pytest.raises(ValueError, match="FCM_SERVICE_ACCOUNT_JSON"):
         build_push_dispatcher(prod_static_settings)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad_token_uri",
+    [
+        "http://oauth2.googleapis.com/token",
+        "https://evil.example.com/token",
+        "https://oauth2.googleapis.com/token?leak=1",
+        "https://user:pass@oauth2.googleapis.com/token",
+        "https://oauth2.googleapis.com:8443/token",
+        "https://oauth2.googleapis.com/unexpected",
+    ],
+)
+def test_google_service_account_token_provider_rejects_unapproved_token_uri(
+    bad_token_uri: str,
+) -> None:
+    from app.modules.notifications.dispatchers import GoogleServiceAccountTokenProvider
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    sa_json = json.dumps(
+        {
+            "client_email": "fcm-worker@grocery-test.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": bad_token_uri,
+        }
+    )
+    with pytest.raises(ValueError, match="approved HTTPS Google OAuth2 endpoint"):
+        GoogleServiceAccountTokenProvider(sa_json)
+
+
+@pytest.mark.unit
+async def test_outbox_worker_reconcile_triggers_at_utc_midnight_and_deduplicates_on_restart() -> (
+    None
+):
+    from app.worker import OutboxWorker
+
+    utc_clock = [datetime(2026, 12, 5, 23, 59, tzinfo=UTC)]
+    state = _NotificationsMemoryState(utc_clock[0])
+    processor = OutboxProcessorService(
+        uow_factory=lambda: _MemoryUoW(state),
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(state),
+        device_repo_factory=lambda _s: _MemoryDeviceTokenRepo(state),
+        email_dispatcher=_SpyEmailDispatcher(),
+        push_dispatcher=_SpyPushDispatcher(),
+        outbox_encryption_key="dev-insecure-outbox-key-change-in-production-32",
+        now_fn=lambda: utc_clock[0],
+    )
+    schedule_calls = 0
+    midnight_done = asyncio.Event()
+    orig_schedule = processor.schedule_daily_stripe_reconciliation
+
+    async def tracked_schedule() -> bool:
+        nonlocal schedule_calls
+        schedule_calls += 1
+        inserted = await orig_schedule()
+        if schedule_calls == 1:
+            # Advance clock past UTC midnight for next poll tick
+            utc_clock[0] = datetime(2026, 12, 6, 0, 1, tzinfo=UTC)
+            state.now = utc_clock[0]
+        elif schedule_calls == 2:
+            midnight_done.set()
+        return inserted
+
+    processor.schedule_daily_stripe_reconciliation = tracked_schedule  # type: ignore[method-assign]
+    settings = Settings(
+        app_env="test",
+        outbox_poll_interval_seconds=0.01,
+        outbox_reap_interval_seconds=60.0,
+        outbox_stale_recovery_interval_seconds=60,
+        outbox_reconcile_interval_seconds=86400,
+    )
+    worker = OutboxWorker(
+        processor=processor,
+        settings=settings,
+        worker_id="w-midnight",
+        utc_now_fn=lambda: utc_clock[0],
+    )
+
+    async def stop_after_midnight() -> None:
+        await asyncio.wait_for(midnight_done.wait(), timeout=5.0)
+        worker.request_stop()
+
+    await asyncio.gather(worker.run_forever(), stop_after_midnight())
+    assert schedule_calls == 2
+    dedupe_keys = sorted(
+        j.dedupe_key
+        for j in state.jobs.values()
+        if j.job_type == "RECONCILE_STRIPE" and j.dedupe_key is not None
+    )
+    assert dedupe_keys == ["reconcile_stripe:2026-12-04", "reconcile_stripe:2026-12-05"]
+
+    # Simulated worker restart on same UTC day must deduplicate cleanly without duplicate jobs
+    restarted_worker = OutboxWorker(
+        processor=processor,
+        settings=settings,
+        worker_id="w-restarted",
+        utc_now_fn=lambda: utc_clock[0],
+    )
+    await restarted_worker.run_once(run_maintenance=True)
+    dedupe_keys_after_restart = [
+        j.dedupe_key for j in state.jobs.values() if j.job_type == "RECONCILE_STRIPE"
+    ]
+    assert len(dedupe_keys_after_restart) == 2

@@ -305,7 +305,10 @@ export async function handleCustomerLoginPost(
     fetch: fetchImpl,
   });
 
-  const forwardedHeaders = extractForwardedClientHeaders(request);
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
 
   try {
     const tokens = await unwrapApiResult(
@@ -428,7 +431,10 @@ export async function handleCustomerRegisterPost(
     fetch: fetchImpl,
   });
 
-  const forwardedHeaders = extractForwardedClientHeaders(request);
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
 
   try {
     const registered = await unwrapApiResult(

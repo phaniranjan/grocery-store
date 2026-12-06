@@ -268,8 +268,18 @@ def test_production_validate_integrations_requires_stripe_ses_alert_email_and_fc
             "stripe_webhook_secret": "whsec_test",
         }  # type: ignore[arg-type]
     )
-    with pytest.raises(ValueError, match="SES_ENABLED"):
+    with pytest.raises(ValueError, match="ALLOW_DISABLED_EMAIL_IN_PRODUCTION"):
         no_ses.validate_production_integrations()
+
+    intentionally_disabled_ses = Settings(
+        **{
+            **base_kwargs,
+            "stripe_secret_key": "sk_live_test",
+            "stripe_webhook_secret": "whsec_test",
+            "allow_disabled_email_in_production": True,
+        }  # type: ignore[arg-type]
+    )
+    intentionally_disabled_ses.validate_production_integrations()
 
     no_alert = Settings(
         **{
@@ -334,3 +344,26 @@ def test_create_app_hides_openapi_docs_in_production() -> None:
     assert prod_app.docs_url is None
     assert prod_app.redoc_url is None
     assert prod_app.openapi_url is None
+
+
+@pytest.mark.unit
+def test_database_connection_budget_rejects_oversubscription() -> None:
+    with pytest.raises(ValidationError, match="DB_POSTGRES_MAX_CONNECTIONS"):
+        Settings(
+            app_env="local",
+            db_pool_size=15,
+            db_max_overflow=15,
+            db_expected_process_count=4,
+            db_postgres_max_connections=100,
+        )
+
+    bounded = Settings(
+        app_env="local",
+        db_pool_size=5,
+        db_max_overflow=10,
+        db_expected_process_count=6,
+        db_postgres_max_connections=100,
+    )
+    assert (
+        bounded.db_pool_size + bounded.db_max_overflow
+    ) * bounded.db_expected_process_count <= 100
