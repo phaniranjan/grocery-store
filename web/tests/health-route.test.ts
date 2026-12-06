@@ -107,4 +107,26 @@ describe("GET /api/health handler", () => {
       },
     });
   });
+
+  it("forwards ?deep=true to configured custom backend port in API_BASE_URL", async () => {
+    vi.stubEnv("API_BASE_URL", "http://127.0.0.1:8001");
+    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "http://localhost:8000");
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "ready", database: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const response = await handleHealthGet(
+      new Request("http://localhost:3001/api/health?deep=true"),
+      fetchMock,
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8001/health/ready",
+      expect.objectContaining({ method: "GET", cache: "no-store" }),
+    );
+    expect(response.status).toBe(200);
+  });
 });

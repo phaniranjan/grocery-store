@@ -53,31 +53,343 @@ function Read-DotEnvFile {
     return $result
 }
 
+function Test-ValidTcpPort {
+    param([object]$Value)
+
+    if ($null -eq $Value) {
+        return $false
+    }
+    $text = $Value.ToString().Trim()
+    if ($text -notmatch '^\d+$') {
+        return $false
+    }
+    $num = 0
+    if (-not [int]::TryParse($text, [ref]$num)) {
+        return $false
+    }
+    return ($num -ge 1 -and $num -le 65535)
+}
+
+function Get-ConfigValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][object[]]$Sources
+    )
+
+    foreach ($src in $Sources) {
+        if ($src -is [System.Collections.IDictionary] -and $src.Contains($Key)) {
+            $raw = $src[$Key]
+            if ($null -ne $raw -and -not [string]::IsNullOrWhiteSpace([string]$raw)) {
+                return ([string]$raw).Trim()
+            }
+        }
+    }
+    return $null
+}
+
+function Get-UrlAuthorityInfo {
+    param([string]$Url)
+
+    if ([string]::IsNullOrWhiteSpace($Url)) {
+        return @{
+            Valid = $false
+            Scheme = $null
+            Host = $null
+            Port = $null
+            HasExplicitPort = $false
+            IsLoopback = $false
+        }
+    }
+
+    $trimmed = $Url.Trim()
+    $normalized = $trimmed -replace '^postgresql\+asyncpg://', 'http://' -replace '^postgresql://', 'http://'
+    try {
+        $uri = [System.Uri]$normalized
+        if (-not $uri.IsAbsoluteUri -or [string]::IsNullOrWhiteSpace($uri.Host)) {
+            throw "Invalid URI authority"
+        }
+        $hasExplicitPort = $trimmed -match '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/?#]+@)?(?:\[[^\]]+\]|[^:/?#]+):(\d+)(?:[/?#]|$)'
+        $explicitPort = if ($hasExplicitPort) { [int]$matches[1] } else { $null }
+        $hostLower = $uri.Host.ToLowerInvariant()
+        $isLoopback = ($hostLower -in @("localhost", "127.0.0.1", "::1", "[::1]"))
+        return @{
+            Valid = $true
+            Scheme = $uri.Scheme.ToLowerInvariant()
+            Host = $uri.Host
+            Port = $explicitPort
+            HasExplicitPort = $hasExplicitPort
+            IsLoopback = $isLoopback
+        }
+    } catch {
+        return @{
+            Valid = $false
+            Scheme = $null
+            Host = $null
+            Port = $null
+            HasExplicitPort = $false
+            IsLoopback = $false
+        }
+    }
+}
+
+function Get-LocalEnvironmentMaps {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    $rootEnvPath = Join-Path $RepoRoot ".env"
+    $webEnvLocalPath = Join-Path $RepoRoot "web\.env.local"
+    $webEnvFallbackPath = Join-Path $RepoRoot "web\.env"
+
+    $rootMap = Read-DotEnvFile -Path $rootEnvPath
+    $webPath = if (Test-Path -LiteralPath $webEnvLocalPath) {
+        $webEnvLocalPath
+    } elseif (Test-Path -LiteralPath $webEnvFallbackPath) {
+        $webEnvFallbackPath
+    } else {
+        $null
+    }
+    $webMap = if ($webPath) { Read-DotEnvFile -Path $webPath } else { @{} }
+
+    return @{
+        Root = $rootMap
+        Web = $webMap
+        RootEnvPath = $rootEnvPath
+        WebEnvPath = $webPath
+    }
+}
+
+function Get-ProcessEnvSnapshot {
+    $snapshot = @{}
+    foreach ($key in @(
+        "POSTGRES_PORT",
+        "DATABASE_URL",
+        "BACKEND_PORT",
+        "WEB_PORT",
+        "API_BASE_URL",
+        "NEXT_PUBLIC_API_BASE_URL",
+        "APP_ORIGIN",
+        "COMPOSE_PROJECT_NAME"
+    )) {
+        $val = [Environment]::GetEnvironmentVariable($key)
+        if (-not [string]::IsNullOrWhiteSpace($val)) {
+            $snapshot[$key] = $val.Trim()
+        }
+    }
+    return $snapshot
+}
+
 function Get-DatabaseEndpointFromEnv {
-    param([hashtable]$EnvMap)
+    param(
+        [hashtable]$EnvMap = @{},
+        [hashtable]$ProcessEnv = @{},
+        [int]$OverridePort = 0
+    )
+
+    if (-not $EnvMap) { $EnvMap = @{} }
+    if (-not $ProcessEnv) { $ProcessEnv = @{} }
 
     $defaultHost = "127.0.0.1"
     $defaultPort = 5432
 
-    if ($EnvMap.ContainsKey("DATABASE_URL") -and $EnvMap["DATABASE_URL"]) {
-        try {
-            $rawUrl = $EnvMap["DATABASE_URL"] -replace '^postgresql\+asyncpg://', 'http://' -replace '^postgresql://', 'http://'
-            $uri = [System.Uri]$rawUrl
-            $hostName = if ($uri.Host) { $uri.Host } else { $defaultHost }
-            if ($hostName -eq "localhost") {
-                $hostName = "127.0.0.1"
-            }
-            $portNum = if ($uri.Port -gt 0) { $uri.Port } else { $defaultPort }
-            return @{ Host = $hostName; Port = $portNum }
-        } catch {
-            # Fall back to POSTGRES_PORT / 5432
+    $dbUrlRaw = Get-ConfigValue -Key "DATABASE_URL" -Sources @($ProcessEnv, $EnvMap)
+    $dbUrlInfo = Get-UrlAuthorityInfo -Url $dbUrlRaw
+    $resolvedHost = $defaultHost
+    if ($dbUrlInfo.Valid -and $dbUrlInfo.Host) {
+        $resolvedHost = $dbUrlInfo.Host
+        if ($resolvedHost -eq "localhost") {
+            $resolvedHost = "127.0.0.1"
         }
     }
 
-    if ($EnvMap.ContainsKey("POSTGRES_PORT") -and ($EnvMap["POSTGRES_PORT"] -match '^\d+$')) {
-        $defaultPort = [int]$EnvMap["POSTGRES_PORT"]
+    $dbUrlPort = if ($dbUrlInfo.Valid -and $dbUrlInfo.HasExplicitPort -and (Test-ValidTcpPort $dbUrlInfo.Port)) {
+        [int]$dbUrlInfo.Port
+    } else {
+        $null
     }
-    return @{ Host = $defaultHost; Port = $defaultPort }
+
+    $rawPgPort = Get-ConfigValue -Key "POSTGRES_PORT" -Sources @($ProcessEnv, $EnvMap)
+    $postgresPortEnv = $null
+    if ($null -ne $rawPgPort) {
+        if (-not (Test-ValidTcpPort $rawPgPort)) {
+            throw ("Invalid POSTGRES_PORT value '{0}'. Expected an integer between 1 and 65535." -f $rawPgPort)
+        }
+        $postgresPortEnv = [int]$rawPgPort
+    }
+
+    $portMismatch = ($null -ne $postgresPortEnv -and $null -ne $dbUrlPort -and $postgresPortEnv -ne $dbUrlPort)
+
+    $effectivePort = $defaultPort
+    if ($OverridePort -gt 0) {
+        if (-not (Test-ValidTcpPort $OverridePort)) {
+            throw ("Invalid PostgresPort override '{0}'. Expected an integer between 1 and 65535." -f $OverridePort)
+        }
+        $effectivePort = $OverridePort
+    } elseif ($null -ne $postgresPortEnv) {
+        $effectivePort = $postgresPortEnv
+    } elseif ($null -ne $dbUrlPort) {
+        $effectivePort = $dbUrlPort
+    }
+
+    return @{
+        Host = $resolvedHost
+        Port = $effectivePort
+        PostgresPortEnv = $postgresPortEnv
+        DatabaseUrlPort = $dbUrlPort
+        DatabaseUrl = $dbUrlRaw
+        PortMismatch = $portMismatch
+    }
+}
+
+function Resolve-WorktreePorts {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [int]$BackendPort = 0,
+        [int]$WebPort = 0,
+        [int]$PostgresPort = 0,
+        [hashtable]$RootEnvOverride,
+        [hashtable]$WebEnvOverride,
+        [hashtable]$ProcessEnvOverride
+    )
+
+    if ($null -ne $RootEnvOverride -or $null -ne $WebEnvOverride) {
+        $rootEnv = if ($RootEnvOverride) { $RootEnvOverride } else { @{} }
+        $webEnv = if ($WebEnvOverride) { $WebEnvOverride } else { @{} }
+    } else {
+        $loaded = Get-LocalEnvironmentMaps -RepoRoot $RepoRoot
+        $rootEnv = $loaded.Root
+        $webEnv = $loaded.Web
+    }
+    $procEnv = if ($null -ne $ProcessEnvOverride) { $ProcessEnvOverride } else { Get-ProcessEnvSnapshot }
+
+    $errors = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.Generic.List[string]
+
+    $dbEndpoint = Get-DatabaseEndpointFromEnv -EnvMap $rootEnv -ProcessEnv $procEnv -OverridePort $PostgresPort
+    if ($dbEndpoint.PortMismatch) {
+        $errors.Add(("POSTGRES_PORT={0} disagrees with DATABASE_URL port {1}. Keep both aligned in .env." -f $dbEndpoint.PostgresPortEnv, $dbEndpoint.DatabaseUrlPort))
+    }
+
+    $rawBackendPort = Get-ConfigValue -Key "BACKEND_PORT" -Sources @($procEnv, $rootEnv, $webEnv)
+    $explicitBackendPort = $null
+    if ($null -ne $rawBackendPort) {
+        if (-not (Test-ValidTcpPort $rawBackendPort)) {
+            throw ("Invalid BACKEND_PORT value '{0}'. Expected an integer between 1 and 65535." -f $rawBackendPort)
+        }
+        $explicitBackendPort = [int]$rawBackendPort
+    }
+
+    $apiBaseRaw = Get-ConfigValue -Key "API_BASE_URL" -Sources @($procEnv, $webEnv, $rootEnv)
+    $publicApiRaw = Get-ConfigValue -Key "NEXT_PUBLIC_API_BASE_URL" -Sources @($procEnv, $webEnv, $rootEnv)
+    $apiBaseInfo = Get-UrlAuthorityInfo -Url $apiBaseRaw
+    $publicApiInfo = Get-UrlAuthorityInfo -Url $publicApiRaw
+
+    $resolvedBackendPort = 8000
+    if ($BackendPort -gt 0) {
+        if (-not (Test-ValidTcpPort $BackendPort)) {
+            throw ("Invalid -BackendPort value '{0}'. Expected an integer between 1 and 65535." -f $BackendPort)
+        }
+        $resolvedBackendPort = $BackendPort
+    } elseif ($null -ne $explicitBackendPort) {
+        $resolvedBackendPort = $explicitBackendPort
+    } elseif ($apiBaseInfo.Valid -and $apiBaseInfo.HasExplicitPort -and (Test-ValidTcpPort $apiBaseInfo.Port)) {
+        $resolvedBackendPort = [int]$apiBaseInfo.Port
+    } elseif ($publicApiInfo.Valid -and $publicApiInfo.HasExplicitPort -and (Test-ValidTcpPort $publicApiInfo.Port)) {
+        $resolvedBackendPort = [int]$publicApiInfo.Port
+    }
+
+    $rawWebPort = Get-ConfigValue -Key "WEB_PORT" -Sources @($procEnv, $rootEnv, $webEnv)
+    $explicitWebPort = $null
+    if ($null -ne $rawWebPort) {
+        if (-not (Test-ValidTcpPort $rawWebPort)) {
+            throw ("Invalid WEB_PORT value '{0}'. Expected an integer between 1 and 65535." -f $rawWebPort)
+        }
+        $explicitWebPort = [int]$rawWebPort
+    }
+
+    $appOriginRaw = Get-ConfigValue -Key "APP_ORIGIN" -Sources @($procEnv, $webEnv, $rootEnv)
+    $appOriginInfo = Get-UrlAuthorityInfo -Url $appOriginRaw
+
+    $resolvedWebPort = 3000
+    if ($WebPort -gt 0) {
+        if (-not (Test-ValidTcpPort $WebPort)) {
+            throw ("Invalid -WebPort value '{0}'. Expected an integer between 1 and 65535." -f $WebPort)
+        }
+        $resolvedWebPort = $WebPort
+    } elseif ($null -ne $explicitWebPort) {
+        $resolvedWebPort = $explicitWebPort
+    } elseif ($appOriginInfo.Valid -and $appOriginInfo.HasExplicitPort -and (Test-ValidTcpPort $appOriginInfo.Port)) {
+        $resolvedWebPort = [int]$appOriginInfo.Port
+    }
+
+    if ($BackendPort -le 0 -and $null -ne $explicitBackendPort) {
+        if ($apiBaseInfo.Valid -and $apiBaseInfo.HasExplicitPort -and [int]$apiBaseInfo.Port -ne $resolvedBackendPort) {
+            $warnings.Add(("BACKEND_PORT={0} differs from API_BASE_URL port {1} in web env; start.ps1 will align child API_BASE_URL to port {0}." -f $resolvedBackendPort, $apiBaseInfo.Port))
+        }
+        if ($publicApiInfo.Valid -and $publicApiInfo.HasExplicitPort -and [int]$publicApiInfo.Port -ne $resolvedBackendPort) {
+            $warnings.Add(("BACKEND_PORT={0} differs from NEXT_PUBLIC_API_BASE_URL port {1} in web env; start.ps1 will align child NEXT_PUBLIC_API_BASE_URL to port {0}." -f $resolvedBackendPort, $publicApiInfo.Port))
+        }
+    }
+    if ($WebPort -le 0 -and $null -ne $explicitWebPort) {
+        if ($appOriginInfo.Valid -and $appOriginInfo.HasExplicitPort -and [int]$appOriginInfo.Port -ne $resolvedWebPort) {
+            $warnings.Add(("WEB_PORT={0} differs from APP_ORIGIN port {1} in web env; start.ps1 will align child APP_ORIGIN to port {0}." -f $resolvedWebPort, $appOriginInfo.Port))
+        }
+    }
+
+    $effectiveApiBaseUrl = if ($apiBaseInfo.Valid -and -not $apiBaseInfo.IsLoopback) {
+        $apiBaseRaw.TrimEnd("/")
+    } elseif ($apiBaseInfo.Valid -and $apiBaseInfo.IsLoopback -and $apiBaseInfo.HasExplicitPort -and [int]$apiBaseInfo.Port -eq $resolvedBackendPort) {
+        $apiBaseRaw.TrimEnd("/")
+    } else {
+        "http://127.0.0.1:$resolvedBackendPort"
+    }
+
+    $effectivePublicApiBaseUrl = if ($publicApiInfo.Valid -and -not $publicApiInfo.IsLoopback) {
+        $publicApiRaw.TrimEnd("/")
+    } elseif ($publicApiInfo.Valid -and $publicApiInfo.IsLoopback -and $publicApiInfo.HasExplicitPort -and [int]$publicApiInfo.Port -eq $resolvedBackendPort) {
+        $publicApiRaw.TrimEnd("/")
+    } else {
+        "http://localhost:$resolvedBackendPort"
+    }
+
+    $effectiveAppOrigin = if ($appOriginInfo.Valid -and -not $appOriginInfo.IsLoopback) {
+        $appOriginRaw.TrimEnd("/")
+    } elseif ($appOriginInfo.Valid -and $appOriginInfo.IsLoopback -and $appOriginInfo.HasExplicitPort -and [int]$appOriginInfo.Port -eq $resolvedWebPort) {
+        $appOriginRaw.TrimEnd("/")
+    } else {
+        "http://localhost:$resolvedWebPort"
+    }
+
+    $composeProject = Get-ConfigValue -Key "COMPOSE_PROJECT_NAME" -Sources @($procEnv, $rootEnv)
+    if (-not $composeProject) {
+        $leafName = (Split-Path -Leaf $RepoRoot).ToLowerInvariant()
+        $composeProject = ($leafName -replace '[^a-z0-9_-]', '')
+        if (-not $composeProject) {
+            $composeProject = "grocery-store"
+        }
+    }
+
+    return @{
+        ComposeProjectName = $composeProject
+        PostgresHost = $dbEndpoint.Host
+        PostgresPort = $dbEndpoint.Port
+        PostgresPortFromEnv = $dbEndpoint.PostgresPortEnv
+        DatabaseUrlPort = $dbEndpoint.DatabaseUrlPort
+        DatabasePortMismatch = $dbEndpoint.PortMismatch
+        BackendHost = "127.0.0.1"
+        BackendPort = $resolvedBackendPort
+        BackendUrl = "http://127.0.0.1:$resolvedBackendPort"
+        BackendHealthUrl = "http://127.0.0.1:$resolvedBackendPort/health/ready"
+        BackendDocsUrl = "http://127.0.0.1:$resolvedBackendPort/docs"
+        WebHost = "localhost"
+        WebPort = $resolvedWebPort
+        WebUrl = "http://localhost:$resolvedWebPort"
+        WebHealthUrl = "http://localhost:$resolvedWebPort/api/health"
+        WebDeepHealthUrl = "http://localhost:$resolvedWebPort/api/health?deep=true"
+        ApiBaseUrl = $effectiveApiBaseUrl
+        NextPublicApiBaseUrl = $effectivePublicApiBaseUrl
+        AppOrigin = $effectiveAppOrigin
+        Errors = @($errors)
+        Warnings = @($warnings)
+    }
 }
 
 function Test-TcpPort {
@@ -360,6 +672,102 @@ function Stop-ProcessTreeById {
     return $true
 }
 
+function Get-NormalizedRepoPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/').ToLowerInvariant()
+}
+
+function Get-ProcessCommandLine {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+
+    try {
+        $cimProc = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $ProcessId) -ErrorAction Stop
+        if ($null -eq $cimProc) {
+            return $null
+        }
+        return [string]$cimProc.CommandLine
+    } catch {
+        return $null
+    }
+}
+
+function Test-WorktreeProcessActive {
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$StateRepoRoot = $null,
+        [string]$ExpectedMarker = $null,
+        [scriptblock]$ProcessLookup,
+        [scriptblock]$CommandLineLookup
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($StateRepoRoot)) {
+        if ((Get-NormalizedRepoPath -Path $StateRepoRoot) -ne (Get-NormalizedRepoPath -Path $RepoRoot)) {
+            return $false
+        }
+    }
+
+    $proc = if ($ProcessLookup) { & $ProcessLookup $ProcessId } else { Get-Process -Id $ProcessId -ErrorAction SilentlyContinue }
+    if (-not $proc) {
+        return $false
+    }
+
+    $cmdLine = if ($CommandLineLookup) { & $CommandLineLookup $ProcessId } else { Get-ProcessCommandLine -ProcessId $ProcessId }
+    if ([string]::IsNullOrWhiteSpace($cmdLine)) {
+        # Fallback if CIM command line is unavailable on restricted hosts: require runtime.json repoRoot match + expected executable family.
+        if ([string]::IsNullOrWhiteSpace($StateRepoRoot)) {
+            return $false
+        }
+        $procName = if ($proc.PSObject.Properties["ProcessName"]) { ([string]$proc.ProcessName).ToLowerInvariant() } else { "" }
+        return ($procName -in @("python", "python3", "node", "cmd"))
+    }
+
+    $normalizedCmd = ($cmdLine -replace '/', '\').ToLowerInvariant()
+    $normalizedRepo = (Get-NormalizedRepoPath -Path $RepoRoot) -replace '/', '\'
+    if ($normalizedCmd.IndexOf($normalizedRepo, [System.StringComparison]::Ordinal) -lt 0) {
+        return $false
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedMarker)) {
+        $normalizedMarker = ($ExpectedMarker -replace '/', '\').ToLowerInvariant()
+        if ($normalizedCmd.IndexOf($normalizedMarker, [System.StringComparison]::Ordinal) -lt 0) {
+            return $false
+        }
+    }
+
+    return $true
+}
+
+function Stop-WorktreeProcessById {
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$StateRepoRoot = $null,
+        [string]$ExpectedMarker = $null,
+        [scriptblock]$ProcessLookup,
+        [scriptblock]$CommandLineLookup,
+        [scriptblock]$StopTreeImpl
+    )
+
+    $owned = Test-WorktreeProcessActive `
+        -ProcessId $ProcessId `
+        -RepoRoot $RepoRoot `
+        -StateRepoRoot $StateRepoRoot `
+        -ExpectedMarker $ExpectedMarker `
+        -ProcessLookup $ProcessLookup `
+        -CommandLineLookup $CommandLineLookup
+
+    if (-not $owned) {
+        return $false
+    }
+
+    if ($StopTreeImpl) {
+        return (& $StopTreeImpl $ProcessId)
+    }
+    return (Stop-ProcessTreeById -ProcessId $ProcessId)
+}
+
 function Start-ComposePostgresAndWait {
     param(
         [Parameter(Mandatory = $true)][string]$DockerPath,
@@ -368,6 +776,10 @@ function Start-ComposePostgresAndWait {
         [int]$Port = 5432,
         [int]$TimeoutSeconds = 60
     )
+
+    $hadPrevPgPort = Test-Path Env:POSTGRES_PORT
+    $prevPgPort = $env:POSTGRES_PORT
+    $env:POSTGRES_PORT = [string]$Port
 
     Push-Location $RepoRoot
     try {
@@ -389,6 +801,11 @@ function Start-ComposePostgresAndWait {
         }
     } finally {
         Pop-Location
+        if ($hadPrevPgPort) {
+            $env:POSTGRES_PORT = $prevPgPort
+        } else {
+            Remove-Item Env:POSTGRES_PORT -ErrorAction SilentlyContinue
+        }
     }
 
     return $false

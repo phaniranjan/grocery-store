@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   getAllowedImageOrigins,
   getApiBaseUrl,
+  getServerApiBaseUrl,
   resolveAllowedImageOrigins,
   resolveApiBaseUrl,
 } from "@/lib/env";
@@ -94,6 +95,35 @@ describe("env configuration", () => {
     vi.stubEnv("NEXT_PUBLIC_ALLOWED_IMAGE_ORIGINS", "https://storage.googleapis.com");
     try {
       expect(getAllowedImageOrigins()).toEqual(["https://storage.googleapis.com"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("resolves server BFF API base URL with API_BASE_URL precedence over NEXT_PUBLIC_API_BASE_URL", () => {
+    vi.stubEnv("NEXT_PUBLIC_APP_ENV", "local");
+    vi.stubEnv("API_BASE_URL", "http://127.0.0.1:8001/");
+    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "http://localhost:8000");
+    try {
+      expect(getServerApiBaseUrl()).toBe("http://127.0.0.1:8001");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    vi.stubEnv("NEXT_PUBLIC_APP_ENV", "local");
+    vi.stubEnv("API_BASE_URL", "   ");
+    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "http://localhost:8001/");
+    try {
+      expect(getServerApiBaseUrl()).toBe("http://localhost:8001");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    vi.stubEnv("NEXT_PUBLIC_APP_ENV", "local");
+    vi.stubEnv("API_BASE_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "");
+    try {
+      expect(getServerApiBaseUrl()).toBe("http://localhost:8000");
     } finally {
       vi.unstubAllEnvs();
     }

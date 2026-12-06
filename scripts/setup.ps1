@@ -3,7 +3,8 @@
     [switch]$SkipPlaywrightBrowsers,
     [switch]$SkipDbInit,
     [switch]$RefreshCatalogue,
-    [switch]$ForceRecreateVenv
+    [switch]$ForceRecreateVenv,
+    [int]$PostgresPort = 0
 )
 
 Set-StrictMode -Version Latest
@@ -143,20 +144,29 @@ if (-not $SkipE2E) {
 
 # 6. PostgreSQL startup, Alembic migrations, and idempotent local seed
 if (-not $SkipDbInit) {
-    $envMap = Read-DotEnvFile -Path $rootEnv
-    $dbEndpoint = Get-DatabaseEndpointFromEnv -EnvMap $envMap
-    $dbReachable = Test-TcpPort -HostName $dbEndpoint.Host -Port $dbEndpoint.Port -TimeoutMs 500
+    $portsConfig = Resolve-WorktreePorts -RepoRoot $repoRoot -PostgresPort $PostgresPort
+    if ($portsConfig.Errors.Count -gt 0) {
+        foreach ($cfgErr in $portsConfig.Errors) {
+            Write-StatusLine -Level "FAIL" -Label "Port config" -Message $cfgErr
+        }
+        exit 1
+    }
+    foreach ($cfgWarn in $portsConfig.Warnings) {
+        Write-StatusLine -Level "WARN" -Label "Port config" -Message $cfgWarn
+    }
+
+    $dbReachable = Test-TcpPort -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutMs 500
     $dockerInfo = Get-DockerInfo
 
     if (-not $dbReachable) {
         if ($dockerInfo.Installed -and $dockerInfo.ComposeAvailable -and $dockerInfo.DaemonRunning) {
-            Write-StatusLine -Level "INFO" -Label "PostgreSQL 16" -Message "Starting postgres container via docker compose..."
-            $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -HostName $dbEndpoint.Host -Port $dbEndpoint.Port -TimeoutSeconds 60
+            Write-StatusLine -Level "INFO" -Label "PostgreSQL 16" -Message ("Starting postgres container ({0}) on port {1} via docker compose..." -f $portsConfig.ComposeProjectName, $portsConfig.PostgresPort)
+            $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -HostName $portsConfig.PostgresHost -Port $portsConfig.PostgresPort -TimeoutSeconds 60
         }
     }
 
     if (-not $dbReachable) {
-        Write-StatusLine -Level "FAIL" -Label "PostgreSQL 16" -Message ("Database is not reachable at {0}:{1} and Docker Compose could not start it." -f $dbEndpoint.Host, $dbEndpoint.Port)
+        Write-StatusLine -Level "FAIL" -Label "PostgreSQL 16" -Message ("Database is not reachable at {0}:{1} and Docker Compose could not start it." -f $portsConfig.PostgresHost, $portsConfig.PostgresPort)
         Write-Host ""
         Write-Host "Next steps to provide PostgreSQL 16:" -ForegroundColor Yellow
         Write-Host "  Option A (Recommended): Install & start Docker Desktop ('winget install Docker.DockerDesktop'), then re-run '.\scripts\setup.ps1'." -ForegroundColor Yellow
@@ -165,7 +175,7 @@ if (-not $SkipDbInit) {
         exit 1
     }
 
-    Write-StatusLine -Level "PASS" -Label "PostgreSQL 16" -Message ("Reachable at {0}:{1}" -f $dbEndpoint.Host, $dbEndpoint.Port)
+    Write-StatusLine -Level "PASS" -Label "PostgreSQL 16" -Message ("Reachable at {0}:{1}" -f $portsConfig.PostgresHost, $portsConfig.PostgresPort)
 
     Push-Location $backendDir
     try {
