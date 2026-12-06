@@ -3,6 +3,7 @@ import { prepareCollectionCheckout } from "../fixtures/checkout.fixture";
 import {
   agePendingRefundsDbState,
   enqueueReconcileStripeJob,
+  enqueueRecoverStalePaymentsJob,
   inspectCustomerDbState,
   inspectReconciliationDbState,
   onlyItem,
@@ -151,6 +152,7 @@ test.describe("3D.4: Financial Consistency — Stripe Refund Recovery, Quarantin
       status: "succeeded",
     });
     expect(agePendingRefundsDbState(order1.id, 180).updated_count).toBe(1);
+    enqueueRecoverStalePaymentsJob(`e2e_recover_pending_${order1.id}`);
 
     const ses = await startMockSesServer();
     try {
@@ -266,8 +268,8 @@ test.describe("3D.4: Financial Consistency — Stripe Refund Recovery, Quarantin
 
       // 6. Quarantine amount mismatch on Order #2 + Out-of-band external Stripe refund -> MISMATCH_FOUND
       await prepareCollectionCheckout(page, {
-        productName: SEED_PRODUCTS.milk.name,
-        quantity: 2,
+        productName: SEED_PRODUCTS.sourdough.name,
+        quantity: 4,
         slotIndex: 5,
       });
       await page.getByRole("button", { name: "Place Order & Pay" }).click();
@@ -312,6 +314,7 @@ test.describe("3D.4: Financial Consistency — Stripe Refund Recovery, Quarantin
 
       // Run worker to verify quarantine durability AND re-run reconciliation -> MISMATCH_FOUND
       agePendingRefundsDbState(order2.id, 180);
+      enqueueRecoverStalePaymentsJob(`e2e_recover_quarantine_${order2.id}`);
       enqueueReconcileStripeJob({
         dedupeKey: `e2e_reconcile_mismatch_${windowStartEpochSec}`,
         periodStart: windowStartIso,

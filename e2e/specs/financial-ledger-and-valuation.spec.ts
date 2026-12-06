@@ -263,7 +263,7 @@ test.describe("3D.4: Financial Consistency — Ledger Balance, Refunds & Invento
     const replayJson = (await replayResp.json()) as AdminRefundResponseDto;
     expect(replayJson.refund_id).toBe(partialJson.refund_id);
 
-    // Mismatched body with same key -> 409 IDEMPOTENCY_CONFLICT
+    // Mismatched body with same key -> 422 IDEMPOTENCY_KEY_CONFLICT
     const mismatchIdemResp = await adminApiRequest(
       request,
       "POST",
@@ -273,7 +273,7 @@ test.describe("3D.4: Financial Consistency — Ledger Balance, Refunds & Invento
       undefined,
       { "Idempotency-Key": idemPartial },
     );
-    expect(mismatchIdemResp.status()).toBe(409);
+    expect(mismatchIdemResp.status()).toBe(422);
 
     // Over-cap refund attempt -> 422 REFUND_EXCEEDS_CAPTURED_AMOUNT
     const remainingCents = toEurCents(partialJson.remaining_refundable_amount);
@@ -400,7 +400,7 @@ test.describe("3D.4: Financial Consistency — Ledger Balance, Refunds & Invento
 
     const { totalAmount } = await prepareCollectionCheckout(page, {
       productName: SEED_PRODUCTS.sourdough.name,
-      quantity: 2,
+      quantity: 4,
       slotIndex: 3,
     });
     await page.getByRole("button", { name: "Place Order & Pay" }).click();
@@ -413,7 +413,7 @@ test.describe("3D.4: Financial Consistency — Ledger Balance, Refunds & Invento
     const order = onlyItem(confirmedDb.orders, "confirmed order");
     const managerToken = await loginStoreManagerToken(request);
 
-    // Admin issues €2.50 partial manual refund on the CONFIRMED €8.40 order
+    // Admin issues €2.50 partial manual refund on the CONFIRMED €16.80 order
     const goodwillResp = await adminApiRequest(
       request,
       "POST",
@@ -425,8 +425,13 @@ test.describe("3D.4: Financial Consistency — Ledger Balance, Refunds & Invento
     );
     expect(goodwillResp.status(), await goodwillResp.text()).toBe(201);
 
-    // Customer cancels the CONFIRMED PARTIALLY_REFUNDED order -> must refund only remaining €5.90
+    // Customer cancels the CONFIRMED PARTIALLY_REFUNDED order -> must refund only remaining €14.30
     await page.getByRole("button", { name: "Cancel Order" }).click();
+    await page
+      .getByLabel("Cancellation reason (optional)")
+      .fill("Cancel after partial goodwill refund");
+    await page.getByRole("button", { name: "Confirm Cancellation" }).click();
+    await expect(page.getByText("This order has been cancelled.")).toBeVisible();
     await expect(page.getByText("Cancelled", { exact: true }).first()).toBeVisible();
 
     const cancelledDb = inspectCustomerDbState(authenticatedCustomer.email);

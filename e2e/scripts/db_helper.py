@@ -483,6 +483,26 @@ async def _run(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                 "refunds": [dict(r) for r in updated],
             }
 
+        if action == "enqueue_recover_stale_payments":
+            job_id = uuid4()
+            dedupe_key = str(payload["dedupe_key"])
+            now = datetime.now(UTC)
+            await conn.execute(
+                """
+                INSERT INTO outbox_jobs
+                    (id, job_type, dedupe_key, payload, status, attempts,
+                     max_attempts, next_retry_at, created_at)
+                VALUES
+                    ($1::uuid, 'RECOVER_STALE_PAYMENTS', $2, $3::jsonb, 'PENDING', 0, 5, $4, $4)
+                ON CONFLICT (dedupe_key) DO NOTHING
+                """,
+                job_id,
+                dedupe_key,
+                json.dumps({"scheduled_at": now.isoformat()}),
+                now,
+            )
+            return {"enqueued": True, "dedupe_key": dedupe_key, "job_id": job_id}
+
         if action == "enqueue_reconcile_stripe":
             job_id = uuid4()
             dedupe_key = str(payload["dedupe_key"])

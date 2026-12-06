@@ -282,6 +282,14 @@ export function agePendingRefundsDbState(
   });
 }
 
+export function enqueueRecoverStalePaymentsJob(
+  dedupeKey: string,
+): { enqueued: boolean; dedupe_key: string; job_id: string } {
+  return runDbHelper("enqueue_recover_stale_payments", {
+    dedupe_key: dedupeKey,
+  });
+}
+
 export function enqueueReconcileStripeJob(params: {
   dedupeKey: string;
   periodStart: string;
