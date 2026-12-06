@@ -7,7 +7,7 @@ import {
 import { DUBLIN_DELIVERY_ADDRESS, SEED_PRODUCTS } from "../fixtures/test-data";
 
 test.describe("Customer Journey Validation & Payment Recovery", () => {
-  test("validates Irish phone/Eircode, preserves REFUND default on merge, and recovers from simulated payment cancellation", async ({
+  test("validates Irish phone/Eircode, preserves REFUND default on merge, and completes payment after pending verification", async ({
     page,
     customerCredentials,
   }) => {
@@ -55,8 +55,8 @@ test.describe("Customer Journey Validation & Payment Recovery", () => {
     await expect(placeOrderBtn).toBeEnabled();
     await placeOrderBtn.click();
 
-    // 5. Simulate canceled payment and recover cleanly on retry
-    await page.getByRole("button", { name: "Cancel Simulated Payment" }).click();
+    // 5. Verify pending payment sync preserves PENDING_PAYMENT retryability, then complete payment
+    await page.getByRole("button", { name: "Verify Payment Status" }).click();
     await expect(page.getByRole("heading", { name: "Order Updated" })).toBeVisible();
     await expect(page.getByText("PENDING_PAYMENT", { exact: true }).first()).toBeVisible();
 
