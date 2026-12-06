@@ -75,7 +75,7 @@ Stop running app processes cleanly (preserving database state):
 powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1
 ```
 
-Add `-StopPostgres` if you also want to stop the `grocery-postgres` Docker container (volumes remain intact):
+Add `-StopPostgres` if you also want to stop the Compose `postgres` container (volumes remain intact):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1 -StopPostgres

@@ -151,25 +151,7 @@ if (-not $SkipDbInit) {
     if (-not $dbReachable) {
         if ($dockerInfo.Installed -and $dockerInfo.ComposeAvailable -and $dockerInfo.DaemonRunning) {
             Write-StatusLine -Level "INFO" -Label "PostgreSQL 16" -Message "Starting postgres container via docker compose..."
-            Push-Location $repoRoot
-            try {
-                & $dockerInfo.Path compose up -d postgres
-                if ($LASTEXITCODE -ne 0) {
-                    throw "docker compose up -d postgres failed."
-                }
-            } finally {
-                Pop-Location
-            }
-
-            $deadline = (Get-Date).AddSeconds(60)
-            while ((Get-Date) -lt $deadline) {
-                $health = (& $dockerInfo.Path inspect --format "{{.State.Health.Status}}" grocery-postgres 2>$null | Select-Object -First 1)
-                if ($health -eq "healthy" -and (Test-TcpPort -HostName $dbEndpoint.Host -Port $dbEndpoint.Port -TimeoutMs 500)) {
-                    $dbReachable = $true
-                    break
-                }
-                Start-Sleep -Seconds 2
-            }
+            $dbReachable = Start-ComposePostgresAndWait -DockerPath $dockerInfo.Path -RepoRoot $repoRoot -HostName $dbEndpoint.Host -Port $dbEndpoint.Port -TimeoutSeconds 60
         }
     }
 

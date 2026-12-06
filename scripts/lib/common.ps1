@@ -359,3 +359,37 @@ function Stop-ProcessTreeById {
     }
     return $true
 }
+
+function Start-ComposePostgresAndWait {
+    param(
+        [Parameter(Mandatory = $true)][string]$DockerPath,
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$HostName = "127.0.0.1",
+        [int]$Port = 5432,
+        [int]$TimeoutSeconds = 60
+    )
+
+    Push-Location $RepoRoot
+    try {
+        & $DockerPath compose up -d postgres
+        if ($LASTEXITCODE -ne 0) {
+            throw "docker compose up -d postgres failed."
+        }
+
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ((Get-Date) -lt $deadline) {
+            $containerId = (& $DockerPath compose ps -q postgres 2>$null | Select-Object -First 1)
+            if ($containerId -and -not [string]::IsNullOrWhiteSpace([string]$containerId)) {
+                $health = (& $DockerPath inspect --format "{{.State.Health.Status}}" ([string]$containerId).Trim() 2>$null | Select-Object -First 1)
+                if ($health -eq "healthy" -and (Test-TcpPort -HostName $HostName -Port $Port -TimeoutMs 500)) {
+                    return $true
+                }
+            }
+            Start-Sleep -Seconds 2
+        }
+    } finally {
+        Pop-Location
+    }
+
+    return $false
+}
