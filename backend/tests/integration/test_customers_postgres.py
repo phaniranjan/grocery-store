@@ -150,6 +150,18 @@ async def test_customer_addresses_default_uniqueness_and_gdpr_anonymization_in_p
             )
             await conn.execute(
                 text(
+                    "INSERT INTO delivery_fulfilments ("
+                    "id, order_id, recipient_name, phone, line_1, line_2, city, county, "
+                    "eircode, delivery_notes, status"
+                    ") VALUES ("
+                    ":id, :oid, 'Roisin Kavanagh', '+353871234572', "
+                    "'10 Baggot Street Lower', 'Apt 2', 'Dublin', 'Dublin', "
+                    "'D02 FH72', 'Leave at front door', 'DELIVERED')"
+                ),
+                {"id": uuid4(), "oid": delivered_order_id},
+            )
+            await conn.execute(
+                text(
                     "INSERT INTO device_tokens (id, user_id, platform, fcm_token) "
                     "VALUES (:id, :uid, 'IOS', 'fcm-gdpr-token-1')"
                 ),
@@ -230,6 +242,16 @@ async def test_customer_addresses_default_uniqueness_and_gdpr_anonymization_in_p
                 text("SELECT COUNT(*) FROM orders WHERE customer_id = :cid"),
                 {"cid": customer_id},
             )
+            fulfilment_row = (
+                await conn.execute(
+                    text(
+                        "SELECT recipient_name, phone, line_1, line_2, city, county, "
+                        "eircode, delivery_notes, pii_masked_at "
+                        "FROM delivery_fulfilments WHERE order_id = :oid"
+                    ),
+                    {"oid": delivered_order_id},
+                )
+            ).one()
             audit_row = (
                 await conn.execute(
                     text(
@@ -244,6 +266,15 @@ async def test_customer_addresses_default_uniqueness_and_gdpr_anonymization_in_p
             assert device_count == 0
             assert active_rt_count == 0
             assert orders_count == 2
+            assert fulfilment_row.recipient_name == "[REDACTED]"
+            assert fulfilment_row.phone == "[REDACTED]"
+            assert fulfilment_row.line_1 == "[REDACTED]"
+            assert fulfilment_row.line_2 is None
+            assert fulfilment_row.city == "[REDACTED]"
+            assert fulfilment_row.county == "[REDACTED]"
+            assert fulfilment_row.eircode == "[REDACTED]"
+            assert fulfilment_row.delivery_notes is None
+            assert fulfilment_row.pii_masked_at is not None
             assert audit_row.action == "CUSTOMER_GDPR_ANONYMIZED"
             assert audit_row.entity_type == "customer_profile"
             assert audit_row.request_id == "req-gdpr-pg-1"

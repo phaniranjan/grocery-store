@@ -1,4 +1,6 @@
+import logging
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -32,6 +34,7 @@ from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging, request_id_ctx
 
 _SAFE_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_ACCESS_LOGGER = logging.getLogger("app.http")
 
 
 def resolve_request_id(header_value: str | None) -> str:
@@ -48,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        resolved_settings.validate_production_integrations()
         engine = create_db_engine(resolved_settings)
         app.state.db_engine = engine
         app.state.session_factory = create_session_factory(engine)
@@ -56,10 +60,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await engine.dispose()
 
+    is_prod = resolved_settings.app_env == "production"
     app = FastAPI(
         title=resolved_settings.app_name,
         debug=resolved_settings.app_debug,
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     app.state.settings = resolved_settings
 
@@ -71,9 +79,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         req_id = resolve_request_id(request.headers.get("X-Request-ID"))
         request.state.request_id = req_id
         ctx_token = request_id_ctx.set(req_id)
+        started_mono = time.monotonic()
+        status_code = 500
         try:
             response = await call_next(request)
+            status_code = response.status_code
         finally:
+            duration_ms = round((time.monotonic() - started_mono) * 1000.0, 2)
+            log_extra = {
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": status_code,
+                "duration_ms": duration_ms,
+            }
+            if request.url.path == "/health/live":
+                _ACCESS_LOGGER.debug("http.request.completed", extra=log_extra)
+            else:
+                _ACCESS_LOGGER.info("http.request.completed", extra=log_extra)
             request_id_ctx.reset(ctx_token)
         response.headers["X-Request-ID"] = req_id
         return response

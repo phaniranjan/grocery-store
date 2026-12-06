@@ -56,6 +56,7 @@ class _InMemoryCustomerStore:
         self.audit_logs: list[AuditLogModel] = []
         self.active_orders_customer_ids: set[UUID] = set()
         self.deleted_device_user_ids: list[UUID] = []
+        self.masked_delivery_calls: list[tuple[UUID, datetime]] = []
 
 
 class _FakeAuthRepo:
@@ -162,6 +163,10 @@ class _FakeCustomerRepo:
 
     async def delete_user_device_tokens(self, user_id: UUID) -> None:
         self._store.deleted_device_user_ids.append(user_id)
+
+    async def mask_delivery_fulfilments_pii(self, customer_id: UUID, *, masked_at: datetime) -> int:
+        self._store.masked_delivery_calls.append((customer_id, masked_at))
+        return 2
 
 
 class _FakeAuditRepo:
@@ -391,7 +396,10 @@ async def test_gdpr_anonymization_blocks_active_orders_and_scrubs_pii_with_audit
     assert store.addresses == {}
     assert store.refresh_tokens[0].revoked_at == now
     assert store.deleted_device_user_ids == [user.id]
+    assert store.masked_delivery_calls == [(profile.id, now)]
     assert len(store.audit_logs) == 1
     assert store.audit_logs[0].action == "CUSTOMER_GDPR_ANONYMIZED"
     assert store.audit_logs[0].entity_id == profile.id
     assert store.audit_logs[0].request_id == "req-gdpr-2"
+    assert store.audit_logs[0].after_state is not None
+    assert store.audit_logs[0].after_state["masked_delivery_fulfilments_count"] == 2

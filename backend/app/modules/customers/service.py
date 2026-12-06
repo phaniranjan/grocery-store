@@ -1,4 +1,3 @@
-import ipaddress
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -6,7 +5,7 @@ from uuid import UUID, uuid4
 
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.uow import UnitOfWork
-from app.modules.audit.models import AuditLogModel
+from app.modules.audit.models import AuditLogModel, normalize_ip_for_inet
 from app.modules.audit.repository import AuditLogRepository, SqlAlchemyAuditLogRepository
 from app.modules.auth.models import UserModel
 from app.modules.auth.repository import AuthRepository, SqlAlchemyAuthRepository
@@ -30,15 +29,6 @@ from app.modules.customers.schemas import (
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-def _normalize_ip_for_inet(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        return str(ipaddress.ip_address(value.strip()))
-    except ValueError:
-        return None
 
 
 def _to_profile_response(
@@ -283,6 +273,10 @@ class CustomerService:
             profile.updated_at = now
 
             deleted_addresses = await customer_repo.delete_all_addresses(profile.id)
+            masked_deliveries = await customer_repo.mask_delivery_fulfilments_pii(
+                profile.id,
+                masked_at=now,
+            )
             await auth_repo.revoke_all_user_refresh_tokens(user.id, revoked_at=now)
             await customer_repo.delete_user_device_tokens(user.id)
 
@@ -300,9 +294,10 @@ class CustomerService:
                         "marketing_opt_in": False,
                         "anonymized_at": now.isoformat(),
                         "deleted_addresses_count": deleted_addresses,
+                        "masked_delivery_fulfilments_count": masked_deliveries,
                     },
-                    ip_address=_normalize_ip_for_inet(ip_address),
-                    request_id=request_id[:64] if request_id else None,
+                    ip_address=normalize_ip_for_inet(ip_address),
+                    request_id=request_id,
                     created_at=now,
                 )
             )

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
@@ -12,6 +14,8 @@ from app.core.exceptions import (
     ValidationDomainError,
 )
 from app.core.logging import request_id_ctx
+
+logger = logging.getLogger(__name__)
 
 _STATUS_MAP: tuple[tuple[type[DomainException], int], ...] = (
     (AuthenticationError, status.HTTP_401_UNAUTHORIZED),
@@ -44,6 +48,30 @@ def register_exception_handlers(app: FastAPI) -> None:
                     "code": exc.code,
                     "message": exc.message,
                     "details": exc.details,
+                    "request_id": request_id,
+                }
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", None) or request_id_ctx.get() or ""
+        logger.exception(
+            "api.unhandled_exception",
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "exception_type": type(exc).__name__,
+            },
+        )
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers={"X-Request-ID": request_id} if request_id else None,
+            content={
+                "error": {
+                    "code": "INTERNAL_SERVER_ERROR",
+                    "message": "An unexpected internal error occurred.",
+                    "details": None,
                     "request_id": request_id,
                 }
             },

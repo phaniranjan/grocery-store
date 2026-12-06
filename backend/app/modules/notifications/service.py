@@ -143,6 +143,7 @@ class OutboxProcessorService:
         batch_size: int = 10,
         lease_ttl_seconds: int = 120,
         execution_timeout_seconds: float = 30.0,
+        stop_event: asyncio.Event | None = None,
     ) -> OutboxTickResult:
         """Claim a batch of due outbox jobs with SKIP LOCKED and dispatch them safely."""
         now = self._now_fn()
@@ -165,6 +166,12 @@ class OutboxProcessorService:
         skipped_stale_lock = 0
 
         for job in claimed_jobs:
+            if stop_event is not None and stop_event.is_set():
+                logger.info(
+                    "outbox.batch.interrupted_for_shutdown",
+                    extra={"worker_id": worker_id, "job_id": str(job.id)},
+                )
+                break
             try:
                 await asyncio.wait_for(
                     self._execute_job(job),

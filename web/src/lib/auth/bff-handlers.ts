@@ -1,6 +1,6 @@
 import { createApiClient, unwrapApiResult, type ApiClient } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
-import { validateSameOriginRequest } from "@/lib/auth/csrf";
+import { extractForwardedClientHeaders, validateSameOriginRequest } from "@/lib/auth/csrf";
 import { isAdminRole, type AuthenticatedUser } from "@/lib/auth/roles";
 import {
   DEFAULT_REFRESH_TTL_SECONDS,
@@ -258,10 +258,13 @@ export async function handleAdminLoginPost(
     fetch: deps.fetch,
   });
 
+  const forwardedHeaders = extractForwardedClientHeaders(request);
+
   try {
     const tokens = await unwrapApiResult(
       client.POST("/api/v1/auth/login", {
         body: { email, password },
+        ...(Object.keys(forwardedHeaders).length > 0 ? { headers: forwardedHeaders } : {}),
       }),
     );
 

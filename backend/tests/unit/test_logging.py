@@ -38,3 +38,29 @@ def test_redact_sensitive_text_masks_dsn_credentials_and_tokens() -> None:
     assert "TopSecretPass" not in redacted
     assert "prod_user" in redacted
     assert "***" in redacted
+
+
+@pytest.mark.unit
+def test_json_formatter_preserves_and_redacts_extra_fields() -> None:
+    formatter = JsonFormatter()
+    logger = logging.getLogger("app.test.extra")
+    record = logger.makeRecord(
+        name="app.test.extra",
+        level=logging.INFO,
+        fn=__file__,
+        lno=45,
+        msg="outbox.worker.loop_error",
+        args=(),
+        exc_info=None,
+        extra={
+            "worker_id": "worker-1",
+            "consecutive_errors": 2,
+            "dsn_hint": "postgresql+asyncpg://api:SuperSecret99@db:5432/app",
+        },
+    )
+    payload = json.loads(formatter.format(record))
+
+    assert payload["worker_id"] == "worker-1"
+    assert payload["consecutive_errors"] == 2
+    assert "SuperSecret99" not in payload["dsn_hint"]
+    assert "***" in payload["dsn_hint"]

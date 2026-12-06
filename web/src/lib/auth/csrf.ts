@@ -216,3 +216,16 @@ export function validateSameOriginRequest(
 
   return expectedOrigins.has(parsedOrigin);
 }
+
+export function extractForwardedClientHeaders(request: Request): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const xff = request.headers.get("x-forwarded-for")?.trim();
+  if (xff) {
+    headers["X-Forwarded-For"] = xff;
+  }
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) {
+    headers["X-Real-IP"] = realIp;
+  }
+  return headers;
+}

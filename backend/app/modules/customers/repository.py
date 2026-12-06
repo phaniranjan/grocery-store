@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -20,6 +21,27 @@ _ACTIVE_ORDERS_EXISTS_SQL = text(
 ).bindparams(bindparam("statuses", expanding=True))
 
 _DELETE_DEVICE_TOKENS_SQL = text("DELETE FROM device_tokens WHERE user_id = :user_id")
+
+_MASK_DELIVERY_FULFILMENTS_PII_SQL = text(
+    """
+    UPDATE delivery_fulfilments AS df
+    SET
+        recipient_name = '[REDACTED]',
+        phone = '[REDACTED]',
+        line_1 = '[REDACTED]',
+        line_2 = NULL,
+        city = '[REDACTED]',
+        county = '[REDACTED]',
+        eircode = '[REDACTED]',
+        delivery_notes = NULL,
+        pii_masked_at = :masked_at
+    FROM orders AS o
+    WHERE df.order_id = o.id
+      AND o.customer_id = :customer_id
+      AND df.pii_masked_at IS NULL
+    RETURNING df.id
+    """
+)
 
 
 class CustomerProfileRepository(Protocol):
@@ -55,6 +77,13 @@ class CustomerProfileRepository(Protocol):
     async def has_active_orders(self, customer_id: UUID) -> bool: ...
 
     async def delete_user_device_tokens(self, user_id: UUID) -> None: ...
+
+    async def mask_delivery_fulfilments_pii(
+        self,
+        customer_id: UUID,
+        *,
+        masked_at: datetime,
+    ) -> int: ...
 
 
 class SqlAlchemyCustomerProfileRepository:
@@ -143,3 +172,20 @@ class SqlAlchemyCustomerProfileRepository:
     async def delete_user_device_tokens(self, user_id: UUID) -> None:
         await self._session.execute(_DELETE_DEVICE_TOKENS_SQL, {"user_id": user_id})
         await self._session.flush()
+
+    async def mask_delivery_fulfilments_pii(
+        self,
+        customer_id: UUID,
+        *,
+        masked_at: datetime,
+    ) -> int:
+        masked_ids = list(
+            (
+                await self._session.scalars(
+                    _MASK_DELIVERY_FULFILMENTS_PII_SQL,
+                    {"customer_id": customer_id, "masked_at": masked_at},
+                )
+            ).all()
+        )
+        await self._session.flush()
+        return len(masked_ids)

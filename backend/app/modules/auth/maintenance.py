@@ -33,6 +33,8 @@ async def purge_stale_rate_limit_events(
     window_seconds = max(
         settings.password_reset_rate_limit_window_seconds,
         settings.login_rate_limit_window_seconds,
+        settings.register_rate_limit_window_seconds,
+        settings.password_reset_confirm_rate_limit_window_seconds,
     )
     limiter = PostgresSlidingWindowRateLimiter(
         uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),

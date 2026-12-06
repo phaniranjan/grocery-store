@@ -649,4 +649,66 @@ describe("BFF auth handlers", () => {
     expect(resNet.status).toBe(503);
     expect(resNet.headers.get("Set-Cookie")).toBeNull();
   });
+
+  it("forwards X-Forwarded-For and X-Real-IP headers on login so proxy rate limits isolate callers", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: "jwt-access-fwd",
+            refresh_token: "opaque-refresh-fwd",
+            token_type: "bearer",
+            expires_in: 900,
+            user: {
+              id: "11111111-1111-1111-1111-111111111111",
+              email: "manager@grocerystore.ie",
+              role: "STORE_MANAGER",
+              is_active: true,
+              email_verified_at: null,
+              created_at: "2026-12-03T10:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "manager@grocerystore.ie",
+            role: "STORE_MANAGER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const req = new Request("http://localhost:3000/api/auth/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://localhost:3000",
+        Host: "localhost:3000",
+        "X-Forwarded-For": "203.0.113.55",
+        "X-Real-IP": "203.0.113.55",
+      },
+      body: JSON.stringify({ email: "manager@grocerystore.ie", password: "StrongPassword123!" }),
+    });
+
+    const resp = await handleAdminLoginPost(req, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+    });
+    expect(resp.status).toBe(200);
+    const loginRequestArg = fetchMock.mock.calls[0]?.[0];
+    expect(loginRequestArg).toBeInstanceOf(Request);
+    const forwardedHeaders = (loginRequestArg as Request).headers;
+    expect(forwardedHeaders.get("X-Forwarded-For")).toBe("203.0.113.55");
+    expect(forwardedHeaders.get("X-Real-IP")).toBe("203.0.113.55");
+  });
 });

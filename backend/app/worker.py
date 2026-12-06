@@ -6,12 +6,15 @@ import os
 import signal
 import socket
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
 
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.uow import SqlAlchemyUnitOfWork
+from app.modules.auth.maintenance import purge_stale_rate_limit_events
 from app.modules.checkout.dependencies import (
     build_payment_gateway,
     build_reconciliation_gateway,
@@ -19,6 +22,7 @@ from app.modules.checkout.dependencies import (
 from app.modules.notifications.dispatchers import (
     EmailDispatcher,
     FcmPushDispatcher,
+    GoogleServiceAccountTokenProvider,
     LoggingEmailDispatcher,
     LoggingPushDispatcher,
     PushDispatcher,
@@ -61,8 +65,22 @@ def build_email_dispatcher(settings: Settings) -> EmailDispatcher:
 def build_push_dispatcher(settings: Settings) -> PushDispatcher:
     """Build FCM HTTP v1 dispatcher when enabled, or structured logging fallback."""
     if settings.fcm_enabled:
-        if not settings.fcm_project_id or not settings.fcm_access_token:
-            raise ValueError("FCM_ENABLED=true requires FCM_PROJECT_ID and FCM_ACCESS_TOKEN.")
+        if not settings.fcm_project_id:
+            raise ValueError("FCM_ENABLED=true requires FCM_PROJECT_ID.")
+        if settings.fcm_service_account_json.strip():
+            token_provider = GoogleServiceAccountTokenProvider(settings.fcm_service_account_json)
+            return FcmPushDispatcher(
+                project_id=settings.fcm_project_id,
+                access_token_provider=token_provider.get_token,
+            )
+        if not settings.fcm_access_token:
+            raise ValueError(
+                "FCM_ENABLED=true requires FCM_SERVICE_ACCOUNT_JSON or FCM_ACCESS_TOKEN."
+            )
+        if settings.app_env == "production":
+            raise ValueError(
+                "Production FCM_ENABLED=true requires FCM_SERVICE_ACCOUNT_JSON for token refresh."
+            )
         token = settings.fcm_access_token
         return FcmPushDispatcher(
             project_id=settings.fcm_project_id,
@@ -72,7 +90,7 @@ def build_push_dispatcher(settings: Settings) -> PushDispatcher:
 
 
 class OutboxWorker:
-    """Async worker loop executing outbox polling, 60s lease reaping, and stale sweep."""
+    """Async worker loop executing outbox polling, lease reaping, recovery, and maintenance."""
 
     def __init__(
         self,
@@ -80,15 +98,37 @@ class OutboxWorker:
         processor: OutboxProcessorService,
         settings: Settings,
         worker_id: str | None = None,
+        rate_limit_cleanup_fn: Callable[[], Awaitable[int]] | None = None,
+        heartbeat_path: str | Path | None = None,
     ) -> None:
         self._processor = processor
         self._settings = settings
         self.worker_id = worker_id or build_worker_id()
+        self._rate_limit_cleanup_fn = rate_limit_cleanup_fn
+        raw_heartbeat = (
+            heartbeat_path if heartbeat_path is not None else settings.worker_heartbeat_path
+        )
+        self._heartbeat_path = Path(raw_heartbeat) if str(raw_heartbeat).strip() else None
         self._stop_event = asyncio.Event()
 
     def request_stop(self) -> None:
-        """Signal the worker loop to exit cleanly after the current tick."""
+        """Signal the worker loop to exit cleanly after the current item."""
         self._stop_event.set()
+
+    def _write_heartbeat(self) -> None:
+        if self._heartbeat_path is None:
+            return
+        try:
+            self._heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
+            self._heartbeat_path.write_text(
+                f"{datetime.now(UTC).isoformat()} worker_id={self.worker_id}\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            logger.warning(
+                "outbox.worker.heartbeat_write_failed",
+                extra={"worker_id": self.worker_id, "path": str(self._heartbeat_path)},
+            )
 
     async def run_once(self, *, run_maintenance: bool = True) -> None:
         """Execute one reap/schedule pass (optional) and one outbox batch tick."""
@@ -98,53 +138,110 @@ class OutboxWorker:
                 interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
             )
             await self._processor.schedule_daily_stripe_reconciliation()
+            if self._rate_limit_cleanup_fn is not None:
+                await self._rate_limit_cleanup_fn()
         await self._processor.process_next_batch(
             worker_id=self.worker_id,
             batch_size=self._settings.outbox_batch_size,
             lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
             execution_timeout_seconds=self._settings.outbox_execution_timeout_seconds,
+            stop_event=self._stop_event,
         )
         if run_maintenance:
             await self._processor.get_health_metrics()
+        self._write_heartbeat()
 
     async def run_forever(self) -> None:
-        """Run polling, lease reaping, and periodic recovery loops until stopped."""
+        """Run polling, lease reaping, and periodic recovery loops resiliently until stopped."""
         logger.info("outbox.worker.started", extra={"worker_id": self.worker_id})
         last_reap = 0.0
-        last_schedule = 0.0
-        while not self._stop_event.is_set():
-            now_mono = time.monotonic()
-            if now_mono - last_reap >= self._settings.outbox_reap_interval_seconds:
-                await self._processor.reap_stuck_leases()
-                await self._processor.get_health_metrics()
-                last_reap = now_mono
-            if now_mono - last_schedule >= self._settings.outbox_stale_recovery_interval_seconds:
-                await self._processor.schedule_periodic_stale_payment_recovery(
-                    interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
-                )
-                await self._processor.schedule_daily_stripe_reconciliation()
-                last_schedule = now_mono
+        last_stale_schedule = 0.0
+        last_reconcile_schedule = 0.0
+        last_cleanup = 0.0
+        consecutive_errors = 0
 
-            result = await self._processor.process_next_batch(
-                worker_id=self.worker_id,
-                batch_size=self._settings.outbox_batch_size,
-                lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
-                execution_timeout_seconds=self._settings.outbox_execution_timeout_seconds,
-            )
-            if result.claimed >= self._settings.outbox_batch_size:
-                continue
+        while not self._stop_event.is_set():
+            try:
+                now_mono = time.monotonic()
+                if (
+                    last_reap == 0.0
+                    or now_mono - last_reap >= self._settings.outbox_reap_interval_seconds
+                ):
+                    await self._processor.reap_stuck_leases()
+                    await self._processor.get_health_metrics()
+                    last_reap = now_mono
+
+                if (
+                    last_stale_schedule == 0.0
+                    or now_mono - last_stale_schedule
+                    >= self._settings.outbox_stale_recovery_interval_seconds
+                ):
+                    await self._processor.schedule_periodic_stale_payment_recovery(
+                        interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
+                    )
+                    last_stale_schedule = now_mono
+
+                if (
+                    last_reconcile_schedule == 0.0
+                    or now_mono - last_reconcile_schedule
+                    >= self._settings.outbox_reconcile_interval_seconds
+                ):
+                    await self._processor.schedule_daily_stripe_reconciliation()
+                    last_reconcile_schedule = now_mono
+
+                if self._rate_limit_cleanup_fn is not None and (
+                    last_cleanup == 0.0
+                    or now_mono - last_cleanup >= self._settings.outbox_maintenance_interval_seconds
+                ):
+                    deleted_events = await self._rate_limit_cleanup_fn()
+                    logger.info(
+                        "auth.rate_limit.maintenance_completed",
+                        extra={"worker_id": self.worker_id, "deleted_count": deleted_events},
+                    )
+                    last_cleanup = now_mono
+
+                result = await self._processor.process_next_batch(
+                    worker_id=self.worker_id,
+                    batch_size=self._settings.outbox_batch_size,
+                    lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
+                    execution_timeout_seconds=self._settings.outbox_execution_timeout_seconds,
+                    stop_event=self._stop_event,
+                )
+                consecutive_errors = 0
+                self._write_heartbeat()
+                if (
+                    not self._stop_event.is_set()
+                    and result.claimed >= self._settings.outbox_batch_size
+                ):
+                    continue
+
+                wait_seconds = self._settings.outbox_poll_interval_seconds
+            except Exception as exc:
+                consecutive_errors += 1
+                wait_seconds = min(
+                    60.0,
+                    max(1.0, self._settings.outbox_poll_interval_seconds)
+                    * (2 ** min(consecutive_errors - 1, 5)),
+                )
+                logger.exception(
+                    "outbox.worker.loop_error",
+                    extra={
+                        "worker_id": self.worker_id,
+                        "consecutive_errors": consecutive_errors,
+                        "retry_backoff_seconds": wait_seconds,
+                        "error_type": type(exc).__name__,
+                    },
+                )
 
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self._settings.outbox_poll_interval_seconds,
-                )
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_seconds)
         logger.info("outbox.worker.stopped", extra={"worker_id": self.worker_id})
 
 
 async def run_worker_main(*, once: bool = False, settings: Settings | None = None) -> None:
     """Bootstrap database engine, processor, and run worker loop."""
     resolved = settings or get_settings()
+    resolved.validate_production_integrations()
     configure_logging(resolved.log_level)
     engine = create_db_engine(resolved)
     session_factory = create_session_factory(engine)
@@ -168,7 +265,14 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
         stale_payment_recovery_fn=payment_lifecycle.recover_stale_payments,
         stripe_reconciliation_fn=reconciliation_service.reconcile_from_outbox_payload,
     )
-    worker = OutboxWorker(processor=processor, settings=resolved)
+    worker = OutboxWorker(
+        processor=processor,
+        settings=resolved,
+        rate_limit_cleanup_fn=lambda: purge_stale_rate_limit_events(
+            session_factory=session_factory,
+            settings=resolved,
+        ),
+    )
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
@@ -888,3 +889,116 @@ async def test_outbox_mixed_crashes_and_retries_never_double_count_attempts() ->
     assert res4.sent == 1
     assert job.attempts == 4
     assert job.status == OutboxJobStatus.SENT.value
+
+
+@pytest.mark.unit
+async def test_outbox_worker_run_forever_recovers_from_transient_error_and_stops_cleanly(
+    tmp_path: Path,
+) -> None:
+    from app.worker import OutboxWorker
+
+    now = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    state = _NotificationsMemoryState(now)
+    processor = OutboxProcessorService(
+        uow_factory=lambda: _MemoryUoW(state),
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(state),
+        device_repo_factory=lambda _s: _MemoryDeviceTokenRepo(state),
+        email_dispatcher=_SpyEmailDispatcher(),
+        push_dispatcher=_SpyPushDispatcher(),
+        outbox_encryption_key="dev-insecure-outbox-key-change-in-production-32",
+        now_fn=lambda: state.now,
+    )
+    calls = 0
+    recovered_event = asyncio.Event()
+    heartbeat_file = tmp_path / "worker.heartbeat"
+
+    async def flaky_reap(*, limit: int = 100) -> OutboxReapResult:
+        nonlocal calls
+        _ = limit
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("Transient PostgreSQL outage")
+        recovered_event.set()
+        return OutboxReapResult()
+
+    processor.reap_stuck_leases = flaky_reap  # type: ignore[method-assign]
+
+    settings = Settings(
+        app_env="test",
+        outbox_poll_interval_seconds=0.05,
+        outbox_reap_interval_seconds=0.01,
+        outbox_stale_recovery_interval_seconds=1,
+        outbox_reconcile_interval_seconds=86400,
+    )
+    worker = OutboxWorker(
+        processor=processor,
+        settings=settings,
+        worker_id="w-resilient",
+        heartbeat_path=heartbeat_file,
+    )
+
+    async def stop_after_recovery() -> None:
+        await asyncio.wait_for(recovered_event.wait(), timeout=5.0)
+        worker.request_stop()
+
+    await asyncio.gather(worker.run_forever(), stop_after_recovery())
+    assert calls >= 2
+    assert heartbeat_file.is_file()
+    assert "worker_id=w-resilient" in heartbeat_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+async def test_google_service_account_token_provider_caches_and_refreshes_oauth_token() -> None:
+    from app.modules.notifications.dispatchers import GoogleServiceAccountTokenProvider
+    from app.worker import build_push_dispatcher
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    sa_json = json.dumps(
+        {
+            "client_email": "fcm-worker@grocery-test.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    )
+
+    issued_tokens = ["oauth-tok-1", "oauth-tok-2"]
+    clock_now = [1_000_000.0]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://oauth2.googleapis.com/token"
+        tok = issued_tokens.pop(0)
+        return httpx.Response(200, json={"access_token": tok, "expires_in": 3600})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = GoogleServiceAccountTokenProvider(
+            sa_json,
+            http_client=client,
+            clock=lambda: clock_now[0],
+        )
+        assert await provider.get_token() == "oauth-tok-1"
+        # Cached within refresh margin
+        clock_now[0] += 100.0
+        assert await provider.get_token() == "oauth-tok-1"
+        # Within 300s of 3600s expiry triggers refresh
+        clock_now[0] += 3250.0
+        assert await provider.get_token() == "oauth-tok-2"
+
+    prod_static_settings = Settings(
+        app_env="production",
+        app_debug=False,
+        database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        jwt_secret_key="prod-only-cryptographically-random-secret-key-64bytes",
+        outbox_encryption_key="prod-only-outbox-encryption-secret-key-64bytes",
+        fcm_enabled=True,
+        fcm_project_id="grocery-prod",
+        fcm_access_token="static-1h-token",
+    )
+    with pytest.raises(ValueError, match="FCM_SERVICE_ACCOUNT_JSON"):
+        build_push_dispatcher(prod_static_settings)

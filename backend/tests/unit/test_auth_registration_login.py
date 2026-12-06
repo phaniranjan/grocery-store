@@ -191,6 +191,10 @@ class FakeCustomerProfileRepository:
     async def delete_user_device_tokens(self, user_id: UUID) -> None:
         _ = user_id
 
+    async def mask_delivery_fulfilments_pii(self, customer_id: UUID, *, masked_at: datetime) -> int:
+        _ = (customer_id, masked_at)
+        return 0
+
 
 def _build_service(
     store: InMemoryAuthStore,
