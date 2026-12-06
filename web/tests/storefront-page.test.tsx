@@ -14,10 +14,12 @@ vi.mock("next/navigation", () => ({
 
 import StorefrontHomePage from "@/app/(storefront)/page";
 import { CategoryImageFrame } from "@/components/storefront/category-image-frame";
+import { HeroImageFrame } from "@/components/storefront/hero-image-frame";
 import type { CategoryTreeNode, StorefrontProductListResponse } from "@/lib/catalogue/types";
 
 const DAIRY_CAT_ID = "11111111-1111-4111-8111-111111111101";
 const PRODUCE_CAT_ID = "11111111-1111-4111-8111-111111111102";
+const DRINKS_CAT_ID = "11111111-1111-4111-8111-111111111103";
 
 const SAMPLE_CATEGORIES: CategoryTreeNode[] = [
   {
@@ -37,6 +39,17 @@ const SAMPLE_CATEGORIES: CategoryTreeNode[] = [
     slug: "fresh-produce",
     parent_id: null,
     sort_order: 2,
+    image_url: null,
+    is_active: true,
+    created_at: "2026-01-10T10:00:00Z",
+    children: [],
+  },
+  {
+    id: DRINKS_CAT_ID,
+    name: "Drinks & Re-turn",
+    slug: "drinks-return",
+    parent_id: null,
+    sort_order: 3,
     image_url: null,
     is_active: true,
     created_at: "2026-01-10T10:00:00Z",
@@ -91,7 +104,7 @@ describe("StorefrontHomePage", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders Daily Aisles photography, department links, Live Catalogue badge, and featured groceries", async () => {
+  it("renders dominant hero photography, Shop Now CTA, Daily Aisles, Featured groceries, seasonal editorial band, and fulfilment links", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((input: RequestInfo | URL) => {
@@ -116,20 +129,33 @@ describe("StorefrontHomePage", () => {
     const element = await StorefrontHomePage();
     render(element);
 
+    // Dominant hero banner image + CTA
+    const heroImg = screen.getByRole("img", {
+      name: /abundant fresh produce, artisan sourdough loaf, and orchard fruit/i,
+    });
+    expect(heroImg).toHaveAttribute(
+      "src",
+      expect.stringContaining("storefront-hero.webp"),
+    );
+    expect(heroImg).toHaveAttribute("fetchpriority", "high");
+    expect(heroImg).toHaveClass("object-cover");
+
     expect(
       screen.getByRole("heading", { name: /fresh groceries, delivered to your door\./i }),
     ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /shop now/i })).toHaveAttribute(
+      "href",
+      "/catalogue",
+    );
+
+    // Daily Aisles preserved + dynamic category pills
     expect(screen.getByText("Daily Aisles")).toBeInTheDocument();
     expect(screen.getByText("Live Catalogue")).toBeInTheDocument();
 
     const vegImg = screen.getByRole("img", {
       name: /selection of fresh seasonal vegetables and produce/i,
     });
-    expect(vegImg).toHaveAttribute(
-      "src",
-      expect.stringContaining("fresh-vegetables.webp"),
-    );
-    expect(vegImg).toHaveClass("object-cover");
+    expect(vegImg).toHaveAttribute("src", expect.stringContaining("fresh-vegetables.webp"));
     expect(vegImg.closest("a")).toHaveAttribute(
       "href",
       `/catalogue?category_id=${PRODUCE_CAT_ID}`,
@@ -138,16 +164,18 @@ describe("StorefrontHomePage", () => {
     const dairyImg = screen.getByRole("img", {
       name: /irish milk, free-range eggs, cheese, and dairy essentials/i,
     });
-    expect(dairyImg).toHaveAttribute(
-      "src",
-      expect.stringContaining("dairy-essentials.webp"),
-    );
-    expect(dairyImg).toHaveClass("object-cover");
+    expect(dairyImg).toHaveAttribute("src", expect.stringContaining("dairy-essentials.webp"));
     expect(dairyImg.closest("a")).toHaveAttribute(
       "href",
       `/catalogue?category_id=${DAIRY_CAT_ID}`,
     );
 
+    expect(screen.getByRole("link", { name: "Drinks & Re-turn" })).toHaveAttribute(
+      "href",
+      `/catalogue?category_id=${DRINKS_CAT_ID}`,
+    );
+
+    // Featured groceries live products
     expect(
       screen.getByRole("heading", { name: /featured groceries/i }),
     ).toBeInTheDocument();
@@ -155,12 +183,29 @@ describe("StorefrontHomePage", () => {
       screen.getByRole("link", { name: "Organic Irish Whole Milk 2L" }),
     ).toHaveAttribute("href", "/products/33333333-3333-4333-8333-333333333333");
     expect(screen.getByText("€2.49")).toBeInTheDocument();
-    expect(
-      screen.getByRole("link", { name: /view all groceries/i }),
-    ).toHaveAttribute("href", "/catalogue");
+
+    // Seasonal harvest & transparent EUR VAT/DRS editorial section (no fabricated deals)
+    const seasonalImg = screen.getByRole("img", {
+      name: /seasonal market harvest produce crate/i,
+    });
+    expect(seasonalImg).toHaveAttribute(
+      "src",
+      expect.stringContaining("seasonal-harvest.webp"),
+    );
+    expect(screen.getByText(/transparent vat & re-turn deposits/i)).toBeInTheDocument();
+
+    // Delivery & collection fulfilment section links to valid routes
+    expect(screen.getByRole("link", { name: /manage saved addresses/i })).toHaveAttribute(
+      "href",
+      "/account",
+    );
+    expect(screen.getByRole("link", { name: /track orders/i })).toHaveAttribute(
+      "href",
+      "/orders",
+    );
   });
 
-  it("degrades gracefully when backend is unavailable without static prices and falls back on image error", async () => {
+  it("degrades gracefully when backend is offline and falls back cleanly on hero or category image error", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
 
     const element = await StorefrontHomePage();
@@ -179,14 +224,23 @@ describe("StorefrontHomePage", () => {
       screen.getByRole("link", { name: /browse full catalogue/i }),
     ).toHaveAttribute("href", "/catalogue");
 
-    render(
+    const { unmount } = render(
       <CategoryImageFrame
         src="/images/categories/fresh-vegetables.webp"
         alt="Fresh seasonal vegetables"
       />,
     );
-    const isolatedImg = screen.getByRole("img", { name: "Fresh seasonal vegetables" });
-    fireEvent.error(isolatedImg);
+    fireEvent.error(screen.getByRole("img", { name: "Fresh seasonal vegetables" }));
     expect(screen.getByTestId("category-image-fallback")).toBeInTheDocument();
+    unmount();
+
+    render(
+      <HeroImageFrame
+        src="/images/hero/storefront-hero.webp"
+        alt="Hero market produce table"
+      />,
+    );
+    fireEvent.error(screen.getByRole("img", { name: "Hero market produce table" }));
+    expect(screen.getByTestId("hero-image-fallback")).toBeInTheDocument();
   });
 });
