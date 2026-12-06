@@ -267,4 +267,32 @@ describe("customer profile and address BFF handlers", () => {
     expect(text).not.toContain("fresh-at");
     expect(text).not.toContain("fresh-rt");
   });
+
+  it("normalizes Irish phone numbers and rejects malformed phones on profile patch", async () => {
+    const badPhone = await handleCustomerProfilePatch(
+      new Request("http://localhost:3000/api/customer/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" },
+        body: JSON.stringify({ phone: "abcde" }),
+      }),
+      validCookie,
+      { isProduction: false, nowMs: nowSec * 1000 },
+    );
+    expect(badPhone.status).toBe(422);
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(makeJsonResponse(SAMPLE_PROFILE));
+    const okPatch = await handleCustomerProfilePatch(
+      new Request("http://localhost:3000/api/customer/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" },
+        body: JSON.stringify({ phone: "087 123 4567" }),
+      }),
+      validCookie,
+      { apiBaseUrl: "http://api.test", fetch: fetchMock, isProduction: false, nowMs: nowSec * 1000 },
+    );
+    expect(okPatch.status).toBe(200);
+    const forwardedReq = fetchMock.mock.calls[0]?.[0] as Request;
+    const forwardedBody = (await forwardedReq.clone().json()) as { phone: string };
+    expect(forwardedBody.phone).toBe("+353871234567");
+  });
 });

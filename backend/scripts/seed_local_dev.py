@@ -4,7 +4,7 @@ import argparse
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -27,7 +27,7 @@ from app.modules.pricing_vat.models import (
     VatRoundingMode,
 )
 from app.modules.promotions.models import DiscountType, PromotionModel
-from app.modules.slots.calculator import compute_slot_window_utc
+from app.modules.slots.calculator import STORE_TIMEZONE, compute_slot_window_utc
 from app.modules.slots.models import FulfilmentSlotModel, FulfilmentType
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -296,6 +296,15 @@ async def _upsert_product_and_inventory(
     await session.execute(inv_stmt)
 
 
+def compute_rolling_slot_dates(now: datetime, *, days: int = 7) -> list[date]:
+    """Return `days` consecutive calendar dates starting with today in Europe/Dublin."""
+    if days <= 0:
+        return []
+    utc_now = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    dublin_today = utc_now.astimezone(STORE_TIMEZONE).date()
+    return [dublin_today + timedelta(days=offset) for offset in range(days)]
+
+
 async def seed_local_database(
     settings: Settings,
     *,
@@ -513,11 +522,10 @@ async def seed_local_database(
                 )
                 await session.execute(promo_stmt)
 
-            # 5. Rolling Delivery and Collection slots for next 3 days
-            today_dublin = now.date()
+            # 5. Rolling Delivery and Collection slots for today + next 6 days (Europe/Dublin)
+            slot_dates = compute_rolling_slot_dates(now)
             slot_count = 0
-            for day_offset in range(1, 4):
-                slot_day = today_dublin + timedelta(days=day_offset)
+            for slot_day in slot_dates:
                 for hour_start, hour_end in ((9, 11), (14, 16), (18, 20)):
                     for slot_type in (FulfilmentType.DELIVERY, FulfilmentType.COLLECTION):
                         starts_utc, ends_utc, cutoff_utc = compute_slot_window_utc(

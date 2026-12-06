@@ -13,6 +13,8 @@ export interface AddressFormProps {
   onCancel?: () => void;
 }
 
+const IRISH_EIRCODE_REGEX = /^(?:[AC-FHKNPRTV-Y][0-9]{2}|D6W)\s?[0-9AC-FHKNPRTV-Y]{4}$/i;
+
 export function AddressForm({
   idPrefix = "addr",
   submitLabel = "Add Address",
@@ -54,6 +56,10 @@ export function AddressForm({
       setFormError("Label, address line 1, city, county, and Eircode are required.");
       return;
     }
+    if (!IRISH_EIRCODE_REGEX.test(payload.eircode)) {
+      setFormError("Invalid Irish Eircode format (expected e.g. 'D02 X285').");
+      return;
+    }
 
     const result = await onSubmitAddress(payload);
     if (!result.ok) {
@@ -84,7 +90,7 @@ export function AddressForm({
             id={`${idPrefix}-label`}
             type="text"
             required
-            maxLength={50}
+            maxLength={64}
             value={label}
             onChange={(event) => setLabel(event.target.value)}
             placeholder="Home or Office"
@@ -124,7 +130,7 @@ export function AddressForm({
           id={`${idPrefix}-line1`}
           type="text"
           required
-          maxLength={255}
+          maxLength={200}
           autoComplete="address-line1"
           value={line1}
           onChange={(event) => setLine1(event.target.value)}
@@ -143,7 +149,7 @@ export function AddressForm({
         <input
           id={`${idPrefix}-line2`}
           type="text"
-          maxLength={255}
+          maxLength={200}
           autoComplete="address-line2"
           value={line2}
           onChange={(event) => setLine2(event.target.value)}
@@ -184,7 +190,7 @@ export function AddressForm({
             id={`${idPrefix}-county`}
             type="text"
             required
-            maxLength={100}
+            maxLength={64}
             autoComplete="address-level1"
             value={county}
             onChange={(event) => setCounty(event.target.value)}
@@ -204,7 +210,7 @@ export function AddressForm({
         <input
           id={`${idPrefix}-notes`}
           type="text"
-          maxLength={255}
+          maxLength={500}
           value={deliveryNotes}
           onChange={(event) => setDeliveryNotes(event.target.value)}
           placeholder="Gate code, safe place, or doorbell note"

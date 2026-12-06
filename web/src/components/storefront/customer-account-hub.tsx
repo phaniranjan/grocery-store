@@ -2,12 +2,13 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AddressForm } from "@/components/storefront/address-form";
 import type { StorefrontCartContextValue } from "@/components/storefront/cart-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { normalizeAndValidatePhone } from "@/lib/customers/phone";
 import type {
   CreateCustomerAddressRequest,
   CustomerAddressResponse,
@@ -62,6 +63,9 @@ export function CustomerAccountHub({
     setMarketingOptIn(profile.marketing_opt_in);
   }, []);
 
+  const markSessionExpiredRef = useRef(cartCtx.markSessionExpired);
+  markSessionExpiredRef.current = cartCtx.markSessionExpired;
+
   const loadAccountData = useCallback(async () => {
     setAddressesLoading(true);
     setAddressError(null);
@@ -72,7 +76,7 @@ export function CustomerAccountHub({
       ]);
 
       if (profileResp.status === 401 || addressesResp.status === 401) {
-        await cartCtx.markSessionExpired();
+        await markSessionExpiredRef.current();
         return;
       }
 
@@ -93,7 +97,7 @@ export function CustomerAccountHub({
     } finally {
       setAddressesLoading(false);
     }
-  }, [applyProfileFields, cartCtx]);
+  }, [applyProfileFields]);
 
   useEffect(() => {
     void loadAccountData();
@@ -103,6 +107,13 @@ export function CustomerAccountHub({
     event.preventDefault();
     setProfileNotice(null);
     setProfileError(null);
+
+    const phoneCheck = normalizeAndValidatePhone(phone);
+    if (!phoneCheck.ok) {
+      setProfileError(phoneCheck.message);
+      return;
+    }
+
     setIsSavingProfile(true);
     try {
       const resp = await fetch("/api/customer/profile", {
@@ -111,7 +122,7 @@ export function CustomerAccountHub({
         body: JSON.stringify({
           first_name: firstName.trim(),
           last_name: lastName.trim(),
-          phone: phone.trim(),
+          phone: phoneCheck.normalized,
           default_substitution_pref: defaultSubPref,
           marketing_opt_in: marketingOptIn,
         }),
@@ -367,6 +378,7 @@ export function CustomerAccountHub({
                 id="account-phone"
                 type="tel"
                 required
+                maxLength={32}
                 value={phone}
                 onChange={(event) => {
                   setPhone(event.target.value);
@@ -374,6 +386,9 @@ export function CustomerAccountHub({
                 }}
                 className="mt-1 h-10 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
               />
+              <p className="mt-1 text-[11px] text-stone-500">
+                Irish (e.g. 087 123 4567 or +353871234567) or international E.164 number.
+              </p>
             </div>
 
             <div>

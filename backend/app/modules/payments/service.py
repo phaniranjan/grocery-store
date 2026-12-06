@@ -1193,6 +1193,47 @@ class PaymentLifecycleService:
             previous_sim_status = existing_sim.status if existing_sim is not None else None
 
             if order.status == OrderStatus.PENDING_PAYMENT.value:
+                if outcome == "succeeded":
+                    reservations = await repo.get_stock_reservations_for_order(
+                        order.id, for_update=True
+                    )
+                    active_reservations = [
+                        r for r in reservations if r.status == StockReservationStatus.ACTIVE.value
+                    ]
+                    if not reservations or not active_reservations:
+                        await uow.rollback()
+                        raise ConflictError(
+                            "Order stock reservations are no longer active.",
+                            code="RESERVATION_NOT_ACTIVE",
+                        )
+                    if any(now >= r.expires_at for r in active_reservations):
+                        await self._gateway.simulate_payment_outcome(
+                            payment_intent_id=pi_id,
+                            order_id=order.id,
+                            amount_cents=to_stripe_cents(order.total_amount),
+                            currency=payment.currency,
+                            outcome="canceled",
+                            repo=repo,
+                        )
+                        await release_pending_order_holds(
+                            repo,
+                            order_id=order.id,
+                            now=now,
+                            target_reservation_status=StockReservationStatus.EXPIRED,
+                            target_payment_status=PaymentStatus.CANCELLED,
+                            payment_intent_id=pi_id,
+                            history_reason=(
+                                "Reservation expired before simulated payment confirmation; "
+                                "holds released."
+                            ),
+                            audit_action="ORDER_LOCAL_SIMULATION_EXPIRED",
+                        )
+                        await uow.commit()
+                        raise ConflictError(
+                            "Order reservation expired before payment completed; "
+                            "stock and slot holds have been released.",
+                            code="RESERVATION_EXPIRED",
+                        )
                 should_sync = True
             elif (
                 order.status == OrderStatus.CONFIRMED.value

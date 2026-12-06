@@ -139,6 +139,7 @@ describe("typed OpenAPI client foundation", () => {
       status: 422,
       code: "VALIDATION_ERROR",
       requestId: "req-val-422",
+      message: expect.stringContaining("value is not a valid email address"),
     });
   });
 

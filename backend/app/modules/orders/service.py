@@ -82,6 +82,12 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 @dataclass(frozen=True, slots=True)
 class _PendingRefundTask:
     refund_id: UUID
@@ -189,7 +195,7 @@ class OrdersService:
                     "Order fulfilment slot record is missing; cannot verify cancellation cutoff.",
                     code="FULFILMENT_SLOT_MISSING",
                 )
-            if now >= slot.cutoff_at:
+            if _ensure_utc(now) >= _ensure_utc(slot.cutoff_at):
                 raise ConflictError(
                     "Cancellation cutoff time has passed for this fulfilment slot.",
                     code="CANCELLATION_CUTOFF_PASSED",
@@ -801,16 +807,21 @@ class OrdersService:
         if slot is not None and slot.reserved_count > 0:
             slot.reserved_count -= 1
 
+        order_items = await repo.list_order_items(order.id)
+        item_product_ids = sorted({item.product_id for item in order_items})
+        inventories = await repo.lock_inventory_items_ordered(item_product_ids)
         reservations = await repo.get_stock_reservations_for_order(order.id, for_update=True)
-        product_ids = sorted(
+        missing_inv_ids = sorted(
             {
                 r.product_id
                 for r in reservations
                 if r.status
                 in (StockReservationStatus.COMMITTED.value, StockReservationStatus.ACTIVE.value)
+                and r.product_id not in inventories
             }
         )
-        inventories = await repo.lock_inventory_items_ordered(product_ids)
+        if missing_inv_ids:
+            inventories.update(await repo.lock_inventory_items_ordered(missing_inv_ids))
         movements: list[InventoryMovementModel] = []
         for res in reservations:
             qty = res.qty.quantize(_QTY_SCALE)

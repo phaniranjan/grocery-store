@@ -129,3 +129,17 @@ async def test_upsert_product_preserves_custom_image_and_backfills_null(
         assert "description =" not in product_sql
     else:
         assert "description =" in product_sql
+
+
+@pytest.mark.unit
+def test_compute_rolling_slot_dates_uses_dublin_today_and_seven_day_window() -> None:
+    from datetime import date
+
+    from scripts.seed_local_dev import compute_rolling_slot_dates
+
+    # 2026-07-10 23:30 UTC is 2026-07-11 00:30 IST (Europe/Dublin)
+    utc_late_night = datetime(2026, 7, 10, 23, 30, tzinfo=UTC)
+    dates = compute_rolling_slot_dates(utc_late_night)
+    assert len(dates) == 7
+    assert dates[0] == date(2026, 7, 11)
+    assert dates[-1] == date(2026, 7, 17)

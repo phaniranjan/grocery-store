@@ -106,8 +106,10 @@ export function readGuestCartEntries(): GuestCartEntry[] {
         typeof rec.quantity === "string" &&
         parseMilliQty(rec.quantity) !== null
       ) {
-        const pref: SubstitutionPreference =
-          rec.substitution_pref === "REFUND" ? "REFUND" : "ALLOW_SIMILAR";
+        const pref: SubstitutionPreference | null =
+          rec.substitution_pref === "REFUND" || rec.substitution_pref === "ALLOW_SIMILAR"
+            ? rec.substitution_pref
+            : null;
         entries.push({
           product_id: rec.product_id,
           quantity: formatMilliQty(parseMilliQty(rec.quantity)!),
@@ -241,7 +243,7 @@ export function hydrateGuestCartFromProducts(
       pricing_unit: product.pricing_unit,
       unit_display_label: product.unit_display_label,
       quantity: formatMilliQty(qtyMilli),
-      substitution_pref: entry.substitution_pref,
+      substitution_pref: entry.substitution_pref ?? "ALLOW_SIMILAR",
       is_active: product.is_active,
       available_qty: product.available_qty,
       in_stock: inStock,

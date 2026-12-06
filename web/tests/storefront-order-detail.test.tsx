@@ -874,4 +874,74 @@ describe("OrderDetailWorkspace", () => {
     });
     expect(screen.getByRole("button", { name: /verify payment status/i })).toBeTruthy();
   });
+
+  it("allows retrying a transient /payment-session error via Retry Payment Session button", async () => {
+    const pendingOrder = makeOrderDetail({
+      status: "PENDING_PAYMENT",
+      payment: {
+        id: "77771111-1111-4111-8111-111111111111",
+        stripe_payment_intent_id: "pi_retry_transient",
+        status: "REQUIRES_PAYMENT",
+        amount_authorized: "24.60",
+        amount_captured: "0.00",
+        amount_refunded: "0.00",
+        currency: "EUR",
+        refunds: [],
+      },
+    });
+    const stripeConfig: CheckoutPaymentConfigResponse = {
+      payment_mode: "STRIPE",
+      local_simulation_enabled: false,
+      stripe_publishable_key: "pk_test_123",
+    };
+
+    let sessionCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/customer/auth/me") {
+        return Response.json(AUTHENTICATED_SESSION, { status: 200 });
+      }
+      if (url === "/api/cart") {
+        return Response.json({ items: [], subtotal_incl_vat: "0.00", total_incl_vat: "0.00" }, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return Response.json(pendingOrder, { status: 200 });
+      }
+      if (url === "/api/checkout/config") {
+        return Response.json(stripeConfig, { status: 200 });
+      }
+      if (url === `/api/orders/${ORDER_ID}/payment-session`) {
+        sessionCalls += 1;
+        if (sessionCalls === 1) {
+          return Response.json(
+            { error: { code: "BACKEND_UNAVAILABLE", message: "Temporary Stripe gateway timeout." } },
+            { status: 503 },
+          );
+        }
+        return Response.json(
+          {
+            order_id: ORDER_ID,
+            payment_intent_id: "pi_retry_transient",
+            client_secret: "pi_retry_transient_secret_ok",
+            stripe_status: "requires_payment_method",
+          },
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOrderDetail();
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("Temporary Stripe gateway timeout.");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /retry payment session/i }));
+    await waitFor(() => {
+      expect(sessionCalls).toBe(2);
+      expect(screen.queryByText("Temporary Stripe gateway timeout.")).not.toBeInTheDocument();
+    });
+  });
 });

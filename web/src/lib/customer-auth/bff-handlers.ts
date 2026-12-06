@@ -17,14 +17,22 @@ import {
   type StoredSession,
 } from "@/lib/auth/session";
 import type { CustomerProfileResponse, SubstitutionPreference } from "@/lib/cart/types";
+import { normalizeAndValidatePhone } from "@/lib/customers/phone";
 import { getServerApiBaseUrl } from "@/lib/env";
 
-function jsonError(status: number, code: string, message: string, headers?: HeadersInit): Response {
+function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  headers?: HeadersInit,
+  details?: Record<string, unknown> | unknown[] | null,
+): Response {
   return Response.json(
     {
       error: {
         code,
         message,
+        ...(details !== undefined && details !== null ? { details } : {}),
       },
     },
     { status, headers },
@@ -361,6 +369,9 @@ export async function handleCustomerLoginPost(
   } catch (error) {
     if (error instanceof ApiClientError) {
       if (error.status === 401) {
+        if (error.code === "INACTIVE_ACCOUNT") {
+          return jsonError(401, error.code, error.message);
+        }
         return jsonError(401, error.code, "Invalid email or password.");
       }
       if (error.status === 429) {
@@ -377,7 +388,7 @@ export async function handleCustomerLoginPost(
           "Authentication service is temporarily unavailable.",
         );
       }
-      return jsonError(error.status, error.code, error.message);
+      return jsonError(error.status, error.code, error.message, undefined, error.details);
     }
     return jsonError(
       503,
@@ -412,8 +423,15 @@ export async function handleCustomerRegisterPost(
   const firstName = typeof record.first_name === "string" ? record.first_name.trim() : "";
   const lastName = typeof record.last_name === "string" ? record.last_name.trim() : "";
   const phone = typeof record.phone === "string" ? record.phone.trim() : "";
-  const subPref: SubstitutionPreference =
-    record.default_substitution_pref === "REFUND" ? "REFUND" : "ALLOW_SIMILAR";
+  const rawSubPref = record.default_substitution_pref;
+  if (
+    rawSubPref !== undefined &&
+    rawSubPref !== "ALLOW_SIMILAR" &&
+    rawSubPref !== "REFUND"
+  ) {
+    return jsonError(422, "INVALID_SUBSTITUTION_PREF", "Unsupported substitution preference.");
+  }
+  const subPref: SubstitutionPreference = rawSubPref === "REFUND" ? "REFUND" : "ALLOW_SIMILAR";
   const marketingOptIn = record.marketing_opt_in === true;
 
   if (!email || !password || !firstName || !lastName || !phone) {
@@ -422,6 +440,15 @@ export async function handleCustomerRegisterPost(
       "INVALID_REQUEST",
       "Email, password, first name, last name, and phone are required.",
     );
+  }
+
+  if (password.length < 10 || password.length > 128) {
+    return jsonError(422, "VALIDATION_ERROR", "Password must be between 10 and 128 characters.");
+  }
+
+  const phoneCheck = normalizeAndValidatePhone(phone);
+  if (!phoneCheck.ok) {
+    return jsonError(422, "VALIDATION_ERROR", phoneCheck.message);
   }
 
   const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
@@ -444,7 +471,7 @@ export async function handleCustomerRegisterPost(
           password,
           first_name: firstName,
           last_name: lastName,
-          phone,
+          phone: phoneCheck.normalized,
           default_substitution_pref: subPref,
           marketing_opt_in: marketingOptIn,
         },
@@ -496,7 +523,7 @@ export async function handleCustomerRegisterPost(
           "Registration service is temporarily unavailable.",
         );
       }
-      return jsonError(error.status, error.code, error.message);
+      return jsonError(error.status, error.code, error.message, undefined, error.details);
     }
     return jsonError(
       503,
@@ -547,6 +574,7 @@ export async function handleCustomerMeGet(
       );
     } catch (error) {
       if (error instanceof ApiClientError && error.status === 404) {
+        await bestEffortRevoke(client, session.at, session.rt);
         return Response.json(
           { authenticated: false, user: null, profile: null },
           {
