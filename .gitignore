@@ -54,4 +54,5 @@ test-results/
 
 # Local Docker / Data
 postgres_data/
+.local/
 *.log
