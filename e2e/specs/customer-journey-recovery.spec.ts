@@ -81,7 +81,7 @@ async function fillInlineAddressWithInvalidEircodeCheck(page: import("@playwrigh
   await expect(
     page
       .getByRole("alert")
-      .filter({ hasText: "Enter a valid Irish Eircode (e.g. D02 X285)." }),
+      .filter({ hasText: "Invalid Irish Eircode format (expected e.g. 'D02 X285')." }),
   ).toBeVisible();
   await fillInlineCheckoutAddress(page);
 }
