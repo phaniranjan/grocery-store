@@ -28,4 +28,21 @@ describe("admin route middleware guard", () => {
     const authedRes = middleware(authedReq);
     expect(authedRes.headers.get("x-middleware-next")).toBe("1");
   });
+
+  it("emits per-request nonced script-src CSP without unsafe-inline across routes", () => {
+    const req1 = new NextRequest("http://localhost:3000/");
+    const req2 = new NextRequest("http://localhost:3000/catalogue");
+
+    const res1 = middleware(req1);
+    const res2 = middleware(req2);
+
+    const csp1 = res1.headers.get("Content-Security-Policy") ?? "";
+    const csp2 = res2.headers.get("Content-Security-Policy") ?? "";
+    expect(csp1).toContain("script-src 'self' 'nonce-");
+    expect(csp1).toContain("'strict-dynamic'");
+    expect(csp1).not.toContain("script-src 'self' 'unsafe-inline'");
+    expect(res1.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(res1.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(csp1).not.toBe(csp2);
+  });
 });

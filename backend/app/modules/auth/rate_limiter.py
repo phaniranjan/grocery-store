@@ -30,10 +30,12 @@ class InMemorySlidingWindowRateLimiter:
         max_requests: int,
         window_seconds: int,
         clock: Callable[[], datetime] = _utc_now,
+        error_message: str = "Too many password reset requests. Try again later.",
     ) -> None:
         self._max_requests = max_requests
         self._window = timedelta(seconds=window_seconds)
         self._clock = clock
+        self._error_message = error_message
         self._buckets: dict[str, deque[datetime]] = defaultdict(deque)
 
     async def check_and_consume(self, keys: Sequence[str]) -> None:
@@ -50,7 +52,7 @@ class InMemorySlidingWindowRateLimiter:
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if len(bucket) >= self._max_requests:
-                raise RateLimitExceededError("Too many password reset requests. Try again later.")
+                raise RateLimitExceededError(self._error_message)
 
         for key in ordered_keys:
             self._buckets[key].append(now)
@@ -83,11 +85,13 @@ class PostgresSlidingWindowRateLimiter:
         max_requests: int,
         window_seconds: int,
         clock: Callable[[], datetime] = _utc_now,
+        error_message: str = "Too many password reset requests. Try again later.",
     ) -> None:
         self._uow_factory = uow_factory
         self._max_requests = max_requests
         self._window = timedelta(seconds=window_seconds)
         self._clock = clock
+        self._error_message = error_message
 
     async def check_and_consume(self, keys: Sequence[str]) -> None:
         """Check and consume quota for all keys inside one serialized PostgreSQL transaction."""
@@ -128,9 +132,7 @@ class PostgresSlidingWindowRateLimiter:
             for key in ordered_keys:
                 if counts_by_key.get(key, 0) >= self._max_requests:
                     await uow.rollback()
-                    raise RateLimitExceededError(
-                        "Too many password reset requests. Try again later."
-                    )
+                    raise RateLimitExceededError(self._error_message)
 
             for key in ordered_keys:
                 session.add(

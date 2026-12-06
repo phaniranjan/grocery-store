@@ -1,4 +1,3 @@
-import ipaddress
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -12,6 +11,7 @@ from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainEr
 from app.core.security import UserRole
 from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel
+from app.modules.audit.models import normalize_ip_for_inet as normalize_ip_for_inet
 from app.modules.audit.repository import AuditLogRepository, SqlAlchemyAuditLogRepository
 from app.modules.catalogue.models import CategoryModel, PricingUnit, ProductModel
 from app.modules.catalogue.repository import CatalogueRepository, SqlAlchemyCatalogueRepository
@@ -46,15 +46,6 @@ def _slugify(value: str, *, max_length: int) -> str:
             code="INVALID_SLUG",
         )
     return slug
-
-
-def _normalize_ip_for_inet(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        return str(ipaddress.ip_address(value.strip()))
-    except ValueError:
-        return None
 
 
 def _to_product_response(
@@ -97,7 +88,6 @@ def _to_product_response(
     )
 
 
-normalize_ip_for_inet = _normalize_ip_for_inet
 build_product_response = _to_product_response
 
 
@@ -216,7 +206,7 @@ class CatalogueService:
                         "sort_order": created.sort_order,
                         "is_active": created.is_active,
                     },
-                    ip_address=_normalize_ip_for_inet(ip_address),
+                    ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
                     created_at=now,
                 )
@@ -309,7 +299,7 @@ class CatalogueService:
                         "sort_order": category.sort_order,
                         "is_active": category.is_active,
                     },
-                    ip_address=_normalize_ip_for_inet(ip_address),
+                    ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
                     created_at=now,
                 )
@@ -377,7 +367,7 @@ class CatalogueService:
                     entity_id=category_id,
                     before_state=before_state,
                     after_state=None,
-                    ip_address=_normalize_ip_for_inet(ip_address),
+                    ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
                     created_at=now,
                 )
@@ -478,7 +468,7 @@ class CatalogueService:
                         "unit_price_incl_vat": str(created_product.unit_price_incl_vat),
                         "is_active": created_product.is_active,
                     },
-                    ip_address=_normalize_ip_for_inet(ip_address),
+                    ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
                     created_at=now,
                 )
@@ -588,7 +578,7 @@ class CatalogueService:
                         "category_id": str(product.category_id),
                         "is_active": product.is_active,
                     },
-                    ip_address=_normalize_ip_for_inet(ip_address),
+                    ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
                     created_at=now,
                 )

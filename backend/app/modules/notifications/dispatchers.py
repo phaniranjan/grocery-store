@@ -1,13 +1,18 @@
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
+import jwt
 
 from app.core.exceptions import AuthenticationError
 from app.core.security import decrypt_outbox_secret
@@ -358,6 +363,125 @@ class SesEmailDispatcher:
             return await self._http_client.post(url, content=raw_body, headers=headers)
         async with httpx.AsyncClient(timeout=15.0) as client:
             return await client.post(url, content=raw_body, headers=headers)
+
+
+_FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+_DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+_APPROVED_GOOGLE_TOKEN_HOSTS = frozenset({"oauth2.googleapis.com", "accounts.google.com"})
+_APPROVED_GOOGLE_TOKEN_PATHS = frozenset({"/token", "/o/oauth2/token"})
+
+
+def _validate_google_token_uri(raw_token_uri: str) -> str:
+    """Restrict service-account token exchange to approved HTTPS Google OAuth endpoints."""
+    parsed = urlsplit(raw_token_uri.strip())
+    hostname = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or hostname not in _APPROVED_GOOGLE_TOKEN_HOSTS
+        or parsed.path not in _APPROVED_GOOGLE_TOKEN_PATHS
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "FCM service account token_uri must be an approved HTTPS Google OAuth2 endpoint."
+        )
+    return f"https://{hostname}{parsed.path}"
+
+
+class GoogleServiceAccountTokenProvider:
+    """Mint and cache OAuth2 bearer tokens from a Google service-account JSON credential."""
+
+    def __init__(
+        self,
+        service_account_json_or_path: str,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        clock: Callable[[], float] = time.time,
+        refresh_margin_seconds: int = 300,
+    ) -> None:
+        raw_input = service_account_json_or_path.strip()
+        if raw_input.startswith("{"):
+            raw_data = raw_input
+        else:
+            raw_data = Path(raw_input).read_text(encoding="utf-8")
+
+        parsed = json.loads(raw_data)
+        if not isinstance(parsed, dict):
+            raise ValueError("FCM service account payload must be a JSON object.")
+
+        client_email = parsed.get("client_email")
+        private_key = parsed.get("private_key")
+        token_uri = parsed.get("token_uri") or _DEFAULT_GOOGLE_TOKEN_URI
+        if not isinstance(client_email, str) or not client_email.strip():
+            raise ValueError("FCM service account JSON is missing client_email.")
+        if not isinstance(private_key, str) or not private_key.strip():
+            raise ValueError("FCM service account JSON is missing private_key.")
+        if not isinstance(token_uri, str) or not token_uri.strip():
+            raise ValueError("FCM service account JSON has invalid token_uri.")
+
+        self._client_email = client_email.strip()
+        self._private_key = private_key
+        self._token_uri = _validate_google_token_uri(token_uri)
+        self._http_client = http_client
+        self._clock = clock
+        self._refresh_margin_seconds = refresh_margin_seconds
+        self._lock = asyncio.Lock()
+        self._cached_token: str | None = None
+        self._expires_at: float = 0.0
+
+    async def get_token(self) -> str:
+        """Return a valid cached OAuth2 access token, refreshing before expiry."""
+        now = self._clock()
+        if self._cached_token is not None and now < (
+            self._expires_at - self._refresh_margin_seconds
+        ):
+            return self._cached_token
+
+        async with self._lock:
+            now = self._clock()
+            if self._cached_token is not None and now < (
+                self._expires_at - self._refresh_margin_seconds
+            ):
+                return self._cached_token
+
+            issued_at = int(now)
+            assertion = jwt.encode(
+                {
+                    "iss": self._client_email,
+                    "scope": _FCM_SCOPE,
+                    "aud": self._token_uri,
+                    "iat": issued_at,
+                    "exp": issued_at + 3600,
+                },
+                self._private_key,
+                algorithm="RS256",
+            )
+            form_data = {
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            }
+            if self._http_client is not None:
+                response = await self._http_client.post(self._token_uri, data=form_data)
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.post(self._token_uri, data=form_data)
+
+            if not (200 <= response.status_code < 300):
+                raise OutboxDispatchError(
+                    f"Google OAuth2 token exchange failed ({response.status_code})."
+                )
+            token_payload = response.json()
+            access_token = token_payload.get("access_token")
+            expires_in_raw = token_payload.get("expires_in", 3600)
+            if not isinstance(access_token, str) or not access_token.strip():
+                raise OutboxDispatchError("Google OAuth2 response omitted access_token.")
+            expires_in = int(expires_in_raw) if isinstance(expires_in_raw, (int, float)) else 3600
+            self._cached_token = access_token.strip()
+            self._expires_at = self._clock() + max(expires_in, 60)
+            return self._cached_token
 
 
 class FcmPushDispatcher:

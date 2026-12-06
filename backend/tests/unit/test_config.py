@@ -228,3 +228,142 @@ def test_gateway_selection_separates_explicit_local_simulation_from_staging_and_
                 idempotency_key="pi_create_1",
             )
         )
+
+
+@pytest.mark.unit
+def test_staging_rejects_debug_and_explicit_dev_secrets() -> None:
+    with pytest.raises(ValidationError, match="APP_DEBUG"):
+        Settings(app_env="staging", app_debug=True)
+
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            app_env="staging",
+            jwt_secret_key="dev-insecure-jwt-secret-change-in-production-32chars",
+        )
+
+    with pytest.raises(ValidationError, match="OUTBOX_ENCRYPTION_KEY"):
+        Settings(
+            app_env="staging",
+            outbox_encryption_key="dev-insecure-outbox-key-change-in-production-32",
+        )
+
+
+@pytest.mark.unit
+def test_production_validate_integrations_requires_stripe_ses_alert_email_and_fcm_sa() -> None:
+    base_kwargs: dict[str, object] = {
+        "app_env": "production",
+        "app_debug": False,
+        "database_url": "postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        "jwt_secret_key": "prod-only-cryptographically-random-secret-key-64bytes",
+        "outbox_encryption_key": "prod-only-outbox-encryption-secret-key-64bytes",
+    }
+    incomplete = Settings(**base_kwargs)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="STRIPE_SECRET_KEY"):
+        incomplete.validate_production_integrations()
+
+    no_ses = Settings(
+        **{
+            **base_kwargs,
+            "stripe_secret_key": "sk_live_test",
+            "stripe_webhook_secret": "whsec_test",
+        }  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="ALLOW_DISABLED_EMAIL_IN_PRODUCTION"):
+        no_ses.validate_production_integrations()
+
+    intentionally_disabled_ses = Settings(
+        **{
+            **base_kwargs,
+            "stripe_secret_key": "sk_live_test",
+            "stripe_webhook_secret": "whsec_test",
+            "allow_disabled_email_in_production": True,
+        }  # type: ignore[arg-type]
+    )
+    intentionally_disabled_ses.validate_production_integrations()
+
+    no_alert = Settings(
+        **{
+            **base_kwargs,
+            "stripe_secret_key": "sk_live_test",
+            "stripe_webhook_secret": "whsec_test",
+            "ses_enabled": True,
+            "ses_from_email": "ops@grocerystore.ie",
+            "ses_access_key_id": "AKIA_TEST",
+            "ses_secret_access_key": "secret_test",
+        }  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="RECONCILIATION_ALERT_EMAIL"):
+        no_alert.validate_production_integrations()
+
+    static_fcm = Settings(
+        **{
+            **base_kwargs,
+            "stripe_secret_key": "sk_live_test",
+            "stripe_webhook_secret": "whsec_test",
+            "ses_enabled": True,
+            "ses_from_email": "ops@grocerystore.ie",
+            "ses_access_key_id": "AKIA_TEST",
+            "ses_secret_access_key": "secret_test",
+            "reconciliation_alert_email": "finance@grocerystore.ie",
+            "fcm_enabled": True,
+            "fcm_project_id": "grocery-prod",
+            "fcm_access_token": "static-token",
+        }  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="FCM_SERVICE_ACCOUNT_JSON"):
+        static_fcm.validate_production_integrations()
+
+    ready = Settings(
+        **{
+            **base_kwargs,
+            "stripe_secret_key": "sk_live_test",
+            "stripe_webhook_secret": "whsec_test",
+            "ses_enabled": True,
+            "ses_from_email": "ops@grocerystore.ie",
+            "ses_access_key_id": "AKIA_TEST",
+            "ses_secret_access_key": "secret_test",
+            "reconciliation_alert_email": "finance@grocerystore.ie",
+            "fcm_enabled": True,
+            "fcm_project_id": "grocery-prod",
+            "fcm_service_account_json": '{"client_email":"sa@proj.iam","private_key":"k"}',
+        }  # type: ignore[arg-type]
+    )
+    ready.validate_production_integrations()
+
+
+@pytest.mark.unit
+def test_create_app_hides_openapi_docs_in_production() -> None:
+    prod_settings = Settings(
+        app_env="production",
+        app_debug=False,
+        database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        jwt_secret_key="prod-only-cryptographically-random-secret-key-64bytes",
+        outbox_encryption_key="prod-only-outbox-encryption-secret-key-64bytes",
+    )
+    prod_app = create_app(prod_settings)
+    assert prod_app.docs_url is None
+    assert prod_app.redoc_url is None
+    assert prod_app.openapi_url is None
+
+
+@pytest.mark.unit
+def test_database_connection_budget_rejects_oversubscription() -> None:
+    with pytest.raises(ValidationError, match="DB_POSTGRES_MAX_CONNECTIONS"):
+        Settings(
+            app_env="local",
+            db_pool_size=15,
+            db_max_overflow=15,
+            db_expected_process_count=4,
+            db_postgres_max_connections=100,
+        )
+
+    bounded = Settings(
+        app_env="local",
+        db_pool_size=5,
+        db_max_overflow=10,
+        db_expected_process_count=6,
+        db_postgres_max_connections=100,
+    )
+    assert (
+        bounded.db_pool_size + bounded.db_max_overflow
+    ) * bounded.db_expected_process_count <= 100

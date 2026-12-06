@@ -42,6 +42,19 @@ class Settings(BaseSettings):
     password_reset_rate_limit_window_seconds: int = 900
     login_rate_limit_requests: int = 10
     login_rate_limit_window_seconds: int = 900
+    register_rate_limit_requests: int = 10
+    register_rate_limit_window_seconds: int = 900
+    password_reset_confirm_rate_limit_requests: int = 10
+    password_reset_confirm_rate_limit_window_seconds: int = 900
+    trusted_proxy_ips: str = ""
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_timeout_seconds: int = 30
+    db_pool_recycle_seconds: int = 1800
+    db_statement_timeout_ms: int = 30000
+    db_ssl_required: bool = False
+    db_expected_process_count: int = 1
+    db_postgres_max_connections: int = 100
     stripe_secret_key: str = ""
     stripe_publishable_key: str = ""
     stripe_webhook_secret: str = ""
@@ -56,8 +69,11 @@ class Settings(BaseSettings):
     outbox_reap_interval_seconds: float = 60.0
     outbox_stale_recovery_interval_seconds: int = 60
     outbox_reconcile_interval_seconds: int = 86400
+    outbox_maintenance_interval_seconds: int = 3600
+    worker_heartbeat_path: str = ""
     reconciliation_alert_email: str = ""
     ses_enabled: bool = False
+    allow_disabled_email_in_production: bool = False
     ses_region: str = "eu-west-1"
     ses_from_email: str = ""
     ses_access_key_id: str = ""
@@ -66,6 +82,7 @@ class Settings(BaseSettings):
     fcm_enabled: bool = False
     fcm_project_id: str = ""
     fcm_access_token: str = ""
+    fcm_service_account_json: str = ""
 
     @field_validator("database_url")
     @classmethod
@@ -92,7 +109,27 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_safeguards(self) -> "Settings":
-        """Reject debug mode, missing secrets, or dev credentials in production."""
+        """Reject debug mode, missing secrets, or dev credentials in deployed environments."""
+        if self.app_env == "staging":
+            if self.app_debug:
+                raise ValueError("APP_DEBUG must be false when APP_ENV is 'staging'.")
+            if "jwt_secret_key" in self.model_fields_set and (
+                self.jwt_secret_key == _DEV_JWT_SECRET
+                or len(self.jwt_secret_key) < _MIN_PROD_JWT_SECRET_LENGTH
+            ):
+                raise ValueError(
+                    "JWT_SECRET_KEY must not use development defaults in staging (>=32 chars)."
+                )
+            if "outbox_encryption_key" in self.model_fields_set and (
+                self.outbox_encryption_key == _DEV_OUTBOX_ENCRYPTION_KEY
+                or len(self.outbox_encryption_key) < _MIN_PROD_OUTBOX_KEY_LENGTH
+            ):
+                raise ValueError(
+                    "OUTBOX_ENCRYPTION_KEY must not use development defaults in staging "
+                    "(>=32 chars)."
+                )
+            return self
+
         if self.app_env != "production":
             return self
 
@@ -140,6 +177,67 @@ class Settings(BaseSettings):
             )
 
         return self
+
+    @model_validator(mode="after")
+    def validate_database_connection_budget(self) -> "Settings":
+        """Validate SQLAlchemy pool bounds and deployment-wide PostgreSQL connection budget."""
+        if self.db_pool_size < 1 or self.db_max_overflow < 0:
+            raise ValueError("DB_POOL_SIZE must be >= 1 and DB_MAX_OVERFLOW must be >= 0.")
+        if self.db_pool_timeout_seconds < 1 or self.db_pool_recycle_seconds < 60:
+            raise ValueError(
+                "DB_POOL_TIMEOUT_SECONDS must be >= 1 and DB_POOL_RECYCLE_SECONDS must be >= 60."
+            )
+        if self.db_expected_process_count < 1 or self.db_postgres_max_connections < 1:
+            raise ValueError(
+                "DB_EXPECTED_PROCESS_COUNT and DB_POSTGRES_MAX_CONNECTIONS must be >= 1."
+            )
+        per_process = self.db_pool_size + self.db_max_overflow
+        total_budget = per_process * self.db_expected_process_count
+        if total_budget > self.db_postgres_max_connections:
+            raise ValueError(
+                f"Configured DB pool budget ({per_process} connections * "
+                f"{self.db_expected_process_count} processes = {total_budget}) exceeds "
+                f"DB_POSTGRES_MAX_CONNECTIONS ({self.db_postgres_max_connections})."
+            )
+        return self
+
+    def validate_production_integrations(self) -> None:
+        """Fail fast at service startup if required production integrations are unconfigured."""
+        if self.app_env != "production":
+            return
+        if not self.stripe_secret_key.strip():
+            raise ValueError("STRIPE_SECRET_KEY must be configured when APP_ENV is 'production'.")
+        if not self.stripe_webhook_secret.strip():
+            raise ValueError(
+                "STRIPE_WEBHOOK_SECRET must be configured when APP_ENV is 'production'."
+            )
+        if self.ses_enabled:
+            if (
+                not self.ses_from_email.strip()
+                or not self.ses_access_key_id.strip()
+                or not self.ses_secret_access_key.strip()
+            ):
+                raise ValueError(
+                    "SES_FROM_EMAIL, SES_ACCESS_KEY_ID, and SES_SECRET_ACCESS_KEY must be "
+                    "configured when SES_ENABLED=true in production."
+                )
+            if not self.reconciliation_alert_email.strip():
+                raise ValueError(
+                    "RECONCILIATION_ALERT_EMAIL must be configured when SES_ENABLED=true in "
+                    "production."
+                )
+        elif not self.allow_disabled_email_in_production:
+            raise ValueError(
+                "SES_ENABLED must be true in production unless "
+                "ALLOW_DISABLED_EMAIL_IN_PRODUCTION=true is explicitly set."
+            )
+        if self.fcm_enabled and (
+            not self.fcm_project_id.strip() or not self.fcm_service_account_json.strip()
+        ):
+            raise ValueError(
+                "FCM_PROJECT_ID and FCM_SERVICE_ACCOUNT_JSON must be configured when "
+                "FCM_ENABLED=true in production."
+            )
 
 
 @lru_cache(maxsize=1)

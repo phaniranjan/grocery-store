@@ -30,10 +30,23 @@ class Base(DeclarativeBase):
 
 def create_db_engine(settings: Settings) -> AsyncEngine:
     """Create the async SQLAlchemy engine managed by the FastAPI lifespan."""
+    connect_args: dict[str, object] = {}
+    if settings.db_statement_timeout_ms > 0:
+        connect_args["server_settings"] = {
+            "statement_timeout": str(settings.db_statement_timeout_ms),
+        }
+    if settings.db_ssl_required:
+        connect_args["ssl"] = "require"
+
     return create_async_engine(
         settings.database_url,
         echo=settings.app_debug,
         pool_pre_ping=True,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_timeout=settings.db_pool_timeout_seconds,
+        pool_recycle=settings.db_pool_recycle_seconds,
+        connect_args=connect_args,
     )
 
 

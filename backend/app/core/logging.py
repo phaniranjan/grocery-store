@@ -15,6 +15,11 @@ def redact_sensitive_text(text: str) -> str:
     return _DSN_CREDENTIAL_PATTERN.sub(r"\1***\3", text)
 
 
+_STANDARD_LOG_RECORD_FIELDS = frozenset(
+    logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys() | {"message", "asctime"}
+)
+
+
 class JsonFormatter(logging.Formatter):
     """Structured JSON log formatter with request_id correlation and DSN redaction."""
 
@@ -26,6 +31,10 @@ class JsonFormatter(logging.Formatter):
             "message": redact_sensitive_text(record.getMessage()),
             "request_id": request_id_ctx.get(),
         }
+        for key, value in record.__dict__.items():
+            if key in _STANDARD_LOG_RECORD_FIELDS or key in payload or key.startswith("_"):
+                continue
+            payload[key] = redact_sensitive_text(value) if isinstance(value, str) else value
         if record.exc_info:
             payload["exc_info"] = redact_sensitive_text(self.formatException(record.exc_info))
         return json.dumps(payload, default=str)

@@ -603,3 +603,62 @@ async def test_rate_limit_maintenance_purges_stale_events_in_bounded_batches_in_
             assert stale_rows == 0
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_proxy_trust_boundary_prevents_xff_spoofing_and_bff_lockout(
+    migrated_db: Settings,
+) -> None:
+    trusted_settings = Settings(
+        app_env=migrated_db.app_env,
+        app_debug=False,
+        database_url=migrated_db.database_url,
+        login_rate_limit_requests=2,
+        login_rate_limit_window_seconds=900,
+        trusted_proxy_ips="127.0.0.1,10.0.0.0/8",
+    )
+    app = create_app(trusted_settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("198.51.100.77", 50001)),
+            base_url="http://testserver",
+        ) as untrusted_client:
+            for idx, fake_ip in enumerate(("203.0.113.201", "203.0.113.202")):
+                res = await untrusted_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": f"spoof-{idx}@example.ie", "password": "WrongPassword123!"},
+                    headers={"X-Forwarded-For": fake_ip},
+                )
+                assert res.status_code == 401
+            spoof_blocked = await untrusted_client.post(
+                "/api/v1/auth/login",
+                json={"email": "spoof-2@example.ie", "password": "WrongPassword123!"},
+                headers={"X-Forwarded-For": "203.0.113.203"},
+            )
+            assert spoof_blocked.status_code == 429
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50002)),
+            base_url="http://testserver",
+        ) as bff_client:
+            for idx in range(2):
+                res = await bff_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": f"real-a-{idx}@example.ie", "password": "WrongPassword123!"},
+                    headers={"X-Forwarded-For": "203.0.113.150, 10.0.1.9"},
+                )
+                assert res.status_code == 401
+            assert (
+                await bff_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "real-a-2@example.ie", "password": "WrongPassword123!"},
+                    headers={"X-Forwarded-For": "203.0.113.150, 10.0.1.9"},
+                )
+            ).status_code == 429
+
+            other_customer = await bff_client.post(
+                "/api/v1/auth/login",
+                json={"email": "real-b-0@example.ie", "password": "WrongPassword123!"},
+                headers={"X-Forwarded-For": "203.0.113.151, 10.0.1.9"},
+            )
+            assert other_customer.status_code == 401

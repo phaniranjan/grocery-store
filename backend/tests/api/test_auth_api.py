@@ -10,7 +10,9 @@ from app.main import create_app
 from app.modules.auth.dependencies import (
     get_auth_service,
     get_login_rate_limiter,
+    get_password_reset_confirm_rate_limiter,
     get_password_reset_rate_limiter,
+    get_register_rate_limiter,
 )
 from app.modules.auth.models import PasswordResetTokenModel, RefreshTokenModel, UserModel
 from app.modules.auth.rate_limiter import InMemorySlidingWindowRateLimiter
@@ -191,11 +193,17 @@ class _MemoryCustomerRepo:
     async def delete_user_device_tokens(self, user_id: UUID) -> None:
         _ = user_id
 
+    async def mask_delivery_fulfilments_pii(self, customer_id: UUID, *, masked_at: datetime) -> int:
+        _ = (customer_id, masked_at)
+        return 0
+
 
 def _create_test_client(
     *,
     rate_limit_requests: int = 5,
     login_rate_limit_requests: int = 10,
+    register_rate_limit_requests: int = 10,
+    password_reset_confirm_rate_limit_requests: int = 10,
 ) -> tuple[
     AsyncClient,
     dict[str, UserModel],
@@ -208,6 +216,8 @@ def _create_test_client(
         app_env="test",
         password_reset_rate_limit_requests=rate_limit_requests,
         login_rate_limit_requests=login_rate_limit_requests,
+        register_rate_limit_requests=register_rate_limit_requests,
+        password_reset_confirm_rate_limit_requests=password_reset_confirm_rate_limit_requests,
     )
     app = create_app(settings)
     users: dict[str, UserModel] = {}
@@ -225,6 +235,19 @@ def _create_test_client(
         max_requests=settings.login_rate_limit_requests,
         window_seconds=settings.login_rate_limit_window_seconds,
         clock=lambda: clock_box[0],
+        error_message="Too many login attempts. Try again later.",
+    )
+    register_rate_limiter = InMemorySlidingWindowRateLimiter(
+        max_requests=settings.register_rate_limit_requests,
+        window_seconds=settings.register_rate_limit_window_seconds,
+        clock=lambda: clock_box[0],
+        error_message="Too many registration attempts. Try again later.",
+    )
+    confirm_rate_limiter = InMemorySlidingWindowRateLimiter(
+        max_requests=settings.password_reset_confirm_rate_limit_requests,
+        window_seconds=settings.password_reset_confirm_rate_limit_window_seconds,
+        clock=lambda: clock_box[0],
+        error_message="Too many password reset confirmation attempts. Try again later.",
     )
 
     service = AuthService(
@@ -238,7 +261,9 @@ def _create_test_client(
     )
     app.dependency_overrides[get_auth_service] = lambda: service
     app.dependency_overrides[get_password_reset_rate_limiter] = lambda: rate_limiter
+    app.dependency_overrides[get_password_reset_confirm_rate_limiter] = lambda: confirm_rate_limiter
     app.dependency_overrides[get_login_rate_limiter] = lambda: login_rate_limiter
+    app.dependency_overrides[get_register_rate_limiter] = lambda: register_rate_limiter
     client = AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver")
     return client, users, tokens, clock_box, outbox_jobs, rate_limiter
 
@@ -548,3 +573,161 @@ async def test_auth_login_rate_limiting_http_contract() -> None:
         )
         assert throttled.status_code == 429
         assert throttled.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+        assert "login attempts" in throttled.json()["error"]["message"].lower()
+
+
+@pytest.mark.api
+async def test_auth_register_and_reset_confirm_enforce_rate_limits() -> None:
+    client, _users, _tokens, _clock, _jobs, _rl = _create_test_client(
+        register_rate_limit_requests=1,
+        password_reset_confirm_rate_limit_requests=1,
+    )
+    async with client:
+        first_reg = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "rl-reg-1@example.ie",
+                "password": "SuperSecurePassword1!",
+                "first_name": "Niamh",
+                "last_name": "Doyle",
+                "phone": "+353871234500",
+            },
+        )
+        assert first_reg.status_code == 201
+
+        second_reg = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "rl-reg-2@example.ie",
+                "password": "SuperSecurePassword1!",
+                "first_name": "Niamh",
+                "last_name": "Doyle",
+                "phone": "+353871234501",
+            },
+        )
+        assert second_reg.status_code == 429
+        assert second_reg.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+        assert "registration attempts" in second_reg.json()["error"]["message"].lower()
+
+        first_confirm = await client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={"token": "invalid-reset-token-1", "new_password": "NewSecurePassword123!"},
+        )
+        assert first_confirm.status_code == 401
+
+        second_confirm = await client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={"token": "invalid-reset-token-2", "new_password": "NewSecurePassword123!"},
+        )
+        assert second_confirm.status_code == 429
+        assert second_confirm.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+
+
+@pytest.mark.unit
+def test_extract_client_ip_only_trusts_forwarded_headers_from_configured_proxies() -> None:
+    from app.modules.auth.dependencies import extract_client_ip
+    from starlette.requests import Request
+
+    untrusted_req = Request(
+        {
+            "type": "http",
+            "client": ("198.51.100.10", 12345),
+            "headers": [
+                (b"x-forwarded-for", b"203.0.113.99"),
+                (b"x-real-ip", b"203.0.113.88"),
+            ],
+        }
+    )
+    assert extract_client_ip(untrusted_req, trusted_proxy_ips="127.0.0.1,10.0.0.0/8") == (
+        "198.51.100.10"
+    )
+
+    bff_req = Request(
+        {
+            "type": "http",
+            "client": ("127.0.0.1", 12345),
+            "headers": [(b"x-forwarded-for", b"203.0.113.77, 10.0.1.5")],
+        }
+    )
+    assert extract_client_ip(bff_req, trusted_proxy_ips="127.0.0.1,10.0.0.0/8") == "203.0.113.77"
+
+
+@pytest.mark.api
+async def test_login_trust_boundary_blocks_spoofed_xff_and_isolates_trusted_proxy_clients() -> None:
+    from app.modules.auth.dependencies import extract_client_ip
+
+    _client, users, tokens, clock_box, outbox_jobs, _rl = _create_test_client(
+        login_rate_limit_requests=2
+    )
+    settings = Settings(
+        app_env="test",
+        login_rate_limit_requests=2,
+        trusted_proxy_ips="10.0.0.0/8,127.0.0.1",
+    )
+    app = create_app(settings)
+    profiles: dict[UUID, CustomerProfileModel] = {}
+    reset_tokens: list[PasswordResetTokenModel] = []
+    login_rl = InMemorySlidingWindowRateLimiter(
+        max_requests=2,
+        window_seconds=900,
+        clock=lambda: clock_box[0],
+        error_message="Too many login attempts. Try again later.",
+    )
+    service = AuthService(
+        uow_factory=lambda: _ApiFakeUoW(),  # type: ignore[arg-type,return-value]
+        settings=settings,
+        password_hasher=PasswordHasher(),
+        auth_repo_factory=lambda _s: _MemoryAuthRepo(users, tokens, reset_tokens),
+        customer_repo_factory=lambda _s: _MemoryCustomerRepo(profiles),
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(outbox_jobs),
+        clock=lambda: clock_box[0],
+    )
+    app.dependency_overrides[get_auth_service] = lambda: service
+    app.dependency_overrides[get_login_rate_limiter] = lambda: login_rl
+
+    # 1. Direct untrusted peer cannot evade rate limiting by rotating X-Forwarded-For
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("198.51.100.10", 40000)),
+        base_url="http://testserver",
+    ) as direct_client:
+        for idx, spoofed in enumerate(("203.0.113.1", "203.0.113.2")):
+            resp = await direct_client.post(
+                "/api/v1/auth/login",
+                json={"email": f"direct-{idx}@example.ie", "password": "WrongPassword123!"},
+                headers={"X-Forwarded-For": spoofed},
+            )
+            assert resp.status_code == 401
+        blocked = await direct_client.post(
+            "/api/v1/auth/login",
+            json={"email": "direct-2@example.ie", "password": "WrongPassword123!"},
+            headers={"X-Forwarded-For": "203.0.113.3"},
+        )
+        assert blocked.status_code == 429
+
+    # 2. Trusted proxy peer isolates distinct forwarded clients behind same BFF IP
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("127.0.0.1", 40001)),
+        base_url="http://testserver",
+    ) as bff_client:
+        for idx in range(2):
+            resp = await bff_client.post(
+                "/api/v1/auth/login",
+                json={"email": f"c1-{idx}@example.ie", "password": "WrongPassword123!"},
+                headers={"X-Forwarded-For": "203.0.113.50, 10.0.1.8"},
+            )
+            assert resp.status_code == 401
+        throttled_c1 = await bff_client.post(
+            "/api/v1/auth/login",
+            json={"email": "c1-2@example.ie", "password": "WrongPassword123!"},
+            headers={"X-Forwarded-For": "203.0.113.50, 10.0.1.8"},
+        )
+        assert throttled_c1.status_code == 429
+
+        # Distinct customer behind same trusted proxy is NOT locked out
+        isolated_c2 = await bff_client.post(
+            "/api/v1/auth/login",
+            json={"email": "c2-0@example.ie", "password": "WrongPassword123!"},
+            headers={"X-Forwarded-For": "203.0.113.51, 10.0.1.8"},
+        )
+        assert isolated_c2.status_code == 401
+    _ = extract_client_ip

@@ -3,7 +3,7 @@ import { createApiClient, unwrapApiResult, type ApiClient } from "@/lib/api/clie
 import { ApiClientError } from "@/lib/api/errors";
 import type { BffHandlerDeps } from "@/lib/auth/bff-handlers";
 import { getCustomerSessionCookieName } from "@/lib/auth/cookie-config";
-import { validateSameOriginRequest } from "@/lib/auth/csrf";
+import { extractForwardedClientHeaders, validateSameOriginRequest } from "@/lib/auth/csrf";
 import type { AuthenticatedUser } from "@/lib/auth/roles";
 import {
   DEFAULT_REFRESH_TTL_SECONDS,
@@ -305,10 +305,16 @@ export async function handleCustomerLoginPost(
     fetch: fetchImpl,
   });
 
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
+
   try {
     const tokens = await unwrapApiResult(
       client.POST("/api/v1/auth/login", {
         body: { email, password },
+        ...(Object.keys(forwardedHeaders).length > 0 ? { headers: forwardedHeaders } : {}),
       }),
     );
 
@@ -425,6 +431,11 @@ export async function handleCustomerRegisterPost(
     fetch: fetchImpl,
   });
 
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
+
   try {
     const registered = await unwrapApiResult(
       client.POST("/api/v1/auth/register", {
@@ -437,6 +448,7 @@ export async function handleCustomerRegisterPost(
           default_substitution_pref: subPref,
           marketing_opt_in: marketingOptIn,
         },
+        ...(Object.keys(forwardedHeaders).length > 0 ? { headers: forwardedHeaders } : {}),
       }),
     );
 
