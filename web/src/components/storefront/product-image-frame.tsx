@@ -9,11 +9,11 @@ export type ProductImageSize = "card" | "detail" | "cart";
 
 const FRAME_CLASSES: Record<ProductImageSize, string> = {
   detail:
-    "relative aspect-square w-full overflow-hidden rounded-2xl border border-stone-200 bg-white p-4",
+    "relative aspect-square w-full overflow-hidden rounded-2xl border border-stone-200 bg-white p-2",
   card:
-    "relative aspect-[4/3] w-full overflow-hidden rounded-xl border border-stone-200/80 bg-white p-2",
+    "relative aspect-[5/4] w-full overflow-hidden rounded-xl border border-stone-200/80 bg-white p-1",
   cart:
-    "relative aspect-square w-full overflow-hidden rounded-xl border border-stone-200/80 bg-white p-1.5",
+    "relative aspect-square w-full overflow-hidden rounded-xl border border-stone-200/80 bg-white p-0.5",
 };
 
 const IMAGE_SIZES: Record<ProductImageSize, string> = {

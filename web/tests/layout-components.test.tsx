@@ -49,4 +49,18 @@ describe("shared layout and UI primitives", () => {
     const button = screen.getByRole("button", { name: /continue/i });
     expect(button).toHaveAttribute("type", "button");
   });
+
+  it("uses widened max-w-7xl containers in storefront header and footer", () => {
+    const { container } = render(
+      <>
+        <SiteHeader variant="storefront" />
+        <SiteFooter />
+      </>,
+    );
+
+    const headerInner = container.querySelector("header > div");
+    const footerInner = container.querySelector("footer > div");
+    expect(headerInner).toHaveClass("max-w-7xl");
+    expect(footerInner).toHaveClass("max-w-7xl");
+  });
 });

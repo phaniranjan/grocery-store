@@ -247,7 +247,7 @@ export function StorefrontCatalogueBrowser({
   const endIndex = appliedQuery.offset + items.length;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 sm:py-10">
+    <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-stone-200 pb-6">
         <div>
           <Badge tone="brand">Live Storefront Catalogue</Badge>
@@ -264,9 +264,9 @@ export function StorefrontCatalogueBrowser({
         </p>
       </div>
 
-      <div className="grid gap-8 lg:grid-cols-[240px_1fr]">
-        <aside>
-          <Card className="p-4">
+      <div className="grid gap-6 lg:grid-cols-[256px_minmax(0,1fr)] lg:gap-8">
+        <aside className="min-w-0 lg:sticky lg:top-24 lg:self-start">
+          <Card className="p-3 sm:p-4">
             <CategorySidebar
               categories={initialCategories}
               selectedCategoryId={appliedQuery.categoryId}
@@ -276,11 +276,11 @@ export function StorefrontCatalogueBrowser({
           </Card>
         </aside>
 
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
           <Card className="p-4">
             <form onSubmit={handleSearchSubmit} className="space-y-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="min-w-[220px] flex-1">
+              <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-center">
+                <div className="min-w-0">
                   <label htmlFor="catalogue-search" className="sr-only">
                     Search products, brands, or descriptions
                   </label>
@@ -294,7 +294,7 @@ export function StorefrontCatalogueBrowser({
                   />
                 </div>
 
-                <div>
+                <div className="min-w-0">
                   <label htmlFor="catalogue-sort" className="sr-only">
                     Sort products
                   </label>
@@ -304,7 +304,7 @@ export function StorefrontCatalogueBrowser({
                     onChange={(event) =>
                       handleSortChange(event.target.value as ProductSortOrder)
                     }
-                    className="min-h-11 rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                    className="min-h-11 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 sm:w-auto"
                   >
                     <option value="relevance">Sort: Relevance</option>
                     <option value="name_asc">Sort: Name (A–Z)</option>
@@ -314,7 +314,12 @@ export function StorefrontCatalogueBrowser({
                   </select>
                 </div>
 
-                <Button type="submit" variant="primary" disabled={isLoading}>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={isLoading}
+                  className="w-full sm:w-auto"
+                >
                   Search
                 </Button>
               </div>
@@ -396,7 +401,7 @@ export function StorefrontCatalogueBrowser({
               ) : null}
             </Card>
           ) : (
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {items.map((product) => (
                 <ProductCard
                   key={product.id}

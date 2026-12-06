@@ -32,18 +32,18 @@ export function CategorySidebar({
         ) : null}
       </div>
 
-      <ul className="space-y-1.5">
-        <li>
+      <ul className="flex gap-2 overflow-x-auto pb-1 lg:block lg:space-y-1.5 lg:overflow-visible lg:pb-0">
+        <li className="shrink-0 lg:shrink">
           <button
             type="button"
             disabled={disabled}
             aria-current={selectedCategoryId === null ? "page" : undefined}
             onClick={() => onSelectCategory(null)}
             className={cn(
-              "flex min-h-10 w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600",
+              "inline-flex min-h-10 shrink-0 items-center justify-between whitespace-nowrap rounded-full border px-3.5 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 lg:flex lg:w-full lg:whitespace-normal lg:rounded-lg lg:border-0 lg:px-3",
               selectedCategoryId === null
-                ? "bg-brand-600 text-white"
-                : "text-stone-800 hover:bg-stone-100",
+                ? "border-brand-600 bg-brand-600 text-white"
+                : "border-stone-200 bg-white text-stone-800 hover:bg-stone-100 lg:bg-transparent",
             )}
           >
             <span>All Departments</span>
@@ -55,38 +55,41 @@ export function CategorySidebar({
           const children = department.children ?? [];
 
           return (
-            <li key={department.id} className="space-y-1">
+            <li
+              key={department.id}
+              className="flex shrink-0 items-center gap-1.5 lg:block lg:space-y-1"
+            >
               <button
                 type="button"
                 disabled={disabled}
                 aria-current={isDeptSelected ? "page" : undefined}
                 onClick={() => onSelectCategory(department.id)}
                 className={cn(
-                  "flex min-h-10 w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600",
+                  "inline-flex min-h-10 shrink-0 items-center justify-between whitespace-nowrap rounded-full border px-3.5 py-2 text-left text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 lg:flex lg:w-full lg:whitespace-normal lg:rounded-lg lg:border-0 lg:px-3",
                   isDeptSelected
-                    ? "bg-brand-600 text-white"
-                    : "text-stone-900 hover:bg-stone-100",
+                    ? "border-brand-600 bg-brand-600 text-white"
+                    : "border-stone-200 bg-white text-stone-900 hover:bg-stone-100 lg:bg-transparent",
                 )}
               >
                 <span>{department.name}</span>
               </button>
 
               {children.length > 0 ? (
-                <ul className="ml-3 space-y-1 border-l border-stone-200 pl-2.5">
+                <ul className="flex items-center gap-1.5 lg:ml-3 lg:block lg:space-y-1 lg:border-l lg:border-stone-200 lg:pl-2.5">
                   {children.map((child) => {
                     const isChildSelected = selectedCategoryId === child.id;
                     return (
-                      <li key={child.id}>
+                      <li key={child.id} className="shrink-0">
                         <button
                           type="button"
                           disabled={disabled}
                           aria-current={isChildSelected ? "page" : undefined}
                           onClick={() => onSelectCategory(child.id)}
                           className={cn(
-                            "flex min-h-9 w-full items-center rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600",
+                            "inline-flex min-h-9 shrink-0 items-center whitespace-nowrap rounded-full border px-3 py-1.5 text-left text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 lg:flex lg:w-full lg:whitespace-normal lg:rounded-md lg:border-0 lg:px-2.5",
                             isChildSelected
-                              ? "bg-brand-100 font-semibold text-brand-900"
-                              : "text-stone-700 hover:bg-stone-100 hover:text-stone-900",
+                              ? "border-brand-600/30 bg-brand-100 font-semibold text-brand-900"
+                              : "border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100 hover:text-stone-900 lg:bg-transparent",
                           )}
                         >
                           {child.name}
