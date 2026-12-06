@@ -224,3 +224,62 @@ async def test_categories_and_catalogue_postgres_search_hierarchy_and_constraint
             assert inv_count == 2
             assert audit_count is not None and audit_count >= 5
             _ = UserModel
+
+
+@pytest.mark.integration
+async def test_seed_local_database_populates_backfills_and_preserves_custom_image_urls(
+    migrated_db: Settings,
+) -> None:
+    from scripts.seed_local_dev import SEED_PRODUCTS, seed_local_database
+
+    local_settings = migrated_db.model_copy(update={"app_env": "local"})
+    summary = await seed_local_database(local_settings, refresh_catalogue=False)
+    assert summary["products_seeded"] == len(SEED_PRODUCTS)
+
+    app = create_app(local_settings)
+    async with app.router.lifespan_context(app):
+        engine = app.state.db_engine
+        async with engine.begin() as conn:
+            rows = (
+                await conn.execute(text("SELECT sku, image_url FROM products ORDER BY sku"))
+            ).all()
+            expected_by_sku = {item.sku: item.image_url for item in SEED_PRODUCTS}
+            assert dict(rows) == expected_by_sku
+
+            # Clear one product's image_url to NULL and set a custom admin URL on another
+            await conn.execute(
+                text("UPDATE products SET image_url = NULL WHERE sku = 'IE-DAIRY-001'")
+            )
+            await conn.execute(
+                text(
+                    "UPDATE products "
+                    "SET image_url = '/images/products/custom-admin-eggs.webp', name = 'Old Name' "
+                    "WHERE sku = 'IE-DAIRY-002'"
+                )
+            )
+
+        # Normal re-seed backfills NULL image_url while leaving custom admin URL untouched
+        await seed_local_database(local_settings, refresh_catalogue=False)
+        async with engine.connect() as conn:
+            milk_img = await conn.scalar(
+                text("SELECT image_url FROM products WHERE sku = 'IE-DAIRY-001'")
+            )
+            eggs_row = (
+                await conn.execute(
+                    text("SELECT name, image_url FROM products WHERE sku = 'IE-DAIRY-002'")
+                )
+            ).one()
+            assert milk_img == "/images/products/organic-irish-whole-milk-2l.webp"
+            assert eggs_row.image_url == "/images/products/custom-admin-eggs.webp"
+            assert eggs_row.name == "Old Name"
+
+        # --refresh-catalogue updates copy (name) while STILL preserving custom admin image_url
+        await seed_local_database(local_settings, refresh_catalogue=True)
+        async with engine.connect() as conn:
+            eggs_refreshed = (
+                await conn.execute(
+                    text("SELECT name, image_url FROM products WHERE sku = 'IE-DAIRY-002'")
+                )
+            ).one()
+            assert eggs_refreshed.name == "Free-Range Large Eggs (6 Pack)"
+            assert eggs_refreshed.image_url == "/images/products/custom-admin-eggs.webp"

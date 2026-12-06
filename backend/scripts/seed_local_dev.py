@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -28,7 +29,7 @@ from app.modules.pricing_vat.models import (
 from app.modules.promotions.models import DiscountType, PromotionModel
 from app.modules.slots.calculator import compute_slot_window_utc
 from app.modules.slots.models import FulfilmentSlotModel, FulfilmentType
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +39,126 @@ LOCAL_SEED_CREDENTIALS = {
     "manager_email": "manager@local.grocerystore.ie",
     "manager_password": "ManagerLocal123!",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class SeedProductSpec:
+    """Declarative local seed product specification with local image path."""
+
+    category_slug: str
+    tax_code: str
+    sku: str
+    name: str
+    slug: str
+    brand: str
+    description: str
+    pricing_unit: PricingUnit
+    unit_display_label: str
+    unit_price_incl_vat: Decimal
+    deposit_amount_eur: Decimal
+    dietary_tags: list[str]
+    image_url: str
+    initial_stock: Decimal
+
+
+SEED_PRODUCTS: tuple[SeedProductSpec, ...] = (
+    SeedProductSpec(
+        category_slug="dairy-eggs",
+        tax_code="ZERO_0",
+        sku="IE-DAIRY-001",
+        name="Organic Irish Whole Milk 2L",
+        slug="organic-irish-whole-milk-2l",
+        brand="Clonakilty Creamery",
+        description="Fresh pasture-fed Irish whole milk.",
+        pricing_unit=PricingUnit.UNIT,
+        unit_display_label="2L carton",
+        unit_price_incl_vat=Decimal("2.45"),
+        deposit_amount_eur=Decimal("0.00"),
+        dietary_tags=["organic", "vegetarian"],
+        image_url="/images/products/organic-irish-whole-milk-2l.webp",
+        initial_stock=Decimal("60.000"),
+    ),
+    SeedProductSpec(
+        category_slug="dairy-eggs",
+        tax_code="ZERO_0",
+        sku="IE-DAIRY-002",
+        name="Free-Range Large Eggs (6 Pack)",
+        slug="free-range-large-eggs-6",
+        brand="Boyne Valley Farms",
+        description="Grade A Bord Bia quality assured free-range eggs.",
+        pricing_unit=PricingUnit.UNIT,
+        unit_display_label="6 pack",
+        unit_price_incl_vat=Decimal("2.85"),
+        deposit_amount_eur=Decimal("0.00"),
+        dietary_tags=["vegetarian"],
+        image_url="/images/products/free-range-large-eggs-6.webp",
+        initial_stock=Decimal("50.000"),
+    ),
+    SeedProductSpec(
+        category_slug="artisan-bakery",
+        tax_code="ZERO_0",
+        sku="IE-BAKE-001",
+        name="Sourdough Country Loaf 800g",
+        slug="sourdough-country-loaf-800g",
+        brand="Ballymaloe Bakehouse",
+        description="Slow-fermented stoneground sourdough loaf.",
+        pricing_unit=PricingUnit.UNIT,
+        unit_display_label="800g loaf",
+        unit_price_incl_vat=Decimal("4.20"),
+        deposit_amount_eur=Decimal("0.00"),
+        dietary_tags=["vegan"],
+        image_url="/images/products/sourdough-country-loaf-800g.webp",
+        initial_stock=Decimal("40.000"),
+    ),
+    SeedProductSpec(
+        category_slug="fresh-produce",
+        tax_code="ZERO_0",
+        sku="IE-PROD-001",
+        name="Rooster Potatoes (Sold per kg)",
+        slug="rooster-potatoes-kg",
+        brand="Meath Harvest",
+        description="Floury Irish Rooster potatoes weighed per kilogram.",
+        pricing_unit=PricingUnit.KG,
+        unit_display_label="per kg",
+        unit_price_incl_vat=Decimal("1.90"),
+        deposit_amount_eur=Decimal("0.00"),
+        dietary_tags=["vegan", "gluten-free"],
+        image_url="/images/products/rooster-potatoes-kg.webp",
+        initial_stock=Decimal("80.000"),
+    ),
+    SeedProductSpec(
+        category_slug="drinks-return",
+        tax_code="STANDARD_23",
+        sku="IE-DRINK-001",
+        name="Sparkling Wicklow Spring Water 500ml",
+        slug="sparkling-wicklow-spring-500ml",
+        brand="Wicklow Springs",
+        description="Includes €0.15 Re-turn Deposit Return Scheme bottle fee (0% VAT).",
+        pricing_unit=PricingUnit.UNIT,
+        unit_display_label="500ml bottle",
+        unit_price_incl_vat=Decimal("1.50"),
+        deposit_amount_eur=Decimal("0.15"),
+        dietary_tags=["vegan", "gluten-free"],
+        image_url="/images/products/sparkling-wicklow-spring-500ml.webp",
+        initial_stock=Decimal("100.000"),
+    ),
+    SeedProductSpec(
+        category_slug="drinks-return",
+        tax_code="STANDARD_23",
+        sku="IE-DRINK-002",
+        name="Craft Ginger Beer 4x330ml Cans",
+        slug="craft-ginger-beer-4pack",
+        brand="Dublin Brew Co",
+        description="Non-alcoholic craft ginger beer including 4x €0.15 DRS deposit.",
+        pricing_unit=PricingUnit.UNIT,
+        unit_display_label="4 x 330ml pack",
+        unit_price_incl_vat=Decimal("6.40"),
+        deposit_amount_eur=Decimal("0.60"),
+        dietary_tags=["vegan"],
+        image_url="/images/products/craft-ginger-beer-4pack.webp",
+        initial_stock=Decimal("45.000"),
+    ),
+)
 
 
 async def _upsert_tax_category(
@@ -98,6 +219,7 @@ async def _upsert_product_and_inventory(
     unit_price_incl_vat: Decimal,
     deposit_amount_eur: Decimal,
     dietary_tags: list[str],
+    image_url: str | None = None,
     initial_stock: Decimal,
     now: datetime,
     refresh_catalogue: bool = False,
@@ -117,11 +239,15 @@ async def _upsert_product_and_inventory(
         deposit_amount_eur=deposit_amount_eur,
         allergens=[],
         dietary_tags=dietary_tags,
+        image_url=image_url,
         is_age_restricted=False,
         is_active=True,
     )
-    stmt = (
-        insert_stmt.on_conflict_do_update(
+    preserved_or_backfilled_image = func.coalesce(
+        func.nullif(ProductModel.image_url, ""), image_url
+    )
+    if refresh_catalogue:
+        stmt = insert_stmt.on_conflict_do_update(
             index_elements=["sku"],
             set_={
                 "category_id": category_id,
@@ -134,13 +260,23 @@ async def _upsert_product_and_inventory(
                 "unit_price_incl_vat": unit_price_incl_vat,
                 "deposit_amount_eur": deposit_amount_eur,
                 "dietary_tags": dietary_tags,
+                "image_url": preserved_or_backfilled_image,
                 "is_active": True,
                 "updated_at": now,
             },
         )
-        if refresh_catalogue
-        else insert_stmt.on_conflict_do_nothing(index_elements=["sku"])
-    )
+    elif image_url is not None:
+        # Backfill NULL/blank image_url for already-seeded rows without overwriting admin edits.
+        stmt = insert_stmt.on_conflict_do_update(
+            index_elements=["sku"],
+            set_={
+                "image_url": preserved_or_backfilled_image,
+                "updated_at": now,
+            },
+            where=or_(ProductModel.image_url.is_(None), ProductModel.image_url == ""),
+        )
+    else:
+        stmt = insert_stmt.on_conflict_do_nothing(index_elements=["sku"])
     await session.execute(stmt)
     product = await session.scalar(select(ProductModel).where(ProductModel.sku == sku))
     assert product is not None
@@ -308,128 +444,34 @@ async def seed_local_database(
                 refresh_catalogue=refresh_catalogue,
             )
 
-            products = [
-                (
-                    dairy.id,
-                    zero_tax.id,
-                    "IE-DAIRY-001",
-                    "Organic Irish Whole Milk 2L",
-                    "organic-irish-whole-milk-2l",
-                    "Clonakilty Creamery",
-                    "Fresh pasture-fed Irish whole milk.",
-                    PricingUnit.UNIT,
-                    "2L carton",
-                    Decimal("2.45"),
-                    Decimal("0.00"),
-                    ["organic", "vegetarian"],
-                    Decimal("60.000"),
-                ),
-                (
-                    dairy.id,
-                    zero_tax.id,
-                    "IE-DAIRY-002",
-                    "Free-Range Large Eggs (6 Pack)",
-                    "free-range-large-eggs-6",
-                    "Boyne Valley Farms",
-                    "Grade A Bord Bia quality assured free-range eggs.",
-                    PricingUnit.UNIT,
-                    "6 pack",
-                    Decimal("2.85"),
-                    Decimal("0.00"),
-                    ["vegetarian"],
-                    Decimal("50.000"),
-                ),
-                (
-                    bakery.id,
-                    zero_tax.id,
-                    "IE-BAKE-001",
-                    "Sourdough Country Loaf 800g",
-                    "sourdough-country-loaf-800g",
-                    "Ballymaloe Bakehouse",
-                    "Slow-fermented stoneground sourdough loaf.",
-                    PricingUnit.UNIT,
-                    "800g loaf",
-                    Decimal("4.20"),
-                    Decimal("0.00"),
-                    ["vegan"],
-                    Decimal("40.000"),
-                ),
-                (
-                    produce.id,
-                    zero_tax.id,
-                    "IE-PROD-001",
-                    "Rooster Potatoes (Sold per kg)",
-                    "rooster-potatoes-kg",
-                    "Meath Harvest",
-                    "Floury Irish Rooster potatoes weighed per kilogram.",
-                    PricingUnit.KG,
-                    "per kg",
-                    Decimal("1.90"),
-                    Decimal("0.00"),
-                    ["vegan", "gluten-free"],
-                    Decimal("80.000"),
-                ),
-                (
-                    drinks.id,
-                    std_tax.id,
-                    "IE-DRINK-001",
-                    "Sparkling Wicklow Spring Water 500ml",
-                    "sparkling-wicklow-spring-500ml",
-                    "Wicklow Springs",
-                    "Includes €0.15 Re-turn Deposit Return Scheme bottle fee (0% VAT).",
-                    PricingUnit.UNIT,
-                    "500ml bottle",
-                    Decimal("1.50"),
-                    Decimal("0.15"),
-                    ["vegan", "gluten-free"],
-                    Decimal("100.000"),
-                ),
-                (
-                    drinks.id,
-                    std_tax.id,
-                    "IE-DRINK-002",
-                    "Craft Ginger Beer 4x330ml Cans",
-                    "craft-ginger-beer-4pack",
-                    "Dublin Brew Co",
-                    "Non-alcoholic craft ginger beer including 4x €0.15 DRS deposit.",
-                    PricingUnit.UNIT,
-                    "4 x 330ml pack",
-                    Decimal("6.40"),
-                    Decimal("0.60"),
-                    ["vegan"],
-                    Decimal("45.000"),
-                ),
-            ]
-            for (
-                cat_id,
-                tax_id,
-                sku,
-                name,
-                slug,
-                brand,
-                desc,
-                unit,
-                label,
-                price,
-                deposit,
-                tags,
-                stock,
-            ) in products:
+            category_ids_by_slug = {
+                "dairy-eggs": dairy.id,
+                "fresh-produce": produce.id,
+                "drinks-return": drinks.id,
+                "artisan-bakery": bakery.id,
+            }
+            tax_ids_by_code = {
+                "ZERO_0": zero_tax.id,
+                "STANDARD_23": std_tax.id,
+            }
+
+            for spec in SEED_PRODUCTS:
                 await _upsert_product_and_inventory(
                     session,
-                    category_id=cat_id,
-                    tax_category_id=tax_id,
-                    sku=sku,
-                    name=name,
-                    slug=slug,
-                    brand=brand,
-                    description=desc,
-                    pricing_unit=unit,
-                    unit_display_label=label,
-                    unit_price_incl_vat=price,
-                    deposit_amount_eur=deposit,
-                    dietary_tags=tags,
-                    initial_stock=stock,
+                    category_id=category_ids_by_slug[spec.category_slug],
+                    tax_category_id=tax_ids_by_code[spec.tax_code],
+                    sku=spec.sku,
+                    name=spec.name,
+                    slug=spec.slug,
+                    brand=spec.brand,
+                    description=spec.description,
+                    pricing_unit=spec.pricing_unit,
+                    unit_display_label=spec.unit_display_label,
+                    unit_price_incl_vat=spec.unit_price_incl_vat,
+                    deposit_amount_eur=spec.deposit_amount_eur,
+                    dietary_tags=spec.dietary_tags,
+                    image_url=spec.image_url,
+                    initial_stock=spec.initial_stock,
                     now=now,
                     refresh_catalogue=refresh_catalogue,
                 )
@@ -504,7 +546,7 @@ async def seed_local_database(
 
             await session.commit()
             return {
-                "products_seeded": len(products),
+                "products_seeded": len(SEED_PRODUCTS),
                 "slots_ensured": slot_count,
                 "catalogue_refreshed": refresh_catalogue,
                 "customer_email": LOCAL_SEED_CREDENTIALS["customer_email"],

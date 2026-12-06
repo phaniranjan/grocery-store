@@ -1,6 +1,37 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
 import pytest
 from app.config import Settings
-from scripts.seed_local_dev import main, seed_local_database
+from app.modules.catalogue.models import PricingUnit
+from scripts.seed_local_dev import (
+    SEED_PRODUCTS,
+    _upsert_product_and_inventory,
+    main,
+    seed_local_database,
+)
+from sqlalchemy.dialects import postgresql
+
+
+class _FakeProductRow:
+    def __init__(self) -> None:
+        self.id = uuid4()
+
+
+class _CaptureSession:
+    """Minimal AsyncSession stub capturing compiled SQL statements for seed upsert tests."""
+
+    def __init__(self) -> None:
+        self.executed: list[object] = []
+
+    async def execute(self, stmt: object) -> None:
+        self.executed.append(stmt)
+
+    async def scalar(self, stmt: object) -> _FakeProductRow:
+        _ = stmt
+        return _FakeProductRow()
 
 
 @pytest.mark.unit
@@ -38,3 +69,63 @@ def test_seed_local_dev_cli_parses_refresh_catalogue_flag(
     main([])
     main(["--refresh-catalogue"])
     assert captured == [False, True]
+
+
+@pytest.mark.unit
+def test_seed_products_define_distinct_local_webp_assets_that_exist_on_disk() -> None:
+    assert len(SEED_PRODUCTS) == 6
+    web_public = Path(__file__).resolve().parents[3] / "web" / "public"
+    seen_urls: set[str] = set()
+
+    for item in SEED_PRODUCTS:
+        assert item.image_url.startswith("/images/products/")
+        assert item.image_url.endswith(".webp")
+        assert item.slug in item.image_url
+        assert item.image_url not in seen_urls
+        seen_urls.add(item.image_url)
+
+        asset_path = web_public / item.image_url.lstrip("/")
+        assert asset_path.is_file(), f"Missing seeded WebP asset: {asset_path}"
+        assert asset_path.stat().st_size > 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("refresh_catalogue", [False, True])
+async def test_upsert_product_preserves_custom_image_and_backfills_null(
+    refresh_catalogue: bool,
+) -> None:
+    session = _CaptureSession()
+    now = datetime.now(UTC)
+    await _upsert_product_and_inventory(
+        session,  # type: ignore[arg-type]
+        category_id=uuid4(),
+        tax_category_id=uuid4(),
+        sku="IE-DAIRY-001",
+        name="Organic Irish Whole Milk 2L",
+        slug="organic-irish-whole-milk-2l",
+        brand="Clonakilty Creamery",
+        description="Fresh pasture-fed Irish whole milk.",
+        pricing_unit=PricingUnit.UNIT,
+        unit_display_label="2L carton",
+        unit_price_incl_vat=Decimal("2.45"),
+        deposit_amount_eur=Decimal("0.00"),
+        dietary_tags=["organic", "vegetarian"],
+        image_url="/images/products/organic-irish-whole-milk-2l.webp",
+        initial_stock=Decimal("60.000"),
+        now=now,
+        refresh_catalogue=refresh_catalogue,
+    )
+
+    assert len(session.executed) == 2
+    product_sql = str(
+        session.executed[0].compile(  # type: ignore[attr-defined]
+            dialect=postgresql.dialect()  # type: ignore[no-untyped-call]
+        )
+    )
+    assert "ON CONFLICT (sku) DO UPDATE SET" in product_sql
+    assert "coalesce(" in product_sql.lower()
+    if not refresh_catalogue:
+        assert "WHERE products.image_url IS NULL" in product_sql
+        assert "description =" not in product_sql
+    else:
+        assert "description =" in product_sql
