@@ -5,18 +5,24 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-_COMPOSE_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+):-([^}]*)\}")
+_COMPOSE_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+):-([^{}]*)\}")
 
 
 def _interpolate_compose_value(template: str, env: dict[str, str]) -> str:
-    """Resolve Docker Compose `${VAR:-default}` substitutions for unit tests."""
+    """Resolve Docker Compose `${VAR:-default}` (including nested defaults) for unit tests."""
 
     def _replace(match: re.Match[str]) -> str:
         var_name, default = match.group(1), match.group(2)
         value = env.get(var_name)
         return value if value else default
 
-    return _COMPOSE_VAR_RE.sub(_replace, template)
+    current = template
+    for _ in range(5):
+        updated = _COMPOSE_VAR_RE.sub(_replace, current)
+        if updated == current:
+            break
+        current = updated
+    return current
 
 
 @pytest.mark.unit
@@ -25,11 +31,17 @@ def test_docker_compose_defines_postgres_16_localhost_binding_and_healthcheck() 
     assert compose_path.is_file()
 
     data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
-    postgres = data["services"]["postgres"]
-    backend = data["services"]["backend"]
-    worker = data["services"]["worker"]
+    services = data["services"]
+    for service_name, service_cfg in services.items():
+        assert "container_name" not in service_cfg, (
+            f"Compose service '{service_name}' must omit container_name for worktree isolation"
+        )
 
-    assert "container_name" not in postgres
+    postgres = services["postgres"]
+    backend = services["backend"]
+    worker = services["worker"]
+    web = services["web"]
+
     assert postgres["image"] == "postgres:16-alpine"
     assert postgres["restart"] == "unless-stopped"
     assert postgres["environment"] == {
@@ -41,21 +53,65 @@ def test_docker_compose_defines_postgres_16_localhost_binding_and_healthcheck() 
     assert postgres["volumes"] == ["postgres_data:/var/lib/postgresql/data"]
     assert "pg_isready" in str(postgres["healthcheck"]["test"])
     assert "postgres_data" in data["volumes"]
+
+    # Internal container ports and Compose DNS remain invariant regardless of host port overrides
     assert backend["depends_on"] == {"postgres": {"condition": "service_healthy"}}
+    assert backend["ports"] == ["127.0.0.1:${BACKEND_PORT:-8000}:8000"]
     assert "@postgres:5432/" in backend["environment"]["DATABASE_URL"]
+    assert worker["depends_on"] == {"backend": {"condition": "service_healthy"}}
     assert "@postgres:5432/" in worker["environment"]["DATABASE_URL"]
+    assert web["depends_on"] == {"backend": {"condition": "service_healthy"}}
+    assert web["ports"] == ["127.0.0.1:${WEB_PORT:-3000}:3000"]
+    assert web["environment"]["API_BASE_URL"] == "http://backend:8000"
 
 
 @pytest.mark.unit
-def test_docker_compose_postgres_port_configurability_and_no_hardcoded_postgres_name() -> None:
+def test_docker_compose_multi_instance_port_configurability_and_script_isolation() -> None:
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
-    port_spec = compose["services"]["postgres"]["ports"][0]
+    services = compose["services"]
 
-    assert _interpolate_compose_value(port_spec, {}) == "127.0.0.1:5432:5432"
-    assert _interpolate_compose_value(port_spec, {"POSTGRES_PORT": ""}) == "127.0.0.1:5432:5432"
-    assert _interpolate_compose_value(port_spec, {"POSTGRES_PORT": "5433"}) == "127.0.0.1:5433:5432"
+    # Default ports
+    assert _interpolate_compose_value(services["postgres"]["ports"][0], {}) == "127.0.0.1:5432:5432"
+    assert _interpolate_compose_value(services["backend"]["ports"][0], {}) == "127.0.0.1:8000:8000"
+    assert _interpolate_compose_value(services["web"]["ports"][0], {}) == "127.0.0.1:3000:3000"
+    assert (
+        _interpolate_compose_value(services["web"]["environment"]["NEXT_PUBLIC_API_BASE_URL"], {})
+        == "http://localhost:8000"
+    )
+    assert (
+        _interpolate_compose_value(services["web"]["environment"]["APP_ORIGIN"], {})
+        == "http://localhost:3000"
+    )
+
+    # Custom second-worktree ports (5433 / 8001 / 3001) without changing internal service DNS
+    wt2_env = {"POSTGRES_PORT": "5433", "BACKEND_PORT": "8001", "WEB_PORT": "3001"}
+    assert (
+        _interpolate_compose_value(services["postgres"]["ports"][0], wt2_env)
+        == "127.0.0.1:5433:5432"
+    )
+    assert (
+        _interpolate_compose_value(services["backend"]["ports"][0], wt2_env)
+        == "127.0.0.1:8001:8000"
+    )
+    assert _interpolate_compose_value(services["web"]["ports"][0], wt2_env) == "127.0.0.1:3001:3000"
+    assert (
+        _interpolate_compose_value(
+            services["web"]["environment"]["NEXT_PUBLIC_API_BASE_URL"], wt2_env
+        )
+        == "http://localhost:8001"
+    )
+    assert (
+        _interpolate_compose_value(services["web"]["environment"]["APP_ORIGIN"], wt2_env)
+        == "http://localhost:3001"
+    )
+    assert (
+        _interpolate_compose_value(services["backend"]["environment"]["DATABASE_URL"], wt2_env)
+        == "postgresql+asyncpg://grocery_user:grocery_dev_password@postgres:5432/grocery_store"
+    )
+    assert services["web"]["environment"]["API_BASE_URL"] == "http://backend:8000"
 
     for rel_path in (
+        "scripts/doctor.ps1",
         "scripts/setup.ps1",
         "scripts/start.ps1",
         "scripts/stop.ps1",
@@ -63,10 +119,44 @@ def test_docker_compose_postgres_port_configurability_and_no_hardcoded_postgres_
         "README.md",
     ):
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-        assert "grocery-postgres" not in text
+        for legacy_name in (
+            "grocery-postgres",
+            "grocery-backend",
+            "grocery-worker",
+            "grocery-web",
+        ):
+            assert legacy_name not in text
 
     common_ps1 = (REPO_ROOT / "scripts/lib/common.ps1").read_text(encoding="utf-8")
-    assert "compose ps -q postgres" in common_ps1
+    doctor_ps1 = (REPO_ROOT / "scripts/doctor.ps1").read_text(encoding="utf-8")
+    setup_ps1 = (REPO_ROOT / "scripts/setup.ps1").read_text(encoding="utf-8")
+    start_ps1 = (REPO_ROOT / "scripts/start.ps1").read_text(encoding="utf-8")
+    stop_ps1 = (REPO_ROOT / "scripts/stop.ps1").read_text(encoding="utf-8")
+
+    # Compose explicit project scoping across start/setup/stop
+    assert "Get-WorktreeComposeArgs" in common_ps1
+    assert '"-p", $ProjectName' in common_ps1
+    assert "Get-WorktreeComposeArgs" in stop_ps1
+    assert "-ProjectName $portsConfig.ComposeProjectName" in setup_ps1
+    assert "-ProjectName $portsConfig.ComposeProjectName" in start_ps1
+
+    # Fail-closed process ownership & verified startup failure cleanup
+    assert "Stop-StartedWorktreeProcesses" in start_ps1
+    assert "Stop-ProcessTreeById" not in start_ps1
+    assert "Test-WorktreeProcessActive" in start_ps1
+    assert "$portsConfig.BackendHealthUrl" in start_ps1
+    assert "$portsConfig.WebDeepHealthUrl" in start_ps1
+    assert "http://127.0.0.1:8000" not in start_ps1
+    assert "http://localhost:3000" not in start_ps1
+    assert "Stop-WorktreeProcessById" in stop_ps1
+
+    # Fail closed in Test-WorktreeProcessActive (no executable-family fallback)
+    assert '@("python", "python3", "node", "cmd")' not in common_ps1
+
+    # Every Resolve-WorktreePorts caller treats DB port mismatches / errors as blocking
+    for caller_text in (doctor_ps1, setup_ps1, start_ps1, stop_ps1):
+        assert "Resolve-WorktreePorts" in caller_text
+        assert "Errors.Count -gt 0" in caller_text
 
 
 @pytest.mark.unit
@@ -100,8 +190,18 @@ def test_env_example_declares_required_postgres_settings() -> None:
         "POSTGRES_USER=",
         "POSTGRES_PASSWORD=",
         "POSTGRES_PORT=5432",
+        "BACKEND_PORT=8000",
+        "WEB_PORT=3000",
         "DATABASE_URL=postgresql+asyncpg://",
         "JWT_SECRET_KEY=",
         "OUTBOX_ENCRYPTION_KEY=",
     ):
         assert key in env_example
+
+    web_env_example = (REPO_ROOT / "web" / ".env.example").read_text(encoding="utf-8")
+    for web_key in (
+        "NEXT_PUBLIC_API_BASE_URL=http://localhost:8000",
+        "API_BASE_URL=http://127.0.0.1:8000",
+        "APP_ORIGIN=http://localhost:3000",
+    ):
+        assert web_key in web_env_example

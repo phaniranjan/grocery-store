@@ -25,7 +25,6 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: grocery-backend
     restart: unless-stopped
     depends_on:
       postgres:
@@ -76,7 +75,6 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: grocery-worker
     restart: unless-stopped
     depends_on:
       backend:
@@ -110,21 +108,20 @@ services:
       context: ./web
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:${BACKEND_PORT:-8000}}
         NEXT_PUBLIC_APP_ENV: ${NEXT_PUBLIC_APP_ENV:-local}
-    container_name: grocery-web
     restart: unless-stopped
     depends_on:
       backend:
         condition: service_healthy
     environment:
       NODE_ENV: development
-      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:${BACKEND_PORT:-8000}}
       API_BASE_URL: http://backend:8000
       NEXT_PUBLIC_APP_ENV: ${NEXT_PUBLIC_APP_ENV:-local}
       WEB_SESSION_SECRET: ${WEB_SESSION_SECRET:-dev-insecure-web-session-secret-change-in-prod-32chars}
       WEB_SESSION_KEY_VERSION: ${WEB_SESSION_KEY_VERSION:-v1}
-      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:${WEB_PORT:-3000}}
     command: ["npm", "run", "dev", "--", "-H", "0.0.0.0", "-p", "3000"]
     ports:
       - "127.0.0.1:${WEB_PORT:-3000}:3000"

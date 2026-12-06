@@ -314,4 +314,64 @@ describe("CSRF same-origin validation", () => {
       ),
     ).toBe(false);
   });
+
+  it("enforces exact port matching for APP_ORIGIN and Host across multi-instance worktrees", () => {
+    vi.stubEnv("APP_ORIGIN", "http://localhost:3001");
+    try {
+      expect(
+        validateSameOriginRequest(
+          new Request("http://localhost:3001/api/cart/items", {
+            method: "POST",
+            headers: {
+              Origin: "http://localhost:3001",
+              Host: "localhost:3001",
+            },
+          }),
+        ),
+      ).toBe(true);
+
+      expect(
+        validateSameOriginRequest(
+          new Request("http://localhost:3001/api/cart/items", {
+            method: "POST",
+            headers: {
+              Origin: "http://localhost:3000",
+              Host: "localhost:3001",
+            },
+          }),
+        ),
+      ).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    vi.stubEnv("APP_ORIGIN", "");
+    try {
+      expect(
+        validateSameOriginRequest(
+          new Request("http://localhost:3001/api/cart/items", {
+            method: "POST",
+            headers: {
+              Origin: "http://localhost:3001",
+              Host: "localhost:3001",
+            },
+          }),
+        ),
+      ).toBe(true);
+
+      expect(
+        validateSameOriginRequest(
+          new Request("http://localhost:3001/api/cart/items", {
+            method: "POST",
+            headers: {
+              Origin: "http://localhost:3000",
+              Host: "localhost:3001",
+            },
+          }),
+        ),
+      ).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

@@ -81,7 +81,23 @@ Add `-StopPostgres` if you also want to stop the Compose `postgres` container (v
 powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1 -StopPostgres
 ```
 
-### 4. Local URLs, Health Checks, and Seeded Accounts
+### 4. Running Multiple Worktrees Simultaneously
+
+To run a second worktree alongside the default ports (`5432` / `8000` / `3000`):
+
+1. In the second worktree's `.env`, set unique ports and keep `DATABASE_URL` synchronized with `POSTGRES_PORT`:
+   ```dotenv
+   POSTGRES_PORT=5433
+   DATABASE_URL=postgresql+asyncpg://grocery_user:grocery_dev_password@localhost:5433/grocery_store
+   BACKEND_PORT=8001
+   WEB_PORT=3001
+   # Optional if both worktrees share the same folder name:
+   COMPOSE_PROJECT_NAME=grocery-store-wt2
+   ```
+2. In the second worktree's `web/.env.local`, align `NEXT_PUBLIC_API_BASE_URL=http://localhost:8001`, `API_BASE_URL=http://127.0.0.1:8001`, and `APP_ORIGIN=http://localhost:3001` (note `.\scripts\start.ps1` also aligns child web env vars automatically when `BACKEND_PORT`/`WEB_PORT` or `-BackendPort`/`-WebPort` are set).
+3. Run `.\scripts\setup.ps1` and `.\scripts\start.ps1` in the second worktree. Each worktree tracks its own `.local\runtime.json` PIDs and Compose project without interfering with the other.
+
+### 5. Local URLs, Health Checks, and Seeded Accounts
 
 - **Storefront**: http://localhost:3000
 - **Admin Login**: http://localhost:3000/admin/login
