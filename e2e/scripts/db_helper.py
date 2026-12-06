@@ -46,6 +46,9 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         "idempotency_keys": [],
         "outbox_jobs": [],
         "inventory_movements": [],
+        "refunds": [],
+        "substitutions": [],
+        "delivery_attempts": [],
     }
     if user_row is None:
         return empty_result
@@ -144,7 +147,9 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
     outbox_rows = (
         await conn.fetch(
             """
-            SELECT id, job_type, dedupe_key, status, payload->>'order_id' AS order_id_in_payload
+            SELECT id, job_type, dedupe_key, status,
+                   payload->>'event' AS event,
+                   payload->>'order_id' AS order_id_in_payload
             FROM outbox_jobs
             WHERE payload->>'order_id' = ANY($1::text[])
             ORDER BY next_retry_at ASC, id ASC
@@ -152,6 +157,50 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
             order_id_strs,
         )
         if order_id_strs
+        else []
+    )
+
+    refund_rows = (
+        await conn.fetch(
+            """
+            SELECT id, order_id, stripe_refund_id, amount, reason, status
+            FROM refunds
+            WHERE order_id = ANY($1::uuid[])
+            ORDER BY created_at ASC, id ASC
+            """,
+            order_ids,
+        )
+        if order_ids
+        else []
+    )
+
+    substitution_rows = (
+        await conn.fetch(
+            """
+            SELECT sr.id, oi.order_id, sr.order_item_id, sr.original_product_id,
+                   sr.substitute_product_id, sr.substitute_name_snapshot, sr.refund_delta_eur
+            FROM substitution_records sr
+            JOIN order_items oi ON oi.id = sr.order_item_id
+            WHERE oi.order_id = ANY($1::uuid[])
+            ORDER BY sr.created_at ASC
+            """,
+            order_ids,
+        )
+        if order_ids
+        else []
+    )
+
+    delivery_attempt_rows = (
+        await conn.fetch(
+            """
+            SELECT id, order_id, attempt_number, driver_name, outcome, failure_reason
+            FROM delivery_attempts
+            WHERE order_id = ANY($1::uuid[])
+            ORDER BY attempt_number ASC
+            """,
+            order_ids,
+        )
+        if order_ids
         else []
     )
 
@@ -197,6 +246,9 @@ async def _inspect_customer(conn: asyncpg.Connection, email: str) -> dict[str, A
         "idempotency_keys": idempotency_keys,
         "outbox_jobs": [dict(r) for r in outbox_rows],
         "inventory_movements": [dict(r) for r in movement_rows],
+        "refunds": [dict(r) for r in refund_rows],
+        "substitutions": [dict(r) for r in substitution_rows],
+        "delivery_attempts": [dict(r) for r in delivery_attempt_rows],
     }
 
 
