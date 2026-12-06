@@ -730,3 +730,66 @@ async def test_reconcile_revalidates_refund_lease_under_row_lock_before_finaliza
     assert target_after.status == RefundStatus.PENDING.value
     assert target_after.locked_by == "live-refund-worker"
     assert state.payments[order_id].amount_refunded == Decimal("0.00")
+
+
+@pytest.mark.unit
+async def test_stripe_gateway_list_paginated_rejects_incomplete_or_stalled_cursors() -> None:
+    import httpx
+    from app.modules.checkout.gateway import StripeHttpPaymentGateway
+
+    t0 = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 4, 0, 0, tzinfo=UTC)
+
+    # Case 1: has_more=True with empty data page must raise instead of returning truncated list
+    def _empty_has_more_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [], "has_more": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_empty_has_more_handler)
+    ) as client_empty:
+        gw_empty = StripeHttpPaymentGateway(secret_key="sk_test_123", http_client=client_empty)
+        with pytest.raises(ExternalServiceUnavailableError) as empty_exc:
+            await gw_empty.list_payment_intents(created_gte=t0, created_lt=t1)
+        assert empty_exc.value.code == "PAYMENT_STATUS_UNCERTAIN"
+
+    # Case 2: Repeated starting_after cursor must fail closed instead of breaking early
+    def _stalled_cursor_handler(request: httpx.Request) -> httpx.Response:
+        if "starting_after" not in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "re_page_1",
+                            "payment_intent": "pi_1",
+                            "status": "succeeded",
+                            "amount": 500,
+                            "currency": "eur",
+                        }
+                    ],
+                    "has_more": True,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "re_page_1",
+                        "payment_intent": "pi_1",
+                        "status": "succeeded",
+                        "amount": 500,
+                        "currency": "eur",
+                    }
+                ],
+                "has_more": True,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_stalled_cursor_handler)
+    ) as client_stalled:
+        gw_stalled = StripeHttpPaymentGateway(secret_key="sk_test_123", http_client=client_stalled)
+        with pytest.raises(ExternalServiceUnavailableError) as stalled_exc:
+            await gw_stalled.list_refunds(created_gte=t0, created_lt=t1)
+        assert stalled_exc.value.code == "PAYMENT_STATUS_UNCERTAIN"

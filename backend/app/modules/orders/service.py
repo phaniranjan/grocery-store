@@ -856,10 +856,36 @@ class OrdersService:
                 if promo is not None and promo.current_uses > 0:
                     promo.current_uses -= 1
 
+        payment = await repo.get_payment_by_order_id(order.id, for_update=True)
+        if payment is None or payment.status not in (
+            PaymentStatus.SUCCEEDED.value,
+            PaymentStatus.PARTIALLY_REFUNDED.value,
+            PaymentStatus.REFUNDED.value,
+        ):
+            raise ConflictError(
+                "Order does not have a captured payment eligible for refund.",
+                code="INVALID_PAYMENT_STATE",
+            )
+        existing_refunds = await repo.list_refunds_for_order(order.id, for_update=True)
+        if any(r.status == RefundStatus.PENDING.value for r in existing_refunds):
+            raise ConflictError(
+                "Cannot cancel order while a refund is pending or quarantined.",
+                code="PENDING_REFUND_IN_PROGRESS",
+            )
+        succeeded_sum = quantize_eur(
+            sum(
+                (r.amount for r in existing_refunds if r.status == RefundStatus.SUCCEEDED.value),
+                start=ZERO_EUR,
+            )
+        )
+        remaining_refundable = max(
+            ZERO_EUR,
+            quantize_eur(quantize_eur(payment.amount_captured) - succeeded_sum),
+        )
         pending_refund = await self._prepare_refund_in_tx(
             repo,
             order=order,
-            refund_amount=quantize_eur(order.total_amount),
+            refund_amount=remaining_refundable,
             reason=refund_reason,
             actor_user_id=actor_user_id,
             now=now,

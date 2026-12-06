@@ -1,7 +1,9 @@
-import { expect, type Page } from "@playwright/test";
+import { createHmac } from "node:crypto";
+import { expect, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
 
 export const FAKE_STRIPE_ORIGIN =
   process.env.E2E_FAKE_STRIPE_ORIGIN?.trim() || "http://127.0.0.1:8002";
+export const E2E_STRIPE_WEBHOOK_SECRET = "whsec_test_e2e_mock";
 
 export type MockConfirmStep =
   | { type: "card_declined"; message?: string }
@@ -50,9 +52,76 @@ export async function setFakeStripeIntentStatus(params: {
   expect(resp.ok).toBe(true);
 }
 
+export async function queueFakeStripeRefundRule(rule: Record<string, unknown>): Promise<void> {
+  const resp = await fetch(`${FAKE_STRIPE_ORIGIN}/__control/queue-refund-rule`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(rule),
+  });
+  expect(resp.ok).toBe(true);
+}
+
+export async function setFakeStripeRefundStatus(params: {
+  refundId: string;
+  status: "pending" | "succeeded" | "failed" | "canceled";
+}): Promise<void> {
+  const resp = await fetch(`${FAKE_STRIPE_ORIGIN}/__control/set-refund-status`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      refund_id: params.refundId,
+      status: params.status,
+    }),
+  });
+  expect(resp.ok).toBe(true);
+}
+
+export async function createFakeStripeExternalRefund(params: {
+  paymentIntentId: string;
+  amountCents: number;
+  status?: "succeeded" | "pending";
+  createdTs?: number;
+}): Promise<{ id: string; amount: number; status: string }> {
+  const resp = await fetch(`${FAKE_STRIPE_ORIGIN}/__control/create-external-refund`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      payment_intent_id: params.paymentIntentId,
+      amount_cents: params.amountCents,
+      status: params.status ?? "succeeded",
+      created_ts: params.createdTs,
+    }),
+  });
+  expect(resp.ok).toBe(true);
+  return (await resp.json()) as { id: string; amount: number; status: string };
+}
+
+export async function sendSignedStripeWebhook(
+  request: APIRequestContext,
+  eventPayload: Record<string, unknown>,
+  backendBaseUrl: string,
+  secret: string = E2E_STRIPE_WEBHOOK_SECRET,
+): Promise<APIResponse> {
+  const rawBody = JSON.stringify(eventPayload);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = createHmac("sha256", secret)
+    .update(`${timestamp}.${rawBody}`, "utf-8")
+    .digest("hex");
+  return request.post(`${backendBaseUrl}/api/v1/webhooks/stripe`, {
+    headers: {
+      "Content-Type": "application/json",
+      "Stripe-Signature": `t=${timestamp},v1=${signature}`,
+    },
+    data: rawBody,
+  });
+}
+
 export async function inspectFakeStripeServer(): Promise<{
   create_calls: number;
   retrieve_calls: number;
+  refund_create_calls: number;
+  refund_retrieve_calls: number;
+  refund_list_calls: number;
   intents_by_id: Record<
     string,
     {
@@ -64,12 +133,26 @@ export async function inspectFakeStripeServer(): Promise<{
       metadata: Record<string, string>;
     }
   >;
+  refunds_by_id: Record<
+    string,
+    {
+      id: string;
+      amount: number;
+      currency: string;
+      payment_intent: string;
+      status: string;
+      metadata: Record<string, string>;
+    }
+  >;
 }> {
   const resp = await fetch(`${FAKE_STRIPE_ORIGIN}/__control/inspect`, { method: "GET" });
   expect(resp.ok).toBe(true);
   return (await resp.json()) as {
     create_calls: number;
     retrieve_calls: number;
+    refund_create_calls: number;
+    refund_retrieve_calls: number;
+    refund_list_calls: number;
     intents_by_id: Record<
       string,
       {
@@ -78,6 +161,17 @@ export async function inspectFakeStripeServer(): Promise<{
         amount: number;
         amount_received: number;
         currency: string;
+        metadata: Record<string, string>;
+      }
+    >;
+    refunds_by_id: Record<
+      string,
+      {
+        id: string;
+        amount: number;
+        currency: string;
+        payment_intent: string;
+        status: string;
         metadata: Record<string, string>;
       }
     >;

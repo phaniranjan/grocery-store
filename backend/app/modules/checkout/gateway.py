@@ -663,6 +663,7 @@ class StripeHttpPaymentGateway:
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         starting_after: str | None = None
+        seen_cursors: set[str] = set()
         gte_ts = str(int(created_gte.timestamp()))
         lt_ts = str(int(created_lt.timestamp()))
 
@@ -687,18 +688,35 @@ class StripeHttpPaymentGateway:
                     f"Invalid JSON returned from Stripe {path}.",
                     code="PAYMENT_STATUS_UNCERTAIN",
                 ) from exc
-            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            raw_data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(body, dict) or not isinstance(raw_data, list):
                 raise ExternalServiceUnavailableError(
                     f"Unexpected Stripe list response structure from {path}.",
                     code="PAYMENT_STATUS_UNCERTAIN",
                 )
-            page = [item for item in body["data"] if isinstance(item, dict)]
+            page: list[dict[str, Any]] = []
+            for item in raw_data:
+                if not isinstance(item, dict):
+                    raise ExternalServiceUnavailableError(
+                        f"Unexpected item in Stripe {path} data list.",
+                        code="PAYMENT_STATUS_UNCERTAIN",
+                    )
+                page.append(item)
             results.extend(page)
-            if not body.get("has_more") or not page:
+            if not body.get("has_more"):
                 break
+            if not page:
+                raise ExternalServiceUnavailableError(
+                    f"Stripe {path} reported has_more=true with an empty page.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
             last_id = page[-1].get("id")
-            if not isinstance(last_id, str) or not last_id:
-                break
+            if not isinstance(last_id, str) or not last_id or last_id in seen_cursors:
+                raise ExternalServiceUnavailableError(
+                    f"Stripe {path} pagination cursor failed to advance.",
+                    code="PAYMENT_STATUS_UNCERTAIN",
+                )
+            seen_cursors.add(last_id)
             starting_after = last_id
 
         return results

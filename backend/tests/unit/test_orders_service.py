@@ -1258,3 +1258,73 @@ async def test_orders_refund_distinguishes_definitive_rejection_from_uncertain_t
     assert unc_refund.status == RefundStatus.SUCCEEDED.value
     assert state.payments[order_unc_id].status == PaymentStatus.REFUNDED.value
     assert any(j.dedupe_key == f"order_cancelled:{order_unc_id}" for j in state.outbox_jobs)
+
+
+@pytest.mark.unit
+async def test_cancel_confirmed_order_after_partial_refund_refunds_only_remaining_balance() -> None:
+    from app.modules.payments.models import RefundModel
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    payment = state.payments[order_id]
+    # Simulate an earlier €5.00 goodwill partial manual refund on captured order payment
+    prior_refund = RefundModel(
+        id=uuid4(),
+        payment_id=payment.id,
+        order_id=order_id,
+        stripe_refund_id="re_prior_goodwill",
+        amount=Decimal("5.00"),
+        reason="Goodwill partial refund",
+        status=RefundStatus.SUCCEEDED.value,
+        initiated_by_user_id=uuid4(),
+        created_at=now,
+    )
+    state.refunds.append(prior_refund)
+    payment.amount_refunded = Decimal("5.00")
+    payment.status = PaymentStatus.PARTIALLY_REFUNDED.value
+
+    gw = _RecordingStripeGateway()
+    svc, _ = _build_service(state, gw)
+
+    cancelled = await svc.cancel_customer_order(user_id, order_id, CustomerOrderCancelRequest())
+    assert cancelled.status == OrderStatus.CANCELLED
+    assert cancelled.payment is not None
+    assert cancelled.payment.status == PaymentStatus.REFUNDED
+    assert cancelled.payment.amount_refunded == payment.amount_captured
+    assert len(gw.refunds_created) == 1
+    expected_remaining_cents = int((payment.amount_captured - Decimal("5.00")) * 100)
+    assert gw.refunds_created[0]["amount_cents"] == expected_remaining_cents
+
+    # Pending refund on an order must block cancellation until converged
+    order_pending_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    state.refunds.append(
+        RefundModel(
+            id=uuid4(),
+            payment_id=state.payments[order_pending_id].id,
+            order_id=order_pending_id,
+            stripe_refund_id="re_inflight",
+            amount=Decimal("4.00"),
+            reason="In flight",
+            status=RefundStatus.PENDING.value,
+            initiated_by_user_id=uuid4(),
+            created_at=now,
+        )
+    )
+    with pytest.raises(ConflictError) as pending_exc:
+        await svc.cancel_customer_order(user_id, order_pending_id, CustomerOrderCancelRequest())
+    assert pending_exc.value.code == "PENDING_REFUND_IN_PROGRESS"
