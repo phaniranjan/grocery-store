@@ -18,7 +18,7 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
         Skip to content
       </a>
 
-      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:px-6 lg:px-8">
+      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-4 gap-y-2.5 px-4 py-3 sm:px-6 lg:px-8">
         <div className="flex items-center gap-3">
           <Link
             href="/"
@@ -35,9 +35,58 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
           {isAdmin ? <Badge tone="amber">Operations Portal</Badge> : null}
         </div>
 
+        {!isAdmin ? (
+          <form
+            role="search"
+            aria-label="Catalogue search"
+            action="/catalogue"
+            method="get"
+            className="order-last w-full lg:order-none lg:mx-2 lg:max-w-md lg:flex-1"
+          >
+            <div className="relative">
+              <label htmlFor="header-catalogue-search" className="sr-only">
+                Search catalogue
+              </label>
+              <input
+                id="header-catalogue-search"
+                type="search"
+                name="q"
+                placeholder="Search fresh produce, dairy, bakery..."
+                className="h-10 w-full rounded-full border border-stone-300 bg-surface-canvas pl-4 pr-11 text-sm text-stone-900 placeholder:text-stone-500 transition-colors focus:border-brand-600 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              />
+              <button
+                type="submit"
+                aria-label="Search catalogue"
+                className="absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-1"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 20 20"
+                  fill="none"
+                  className="h-4 w-4"
+                >
+                  <circle
+                    cx="9"
+                    cy="9"
+                    r="5.5"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  />
+                  <path
+                    d="m13.2 13.2 3.3 3.3"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </form>
+        ) : null}
+
         <nav
           aria-label={isAdmin ? "Admin navigation" : "Storefront navigation"}
-          className="flex flex-wrap items-center gap-2 sm:gap-4"
+          className="flex flex-wrap items-center gap-2 sm:gap-3"
         >
           {isAdmin ? (
             <>
@@ -68,9 +117,6 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
             </>
           ) : (
             <>
-              <span className="hidden text-xs font-medium text-stone-600 sm:inline">
-                Home Delivery &amp; Store Collection
-              </span>
               <Link
                 href="/catalogue"
                 className="rounded-lg px-3 py-2 text-sm font-semibold text-brand-700 hover:bg-brand-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
@@ -80,7 +126,7 @@ export function SiteHeader({ variant }: SiteHeaderProps) {
               <CartHeaderBadge />
               <Link
                 href="/admin/login"
-                className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                className="rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
               >
                 Staff Portal
               </Link>
