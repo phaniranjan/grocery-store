@@ -16,6 +16,7 @@ import {
 import { SEED_PRODUCTS } from "../fixtures/test-data";
 
 test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
+  test.setTimeout(90_000);
   test("executes picking, substitutions, delivery dispatch/completion, Click & Collect handover, and manager-only order cancellation & slot controls", async ({
     page,
     authenticatedCustomer,

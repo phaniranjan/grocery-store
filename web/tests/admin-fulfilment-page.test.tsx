@@ -6,6 +6,7 @@ import type { AuthenticatedUser } from "@/lib/auth/roles";
 import type {
   CollectionQueueItemResponse,
   DeliveryManifestItemResponse,
+  OrderDetailResponse,
   SlotResponse,
 } from "@/lib/ops/types";
 
@@ -54,6 +55,92 @@ const FIRST_SLOT: SlotResponse = {
 };
 
 const SAMPLE_SLOTS: SlotResponse[] = [FIRST_SLOT];
+
+function makeDeliveryOrderDetailResponse(
+  item: DeliveryManifestItemResponse,
+): OrderDetailResponse {
+  return {
+    id: item.order_id,
+    order_number: item.order_number,
+    customer_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    slot_id: item.slot_id,
+    slot: item.slot,
+    promotion_id: null,
+    fulfilment_type: "DELIVERY",
+    status: item.order_status,
+    item_count: item.item_count,
+    subtotal_incl_vat: item.total_amount,
+    delivery_fee_incl_vat: "0.00",
+    delivery_fee_vat: "0.00",
+    deposit_total: "0.00",
+    discount_amount: "0.00",
+    vat_total: "0.00",
+    total_amount: item.total_amount,
+    customer_notes: item.customer_notes,
+    version: 2,
+    created_at: item.order_created_at,
+    updated_at: item.order_created_at,
+    items: [],
+    delivery_fulfilment: {
+      recipient_name: item.recipient_name,
+      phone: item.phone,
+      line_1: item.line_1,
+      line_2: item.line_2,
+      city: item.city,
+      county: item.county,
+      eircode: item.eircode,
+      delivery_notes: item.delivery_notes,
+      status: item.delivery_status,
+      driver_name: item.driver_name,
+      dispatched_at: item.dispatched_at,
+      delivered_at: item.delivered_at,
+      pii_masked_at: null,
+      attempts: [],
+    },
+    collection_fulfilment: null,
+    payment: null,
+    status_history: [],
+  };
+}
+
+function makeCollectionOrderDetailResponse(
+  item: CollectionQueueItemResponse,
+): OrderDetailResponse {
+  return {
+    id: item.order_id,
+    order_number: item.order_number,
+    customer_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    slot_id: item.slot_id,
+    slot: item.slot,
+    promotion_id: null,
+    fulfilment_type: "COLLECTION",
+    status: item.order_status,
+    item_count: item.item_count,
+    subtotal_incl_vat: item.total_amount,
+    delivery_fee_incl_vat: "0.00",
+    delivery_fee_vat: "0.00",
+    deposit_total: "0.00",
+    discount_amount: "0.00",
+    vat_total: "0.00",
+    total_amount: item.total_amount,
+    customer_notes: item.customer_notes,
+    version: 2,
+    created_at: item.order_created_at,
+    updated_at: item.order_created_at,
+    items: [],
+    delivery_fulfilment: null,
+    collection_fulfilment: {
+      pickup_code: item.pickup_code,
+      staging_zone: item.staging_zone,
+      status: item.collection_status,
+      ready_at: item.ready_at,
+      collected_at: item.collected_at,
+      verified_by_user_id: item.verified_by_user_id,
+    },
+    payment: null,
+    status_history: [],
+  };
+}
 
 describe("AdminFulfilmentWorkspace", () => {
   beforeEach(() => {
@@ -129,7 +216,10 @@ describe("AdminFulfilmentWorkspace", () => {
           driver_name: "Sean Driver",
           attempt_count: 1,
         };
-        return new Response(JSON.stringify(deliveryItem), { status: 200 });
+        return new Response(
+          JSON.stringify(makeDeliveryOrderDetailResponse(deliveryItem)),
+          { status: 200 },
+        );
       }
       if (url === `/api/admin/fulfilment/deliveries/${DELIV_ORDER_ID}/complete` && method === "PATCH") {
         deliveryItem = {
@@ -137,7 +227,10 @@ describe("AdminFulfilmentWorkspace", () => {
           order_status: "DELIVERED",
           delivery_status: "DELIVERED",
         };
-        return new Response(JSON.stringify(deliveryItem), { status: 200 });
+        return new Response(
+          JSON.stringify(makeDeliveryOrderDetailResponse(deliveryItem)),
+          { status: 200 },
+        );
       }
       if (url.startsWith("/api/admin/fulfilment/collections?") && method === "GET") {
         return new Response(
@@ -152,7 +245,10 @@ describe("AdminFulfilmentWorkspace", () => {
           collection_status: "READY",
           staging_zone: "Chilled-B1",
         };
-        return new Response(JSON.stringify(collectionItem), { status: 200 });
+        return new Response(
+          JSON.stringify(makeCollectionOrderDetailResponse(collectionItem)),
+          { status: 200 },
+        );
       }
       if (url === `/api/admin/fulfilment/collections/${COLL_ORDER_ID}/collect` && method === "POST") {
         collectionItem = {
@@ -160,7 +256,10 @@ describe("AdminFulfilmentWorkspace", () => {
           order_status: "COLLECTED",
           collection_status: "COLLECTED",
         };
-        return new Response(JSON.stringify(collectionItem), { status: 200 });
+        return new Response(
+          JSON.stringify(makeCollectionOrderDetailResponse(collectionItem)),
+          { status: 200 },
+        );
       }
       return new Response("Not found", { status: 404 });
     });

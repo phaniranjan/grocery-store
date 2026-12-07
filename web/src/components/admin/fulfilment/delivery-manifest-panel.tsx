@@ -19,6 +19,7 @@ import type {
   DeliveryFulfilmentStatus,
   DeliveryManifestItemResponse,
   DeliveryManifestListResponse,
+  OrderDetailResponse,
   OrderStatus,
   SlotResponse,
 } from "@/lib/ops/types";
@@ -145,15 +146,30 @@ export function DeliveryManifestPanel({
         onErrorMessage(await parseOpsBffError(response, "Unable to dispatch delivery."));
         return;
       }
-      const updated = (await response.json()) as DeliveryManifestItemResponse;
+      const updated = (await response.json()) as OrderDetailResponse;
+      const updatedDriver =
+        updated.delivery_fulfilment?.driver_name ?? driverNameInput.trim();
       setItems((prev) =>
-        prev.map((row) => (row.order_id === updated.order_id ? updated : row)),
+        prev.map((row) =>
+          row.order_id === updated.id
+            ? {
+                ...row,
+                order_status: updated.status,
+                delivery_status: updated.delivery_fulfilment?.status ?? row.delivery_status,
+                driver_name: updatedDriver,
+                dispatched_at: updated.delivery_fulfilment?.dispatched_at ?? row.dispatched_at,
+                delivered_at: updated.delivery_fulfilment?.delivered_at ?? row.delivered_at,
+                attempt_count:
+                  updated.delivery_fulfilment?.attempts?.length ?? row.attempt_count + 1,
+              }
+            : row,
+        ),
       );
       setDispatchOrderId(null);
       setDriverNameInput("");
       setDispatchNoteInput("");
       onStatusMessage(
-        `Dispatched ${updated.order_number} with driver ${updated.driver_name ?? "assigned"}.`,
+        `Dispatched ${updated.order_number} with driver ${updatedDriver}.`,
       );
     } catch {
       onErrorMessage("Network error while dispatching delivery.");
@@ -191,9 +207,22 @@ export function DeliveryManifestPanel({
         onErrorMessage(await parseOpsBffError(response, "Unable to complete delivery."));
         return;
       }
-      const updated = (await response.json()) as DeliveryManifestItemResponse;
+      const updated = (await response.json()) as OrderDetailResponse;
       setItems((prev) =>
-        prev.map((row) => (row.order_id === updated.order_id ? updated : row)),
+        prev.map((row) =>
+          row.order_id === updated.id
+            ? {
+                ...row,
+                order_status: updated.status,
+                delivery_status: updated.delivery_fulfilment?.status ?? row.delivery_status,
+                driver_name: updated.delivery_fulfilment?.driver_name ?? row.driver_name,
+                dispatched_at: updated.delivery_fulfilment?.dispatched_at ?? row.dispatched_at,
+                delivered_at: updated.delivery_fulfilment?.delivered_at ?? row.delivered_at,
+                attempt_count:
+                  updated.delivery_fulfilment?.attempts?.length ?? row.attempt_count,
+              }
+            : row,
+        ),
       );
       setFailOrderId(null);
       onStatusMessage(

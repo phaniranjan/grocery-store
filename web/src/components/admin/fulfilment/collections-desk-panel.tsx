@@ -19,6 +19,7 @@ import type {
   CollectionFulfilmentStatus,
   CollectionQueueItemResponse,
   CollectionQueueListResponse,
+  OrderDetailResponse,
   OrderStatus,
   SlotResponse,
 } from "@/lib/ops/types";
@@ -144,15 +145,32 @@ export function CollectionsDeskPanel({
         onErrorMessage(await parseOpsBffError(response, "Unable to mark order ready."));
         return;
       }
-      const updated = (await response.json()) as CollectionQueueItemResponse;
+      const updated = (await response.json()) as OrderDetailResponse;
+      const updatedZone =
+        updated.collection_fulfilment?.staging_zone ?? stagingZoneInput.trim();
       setItems((prev) =>
-        prev.map((row) => (row.order_id === updated.order_id ? updated : row)),
+        prev.map((row) =>
+          row.order_id === updated.id
+            ? {
+                ...row,
+                order_status: updated.status,
+                collection_status:
+                  updated.collection_fulfilment?.status ?? row.collection_status,
+                staging_zone: updatedZone,
+                ready_at: updated.collection_fulfilment?.ready_at ?? row.ready_at,
+                collected_at: updated.collection_fulfilment?.collected_at ?? row.collected_at,
+                verified_by_user_id:
+                  updated.collection_fulfilment?.verified_by_user_id ??
+                  row.verified_by_user_id,
+              }
+            : row,
+        ),
       );
       setReadyOrderId(null);
       setStagingZoneInput("");
       setReadyNoteInput("");
       onStatusMessage(
-        `${updated.order_number} staged at ${updated.staging_zone ?? "desk"} and Ready for Pickup.`,
+        `${updated.order_number} staged at ${updatedZone} and Ready for Pickup.`,
       );
     } catch {
       onErrorMessage("Network error while staging collection order.");
@@ -191,9 +209,24 @@ export function CollectionsDeskPanel({
         onErrorMessage(await parseOpsBffError(response, "Unable to verify pickup handover."));
         return;
       }
-      const updated = (await response.json()) as CollectionQueueItemResponse;
+      const updated = (await response.json()) as OrderDetailResponse;
       setItems((prev) =>
-        prev.map((row) => (row.order_id === updated.order_id ? updated : row)),
+        prev.map((row) =>
+          row.order_id === updated.id
+            ? {
+                ...row,
+                order_status: updated.status,
+                collection_status:
+                  updated.collection_fulfilment?.status ?? row.collection_status,
+                staging_zone: updated.collection_fulfilment?.staging_zone ?? row.staging_zone,
+                ready_at: updated.collection_fulfilment?.ready_at ?? row.ready_at,
+                collected_at: updated.collection_fulfilment?.collected_at ?? row.collected_at,
+                verified_by_user_id:
+                  updated.collection_fulfilment?.verified_by_user_id ??
+                  row.verified_by_user_id,
+              }
+            : row,
+        ),
       );
       setCollectOrderId(null);
       setVerifyCodeInput("");
