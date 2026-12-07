@@ -6,14 +6,20 @@ import argparse
 import json
 import os
 import posixpath
+import re
 import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 ALL_L2_TARGET = "tests/integration"
+
+SAFE_L2_TARGET_RE = re.compile(r"^tests/integration(?:/test_[A-Za-z0-9_]+\.py)?$")
+SAFE_L3_SPEC_RE = re.compile(r"^specs/[A-Za-z0-9_.-]+\.spec\.ts$")
+SAFE_DISPLAY_RE = re.compile(r"[^A-Za-z0-9_./:-]+")
 
 AUTH_L2 = (
     "tests/integration/test_auth_postgres.py",
@@ -180,11 +186,13 @@ class CiPlan:
             "run_l1_openapi": "true" if self.run_l1_openapi else "false",
             "run_l2_integration": "true" if self.run_l2_integration else "false",
             "l2_full": "true" if self.l2_full else "false",
-            "l2_pytest_targets": " ".join(self.l2_pytest_targets),
+            "l2_pytest_targets_json": json.dumps(
+                list(self.l2_pytest_targets), separators=(",", ":")
+            ),
             "run_alembic_cycle": "true" if self.run_alembic_cycle else "false",
             "run_l3_e2e": "true" if self.run_l3_e2e else "false",
             "l3_full": "true" if self.l3_full else "false",
-            "l3_e2e_specs": " ".join(self.l3_e2e_specs),
+            "l3_e2e_specs_json": json.dumps(list(self.l3_e2e_specs), separators=(",", ":")),
             "l3_shard_count": str(self.l3_shard_count),
             "l3_shards_json": self.l3_shards_json,
             "reason": self.reason,
@@ -192,11 +200,27 @@ class CiPlan:
 
 
 def _normalize_path(raw: str) -> str:
-    return posixpath.normpath(raw.strip().replace("\\", "/")).lstrip("./")
+    norm = posixpath.normpath(raw.strip().replace("\\", "/"))
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return "" if norm == "." else norm
+
+
+def _safe_display_token(raw: str) -> str:
+    cleaned = SAFE_DISPLAY_RE.sub("_", raw).strip("_")
+    return cleaned[:120] if cleaned else "path"
+
+
+def _is_valid_l2_target(rel: str) -> bool:
+    return bool(SAFE_L2_TARGET_RE.fullmatch(rel)) and ".." not in rel
+
+
+def _is_valid_l3_spec(rel: str) -> bool:
+    return bool(SAFE_L3_SPEC_RE.fullmatch(rel)) and ".." not in rel
 
 
 def _is_docs_only_file(path: str) -> bool:
-    if path.startswith("scripts/") or path.startswith(".github/"):
+    if path.startswith("scripts/") or path.startswith(".github/") or "\n" in path or "\r" in path:
         return False
     return path.endswith(".md") or path in {"LICENSE", ".gitignore", ".editorconfig"}
 
@@ -213,6 +237,8 @@ def _needs_openapi_check(path: str) -> bool:
 
 
 def _needs_full_escalation(path: str) -> bool:
+    if "\n" in path or "\r" in path or "\x00" in path:
+        return True
     if path in FULL_ESCALATION_FILES:
         return True
     if path.startswith("web/next.config.") or path.startswith("web/vitest."):
@@ -364,20 +390,26 @@ def _match_domain(path: str) -> tuple[set[str], set[str], list[str], bool]:
     if domains:
         return l2, l3, domains, True
 
-    # Direct integration test edit: run that exact file in L2.
-    if path.startswith("backend/tests/integration/test_") and path.endswith(".py"):
-        l2.add(path.removeprefix("backend/"))
-        return l2, l3, ["direct_integration_test"], True
+    # Direct integration test edit: strictly validate filename before accepting.
+    if path.startswith("backend/tests/integration/"):
+        candidate = path.removeprefix("backend/")
+        if _is_valid_l2_target(candidate):
+            l2.add(candidate)
+            return l2, l3, ["direct_integration_test"], True
+        return l2, l3, [], False
 
     # Fast unit/API backend tests: L1 runs all unit+api tests cleanly without needing L2/L3.
     if path.startswith("backend/tests/unit/") or path.startswith("backend/tests/api/"):
         return l2, l3, ["backend_unit_api_test"], True
 
-    # Direct E2E spec edit: always run smoke + that spec.
-    if path.startswith("e2e/specs/") and path.endswith(".spec.ts"):
-        l3.add("specs/smoke.spec.ts")
-        l3.add(path.removeprefix("e2e/"))
-        return l2, l3, ["direct_e2e_spec"], True
+    # Direct E2E spec edit: strictly validate filename before accepting.
+    if path.startswith("e2e/specs/"):
+        candidate = path.removeprefix("e2e/")
+        if _is_valid_l3_spec(candidate):
+            l3.add("specs/smoke.spec.ts")
+            l3.add(candidate)
+            return l2, l3, ["direct_e2e_spec"], True
+        return l2, l3, [], False
 
     # Frontend Vitest unit/BFF test edits: L1 already executes all Vitest suites.
     if path.startswith("web/tests/") or path == "web/scripts/generate-api.mjs":
@@ -470,6 +502,7 @@ def build_plan(changed_files: Iterable[str], *, force_full: bool = False) -> CiP
 
     escalated_paths = [p for p in normalized if _needs_full_escalation(p)]
     if escalated_paths:
+        safe_escalated = _safe_display_token(escalated_paths[0])
         return CiPlan(
             run_l1_backend=True,
             run_l1_web=True,
@@ -483,7 +516,7 @@ def build_plan(changed_files: Iterable[str], *, force_full: bool = False) -> CiP
             l3_e2e_specs=(),
             l3_shard_count=2,
             l3_shards_json=_make_shards_json(2),
-            reason=f"full escalation due to shared/infra paths ({escalated_paths[0]})",
+            reason=f"full escalation due to shared/infra path ({safe_escalated})",
         )
 
     l2_targets: set[str] = set()
@@ -502,6 +535,7 @@ def build_plan(changed_files: Iterable[str], *, force_full: bool = False) -> CiP
             unknown_paths.append(path)
 
     if unknown_paths:
+        safe_unknown = _safe_display_token(unknown_paths[0])
         return CiPlan(
             run_l1_backend=True,
             run_l1_web=True,
@@ -515,14 +549,14 @@ def build_plan(changed_files: Iterable[str], *, force_full: bool = False) -> CiP
             l3_e2e_specs=(),
             l3_shard_count=2,
             l3_shards_json=_make_shards_json(2),
-            reason=f"fail-closed full escalation for unmapped path ({unknown_paths[0]})",
+            reason=f"fail-closed full escalation for unmapped path ({safe_unknown})",
         )
 
     if run_alembic_cycle:
         l2_targets.add("tests/integration/test_alembic_migrations.py")
 
-    sorted_l2 = tuple(sorted(l2_targets))
-    sorted_l3 = tuple(sorted(l3_specs))
+    sorted_l2 = tuple(sorted(t for t in l2_targets if _is_valid_l2_target(t)))
+    sorted_l3 = tuple(sorted(s for s in l3_specs if _is_valid_l3_spec(s)))
 
     run_l2 = len(sorted_l2) > 0
     run_l3 = len(sorted_l3) > 0
@@ -546,10 +580,26 @@ def build_plan(changed_files: Iterable[str], *, force_full: bool = False) -> CiP
     )
 
 
+def write_github_outputs(output_path: str | Path, outputs: dict[str, str]) -> None:
+    """Safely serialize GitHub Actions step outputs using randomized heredoc delimiters."""
+    with open(output_path, "a", encoding="utf-8") as fh:
+        for key, value in outputs.items():
+            delimiter = f"__CI_OUT_{uuid4().hex}__"
+            fh.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
+
+
 def _git_changed_files(base_sha: str, head_sha: str) -> list[str] | None:
     for args in (
-        ["git", "diff", "--name-only", f"{base_sha}...{head_sha}"],
-        ["git", "diff", "--name-only", base_sha, head_sha],
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-z",
+            "--name-only",
+            f"{base_sha}...{head_sha}",
+        ],
+        ["git", "-c", "core.quotePath=false", "diff", "-z", "--name-only", base_sha, head_sha],
     ):
         proc = subprocess.run(
             args,
@@ -559,8 +609,7 @@ def _git_changed_files(base_sha: str, head_sha: str) -> list[str] | None:
             check=False,
         )
         if proc.returncode == 0:
-            lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-            return lines
+            return [entry for entry in proc.stdout.split("\0") if entry.strip()]
     return None
 
 
@@ -585,9 +634,7 @@ def main(argv: list[str] | None = None) -> int:
 
     outputs = plan.to_github_outputs()
     if args.github_output:
-        with open(args.github_output, "a", encoding="utf-8") as fh:
-            for key, value in outputs.items():
-                fh.write(f"{key}={value}\n")
+        write_github_outputs(args.github_output, outputs)
 
     print(json.dumps(outputs, indent=2))
     return 0

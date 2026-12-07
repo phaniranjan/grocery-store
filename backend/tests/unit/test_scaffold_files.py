@@ -181,7 +181,7 @@ def test_ci_workflows_define_risk_based_pr_gates_and_nightly_postgres_16() -> No
     l2_job = pr_jobs["l2-postgres-integration"]
     assert l2_job["services"]["postgres"]["image"] == "postgres:16-alpine"
     l2_runs = "\n".join(str(s.get("run", "")) for s in l2_job["steps"])
-    assert "pytest -m integration" in l2_runs
+    assert '"pytest", "-m", "integration"' in l2_runs
     assert "alembic upgrade head" in l2_runs
     assert "alembic downgrade base" in l2_runs
 
@@ -193,6 +193,16 @@ def test_ci_workflows_define_risk_based_pr_gates_and_nightly_postgres_16() -> No
     assert "alembic upgrade head" in l4_runs
     assert "alembic downgrade base" in l4_runs
     assert "l4-report" in nightly_jobs
+
+    # Enforce no inline `${{ ... }}` expressions inside any workflow shell `run:` script.
+    for wf_name, wf in (("ci-pr.yml", pr_workflow), ("ci-nightly.yml", nightly_workflow)):
+        for job_id, job_cfg in wf["jobs"].items():
+            for idx, step in enumerate(job_cfg.get("steps", [])):
+                run_src = str(step.get("run", ""))
+                assert "${{" not in run_src, (
+                    f"{wf_name} {job_id} step #{idx} must pass expressions via env:, "
+                    "not inline in run:"
+                )
 
 
 @pytest.mark.unit

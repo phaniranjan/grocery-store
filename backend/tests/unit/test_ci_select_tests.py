@@ -45,14 +45,19 @@ def test_ci_selector_references_existing_integration_and_e2e_files() -> None:
 
 
 @pytest.mark.unit
-def test_ci_selector_docs_only_skips_heavy_suites() -> None:
-    plan = select_tests.build_plan(["README.md", "docs/SYSTEM_ARCHITECTURE.md"])
+def test_ci_selector_docs_only_and_gitignore_normalization() -> None:
+    plan = select_tests.build_plan(["./.gitignore", "README.md", "docs/SYSTEM_ARCHITECTURE.md"])
     assert plan.run_l1_backend is False
     assert plan.run_l1_web is False
     assert plan.run_l1_openapi is False
     assert plan.run_l2_integration is False
     assert plan.run_l3_e2e is False
     assert plan.l3_shard_count == 0
+
+    wf_plan = select_tests.build_plan(["./.github/workflows/ci-pr.yml"])
+    assert wf_plan.l2_full is True
+    assert wf_plan.l3_full is True
+    assert ".github/workflows/ci-pr.yml" in wf_plan.reason
 
 
 @pytest.mark.unit
@@ -69,6 +74,34 @@ def test_ci_selector_escalates_fail_closed_on_shared_infra_and_unknown_files() -
         assert plan.l3_shard_count == 2, path
         assert plan.run_alembic_cycle is True, path
         assert plan.run_l1_openapi is True, path
+
+
+@pytest.mark.unit
+def test_ci_selector_blocks_shell_metacharacters_and_newlines_in_outputs(tmp_path: Path) -> None:
+    malicious_paths = [
+        "e2e/specs/$(touch pwn).spec.ts",
+        "backend/tests/integration/test_x;id;.py",
+        "e2e/specs/evil\nrun_l1_backend=false.spec.ts",
+    ]
+    for path in malicious_paths:
+        plan = select_tests.build_plan([path])
+        assert plan.l2_full is True
+        assert plan.l3_full is True
+        assert plan.l2_pytest_targets == ("tests/integration",)
+        assert plan.l3_e2e_specs == ()
+
+        outputs = plan.to_github_outputs()
+        assert "\n" not in outputs["reason"]
+        assert "$(" not in outputs["reason"]
+        assert ";" not in outputs["reason"]
+
+    out_file = tmp_path / "github_output.txt"
+    sample = select_tests.build_plan(["e2e/specs/evil\nrun_l1_backend=false.spec.ts"])
+    select_tests.write_github_outputs(out_file, sample.to_github_outputs())
+    raw_lines = out_file.read_text(encoding="utf-8").splitlines()
+    # Every key must be written with a <<__CI_OUT_...__ heredoc delimiter
+    assert not any(line == "run_l1_backend=false" for line in raw_lines)
+    assert any(line.startswith("reason<<__CI_OUT_") for line in raw_lines)
 
 
 @pytest.mark.unit

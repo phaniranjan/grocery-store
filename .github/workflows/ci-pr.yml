@@ -22,11 +22,11 @@ jobs:
       run_l1_openapi: ${{ steps.classify.outputs.run_l1_openapi }}
       run_l2_integration: ${{ steps.classify.outputs.run_l2_integration }}
       l2_full: ${{ steps.classify.outputs.l2_full }}
-      l2_pytest_targets: ${{ steps.classify.outputs.l2_pytest_targets }}
+      l2_pytest_targets_json: ${{ steps.classify.outputs.l2_pytest_targets_json }}
       run_alembic_cycle: ${{ steps.classify.outputs.run_alembic_cycle }}
       run_l3_e2e: ${{ steps.classify.outputs.run_l3_e2e }}
       l3_full: ${{ steps.classify.outputs.l3_full }}
-      l3_e2e_specs: ${{ steps.classify.outputs.l3_e2e_specs }}
+      l3_e2e_specs_json: ${{ steps.classify.outputs.l3_e2e_specs_json }}
       l3_shard_count: ${{ steps.classify.outputs.l3_shard_count }}
       l3_shards_json: ${{ steps.classify.outputs.l3_shards_json }}
       reason: ${{ steps.classify.outputs.reason }}
@@ -38,22 +38,38 @@ jobs:
 
       - name: Classify PR file changes
         id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci/select_tests.py \
-              --base-sha "${{ github.event.pull_request.base.sha }}" \
-              --head-sha "${{ github.event.pull_request.head.sha }}"
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/ci/select_tests.py --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
           else
             python3 scripts/ci/select_tests.py --force-full
           fi
 
       - name: Write change classification summary
+        env:
+          CLASSIFY_REASON: ${{ steps.classify.outputs.reason }}
+          RUN_L1_BACKEND: ${{ steps.classify.outputs.run_l1_backend }}
+          RUN_L1_WEB: ${{ steps.classify.outputs.run_l1_web }}
+          RUN_L1_OPENAPI: ${{ steps.classify.outputs.run_l1_openapi }}
+          RUN_L2_INTEGRATION: ${{ steps.classify.outputs.run_l2_integration }}
+          L2_TARGETS_JSON: ${{ steps.classify.outputs.l2_pytest_targets_json }}
+          RUN_ALEMBIC_CYCLE: ${{ steps.classify.outputs.run_alembic_cycle }}
+          RUN_L3_E2E: ${{ steps.classify.outputs.run_l3_e2e }}
+          L3_SHARD_COUNT: ${{ steps.classify.outputs.l3_shard_count }}
+          L3_SPECS_JSON: ${{ steps.classify.outputs.l3_e2e_specs_json }}
         run: |
-          echo "### Risk-Based CI Plan" >> "$GITHUB_STEP_SUMMARY"
-          printf -- '- **Reason**: `%s`\n' "${{ steps.classify.outputs.reason }}" >> "$GITHUB_STEP_SUMMARY"
-          printf -- '- **L1 Backend/Web/OpenAPI**: `%s` / `%s` / `%s`\n' "${{ steps.classify.outputs.run_l1_backend }}" "${{ steps.classify.outputs.run_l1_web }}" "${{ steps.classify.outputs.run_l1_openapi }}" >> "$GITHUB_STEP_SUMMARY"
-          printf -- '- **L2 Integration**: `%s` (targets: `%s`, alembic: `%s`)\n' "${{ steps.classify.outputs.run_l2_integration }}" "${{ steps.classify.outputs.l2_pytest_targets || 'none' }}" "${{ steps.classify.outputs.run_alembic_cycle }}" >> "$GITHUB_STEP_SUMMARY"
-          printf -- '- **L3 Playwright**: `%s` (shards: `%s`, specs: `%s`)\n' "${{ steps.classify.outputs.run_l3_e2e }}" "${{ steps.classify.outputs.l3_shard_count }}" "${{ steps.classify.outputs.l3_e2e_specs || 'ALL' }}" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Risk-Based CI Plan"
+            printf -- '- **Reason**: `%s`\n' "$CLASSIFY_REASON"
+            printf -- '- **L1 Backend/Web/OpenAPI**: `%s` / `%s` / `%s`\n' "$RUN_L1_BACKEND" "$RUN_L1_WEB" "$RUN_L1_OPENAPI"
+            printf -- '- **L2 Integration**: `%s` (targets JSON: `%s`, alembic: `%s`)\n' "$RUN_L2_INTEGRATION" "$L2_TARGETS_JSON" "$RUN_ALEMBIC_CYCLE"
+            printf -- '- **L3 Playwright**: `%s` (shards: `%s`, specs JSON: `%s`)\n' "$RUN_L3_E2E" "$L3_SHARD_COUNT" "$L3_SPECS_JSON"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   l1-backend:
     name: L1 Backend Lint, Mypy & Unit/API
@@ -191,12 +207,20 @@ jobs:
     needs: [changes, l1-backend, l1-web, l1-openapi-drift]
     if: always()
     runs-on: ubuntu-latest
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      RUN_L1_BACKEND: ${{ needs.changes.outputs.run_l1_backend }}
+      L1_BACKEND_RESULT: ${{ needs.l1-backend.result }}
+      RUN_L1_WEB: ${{ needs.changes.outputs.run_l1_web }}
+      L1_WEB_RESULT: ${{ needs.l1-web.result }}
+      RUN_L1_OPENAPI: ${{ needs.changes.outputs.run_l1_openapi }}
+      L1_OPENAPI_RESULT: ${{ needs.l1-openapi-drift.result }}
     steps:
       - name: Validate L1 checks
         run: |
           set -euo pipefail
-          if [ "${{ needs.changes.result }}" != "success" ]; then
-            echo "changes classifier failed: ${{ needs.changes.result }}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes classifier failed: $CHANGES_RESULT"
             exit 1
           fi
           check_job() {
@@ -212,9 +236,9 @@ jobs:
               exit 1
             fi
           }
-          check_job "${{ needs.changes.outputs.run_l1_backend }}" "${{ needs.l1-backend.result }}" "l1-backend"
-          check_job "${{ needs.changes.outputs.run_l1_web }}" "${{ needs.l1-web.result }}" "l1-web"
-          check_job "${{ needs.changes.outputs.run_l1_openapi }}" "${{ needs.l1-openapi-drift.result }}" "l1-openapi-drift"
+          check_job "$RUN_L1_BACKEND" "$L1_BACKEND_RESULT" "l1-backend"
+          check_job "$RUN_L1_WEB" "$L1_WEB_RESULT" "l1-web"
+          check_job "$RUN_L1_OPENAPI" "$L1_OPENAPI_RESULT" "l1-openapi-drift"
 
   l2-postgres-integration:
     name: L2 Change-Aware PostgreSQL Integration
@@ -258,7 +282,30 @@ jobs:
         env:
           APP_ENV: test
           DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
-        run: pytest -m integration ${{ needs.changes.outputs.l2_pytest_targets }}
+          L2_TARGETS_JSON: ${{ needs.changes.outputs.l2_pytest_targets_json }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw = os.environ.get("L2_TARGETS_JSON", "[]")
+          targets = json.loads(raw)
+          if not isinstance(targets, list) or not targets:
+              raise SystemExit("L2_TARGETS_JSON must be a non-empty JSON array.")
+
+          pattern = re.compile(r"^tests/integration(?:/test_[A-Za-z0-9_]+\.py)?$")
+          validated = []
+          for item in targets:
+              if not isinstance(item, str) or not pattern.fullmatch(item) or ".." in item:
+                  raise SystemExit(f"Rejected unsafe L2 target: {item!r}")
+              validated.append(item)
+
+          proc = subprocess.run([sys.executable, "-m", "pytest", "-m", "integration", *validated], check=False)
+          raise SystemExit(proc.returncode)
+          PY
 
       - name: Verify Alembic upgrade and downgrade cycle
         if: needs.changes.outputs.run_alembic_cycle == 'true'
@@ -276,21 +323,23 @@ jobs:
     needs: [changes, ci-l1-gate, l2-postgres-integration]
     if: always()
     runs-on: ubuntu-latest
+    env:
+      L1_GATE_RESULT: ${{ needs.ci-l1-gate.result }}
+      RUN_L2_INTEGRATION: ${{ needs.changes.outputs.run_l2_integration }}
+      L2_INTEGRATION_RESULT: ${{ needs.l2-postgres-integration.result }}
     steps:
       - name: Validate L2 check
         run: |
           set -euo pipefail
-          if [ "${{ needs.ci-l1-gate.result }}" != "success" ]; then
+          if [ "$L1_GATE_RESULT" != "success" ]; then
             exit 1
           fi
-          expected="${{ needs.changes.outputs.run_l2_integration }}"
-          actual="${{ needs.l2-postgres-integration.result }}"
-          if [ "$expected" = "true" ] && [ "$actual" != "success" ]; then
-            echo "l2-postgres-integration finished with '$actual'"
+          if [ "$RUN_L2_INTEGRATION" = "true" ] && [ "$L2_INTEGRATION_RESULT" != "success" ]; then
+            echo "l2-postgres-integration finished with '$L2_INTEGRATION_RESULT'"
             exit 1
           fi
-          if [ "$actual" != "success" ] && [ "$actual" != "skipped" ]; then
-            echo "l2-postgres-integration failed with '$actual'"
+          if [ "$L2_INTEGRATION_RESULT" != "success" ] && [ "$L2_INTEGRATION_RESULT" != "skipped" ]; then
+            echo "l2-postgres-integration failed with '$L2_INTEGRATION_RESULT'"
             exit 1
           fi
 
@@ -365,10 +414,16 @@ jobs:
 
       - name: Install Playwright and typecheck E2E suite
         working-directory: e2e
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           npm ci
           npm run typecheck
-          npx playwright install --with-deps chromium
+          if [ "$PLAYWRIGHT_CACHE_HIT" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
 
       - name: Run targeted Playwright E2E shard (${{ matrix.shard }}/${{ matrix.total }})
         working-directory: e2e
@@ -382,8 +437,32 @@ jobs:
           E2E_STRIPE_API_BASE_URL: http://127.0.0.1:8002
           E2E_DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_e2e
           WEB_SESSION_SECRET: e2e-test-web-session-secret-at-least-32-chars!
+          L3_SPECS_JSON: ${{ needs.changes.outputs.l3_e2e_specs_json }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ matrix.total }}
         run: |
-          npx playwright test ${{ needs.changes.outputs.l3_e2e_specs }} --shard=${{ matrix.shard }}/${{ matrix.total }}
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const rawSpecs = process.env.L3_SPECS_JSON || "[]";
+            const specs = JSON.parse(rawSpecs);
+            if (!Array.isArray(specs)) {
+              throw new Error("L3_SPECS_JSON must be a JSON array.");
+            }
+            const safeSpec = /^specs\/[A-Za-z0-9_.-]+\.spec\.ts$/;
+            for (const spec of specs) {
+              if (typeof spec !== "string" || !safeSpec.test(spec) || spec.includes("..")) {
+                throw new Error(`Rejected unsafe L3 spec: ${String(spec)}`);
+              }
+            }
+            const shard = Number.parseInt(process.env.SHARD_INDEX || "", 10);
+            const total = Number.parseInt(process.env.SHARD_TOTAL || "", 10);
+            if (!Number.isInteger(shard) || !Number.isInteger(total) || shard < 1 || total < shard) {
+              throw new Error("Invalid Playwright shard parameters.");
+            }
+            execFileSync("npx", ["playwright", "test", ...specs, `--shard=${shard}/${total}`], {
+              stdio: "inherit",
+            });
+          '
 
       - name: Upload Playwright report and traces on failure
         if: failure()
@@ -400,20 +479,22 @@ jobs:
     needs: [changes, ci-l1-gate, l3-playwright-e2e]
     if: always()
     runs-on: ubuntu-latest
+    env:
+      L1_GATE_RESULT: ${{ needs.ci-l1-gate.result }}
+      RUN_L3_E2E: ${{ needs.changes.outputs.run_l3_e2e }}
+      L3_E2E_RESULT: ${{ needs.l3-playwright-e2e.result }}
     steps:
       - name: Validate L3 check
         run: |
           set -euo pipefail
-          if [ "${{ needs.ci-l1-gate.result }}" != "success" ]; then
+          if [ "$L1_GATE_RESULT" != "success" ]; then
             exit 1
           fi
-          expected="${{ needs.changes.outputs.run_l3_e2e }}"
-          actual="${{ needs.l3-playwright-e2e.result }}"
-          if [ "$expected" = "true" ] && [ "$actual" != "success" ]; then
-            echo "l3-playwright-e2e finished with '$actual'"
+          if [ "$RUN_L3_E2E" = "true" ] && [ "$L3_E2E_RESULT" != "success" ]; then
+            echo "l3-playwright-e2e finished with '$L3_E2E_RESULT'"
             exit 1
           fi
-          if [ "$actual" != "success" ] && [ "$actual" != "skipped" ]; then
-            echo "l3-playwright-e2e failed with '$actual'"
+          if [ "$L3_E2E_RESULT" != "success" ] && [ "$L3_E2E_RESULT" != "skipped" ]; then
+            echo "l3-playwright-e2e failed with '$L3_E2E_RESULT'"
             exit 1
           fi
