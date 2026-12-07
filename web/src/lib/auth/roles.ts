@@ -93,6 +93,14 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     readOnlyForPicker: true,
   },
   {
+    id: "purchasing",
+    label: "Purchasing",
+    href: "/admin/purchasing",
+    description: "Suppliers, purchase orders, goods receiving, and low-stock replenishment",
+    allowedRoles: MANAGER_ROLES,
+    implemented: true,
+  },
+  {
     id: "fulfilment",
     label: "Fulfilment",
     href: "/admin/fulfilment",

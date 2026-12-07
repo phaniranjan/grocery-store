@@ -210,6 +210,12 @@ export function LowStockReportPanel({ onSessionExpired }: LowStockReportPanelPro
         </form>
 
         <div className="flex flex-wrap gap-2">
+          <Link
+            href="/admin/purchasing"
+            className="inline-flex min-h-10 items-center justify-center rounded-lg border border-brand-600 bg-brand-700 px-3.5 py-2 text-sm font-semibold text-white hover:bg-brand-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+          >
+            Draft Purchase Order
+          </Link>
           <Button
             type="button"
             variant="secondary"

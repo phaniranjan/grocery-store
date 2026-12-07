@@ -314,3 +314,28 @@ stateDiagram-v2
   - All admin write actions (price/VAT updates, stock adjustments, refunds, slot overrides, promo creation, store settings, GDPR anonymization) write an append-only `AuditLog` row in the same transaction.
 - **Dependencies**: `orders`, `payments`, `inventory`, `pricing_vat`, `auth`.
 - **Testing Requirements**: Integration tests verifying VAT summary CSV totals reconcile exactly to sum of `order_items` minus `refunds`, `reconciliation_runs` mismatch detection, and append-only `audit_logs` enforcement.
+
+---
+
+### Module 17: Suppliers, Purchase Orders & Goods Receiving (`purchasing`) — Increment 3G.5
+- **Responsibilities**: Manage store suppliers and supplier-product sourcing terms, create and review draft purchase orders (including from low-stock replenishment needs), manually submit POs to suppliers, record full or partial goods receipts (`GRN`), and close remaining short-delivered quantities safely into `RECEIVED`.
+- **Entities**:
+  - `Supplier` (`id`, `code`, `name`, `contact_name`, `email`, `phone`, `lead_time_days`, `is_active`, `notes`)
+  - `SupplierProduct` (`id`, `supplier_id`, `product_id`, `supplier_sku`, `unit_cost_excl_vat`, `min_order_qty`, `case_size`, `is_preferred`, `is_active`)
+  - `PurchaseOrder` (`id`, `po_number`, `supplier_id`, `status` [`DRAFT`, `SUBMITTED`, `PARTIALLY_RECEIVED`, `RECEIVED`, `CANCELLED`], `expected_delivery_at`, `submitted_at`, `submitted_by_user_id`, `closed_short_at`, `closed_short_by_user_id`, `closed_short_reason`, `received_at`, `version`)
+  - `PurchaseOrderItem` (`id`, `purchase_order_id`, `product_id`, `sku_snapshot`, `product_name_snapshot`, `pricing_unit_snapshot`, `unit_display_label_snapshot`, `supplier_sku_snapshot`, `unit_cost_excl_vat_snapshot`, `ordered_qty`, `accepted_qty`, `damaged_qty`, `rejected_qty`, `short_closed_qty`, `outstanding_qty`)
+  - `GoodsReceipt` (`id`, `receipt_number`, `purchase_order_id`, `idempotency_key`, `request_hash`, `received_by_user_id`, `notes`, `received_at`)
+  - `GoodsReceiptItem` (`id`, `goods_receipt_id`, `purchase_order_item_id`, `product_id`, `accepted_qty`, `damaged_qty`, `rejected_qty`, `note`)
+- **Relationships**: `Supplier` 1:N `SupplierProduct`; `Supplier` 1:N `PurchaseOrder`; `PurchaseOrder` 1:N `PurchaseOrderItem`; `PurchaseOrder` 1:N `GoodsReceipt`; `GoodsReceipt` 1:N `GoodsReceiptItem`; `GoodsReceipt` 1:N `InventoryMovement` (`reason = RESTOCK`, `reference_id = receipt.id`).
+- **APIs**: `GET/POST /admin/suppliers`, `PATCH /admin/suppliers/{supplier_id}`, `GET/PUT/DELETE /admin/suppliers/{supplier_id}/products`, `GET/POST /admin/purchase-orders`, `GET/PATCH /admin/purchase-orders/{po_id}`, `POST /admin/purchase-orders/from-low-stock`, `POST /admin/purchase-orders/{po_id}/submit`, `POST /admin/purchase-orders/{po_id}/cancel`, `POST /admin/purchase-orders/{po_id}/receive`, `POST /admin/purchase-orders/{po_id}/close-short`.
+- **Business Rules**:
+  - Restricted strictly to `STORE_MANAGER` and `ADMIN` across BFF and backend API (`PICKER_STAFF` excluded).
+  - Unit cost is copied from `SupplierProduct.unit_cost_excl_vat` (or explicit manager override) into `PurchaseOrderItem.unit_cost_excl_vat_snapshot` when the PO line is created/updated; subsequent supplier catalog price changes never mutate historical POs.
+  - Drafts generated from low-stock data are always saved in `DRAFT` status and require explicit manual manager review/submission (`POST /submit`).
+  - Only `accepted_qty` increases `inventory_items.on_hand_qty` and appends a `RESTOCK` movement in `inventory_movements` referencing both the goods receipt (`reference_id = receipt.id`) and originating PO (`note`); `damaged_qty` and `rejected_qty` are recorded separately and never add available stock.
+  - Line invariant: `accepted_qty + short_closed_qty + outstanding_qty = ordered_qty`.
+  - When short-delivered, a manager can either keep `PARTIALLY_RECEIVED` open for follow-up deliveries or invoke explicit `CLOSE_SHORT` (`reason` required, capturing user & timestamp, zero stock movement) to close all `outstanding_qty` into `short_closed_qty` and transition the PO to `RECEIVED`.
+  - Goods receipt processing acquires `SELECT ... FOR UPDATE` on `purchase_orders` → `purchase_order_items (ORDER BY product_id ASC)` → `inventory_items (ORDER BY product_id ASC)` and enforces `(purchase_order_id, idempotency_key)` uniqueness so repeated requests never double-count inventory. Receipt lines, inventory updates, movement ledger rows, PO status transitions, and `AuditLog` entries commit or roll back atomically.
+- **Exclusions**: Supplier portal login/EDI integrations and supplier accounts-payable/AP invoice matching are excluded.
+- **Dependencies**: `catalogue`, `inventory`, `admin_reporting`, `audit`, `auth`.
+- **Testing Requirements**: Unit, API RBAC (`PICKER_STAFF` denied, `STORE_MANAGER`/`ADMIN` allowed), idempotent receipt replay, concurrent receipt locking, short closure, and end-to-end low-stock → draft PO → partial receipt → `CLOSE_SHORT` PostgreSQL & Playwright verification.

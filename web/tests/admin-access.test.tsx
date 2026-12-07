@@ -5,6 +5,7 @@ import AdminCataloguePage from "@/app/(admin)/admin/catalogue/page";
 import AdminFulfilmentPage from "@/app/(admin)/admin/fulfilment/page";
 import AdminOrdersPage from "@/app/(admin)/admin/orders/page";
 import AdminPromotionsPage from "@/app/(admin)/admin/promotions/page";
+import AdminPurchasingPage from "@/app/(admin)/admin/purchasing/page";
 import AdminRefundsPage from "@/app/(admin)/admin/refunds/page";
 import AdminReportsPage from "@/app/(admin)/admin/reports/page";
 import AdminSettingsPage from "@/app/(admin)/admin/settings/page";
@@ -88,6 +89,7 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
     expect(within(pickerNav).getByRole("link", { name: /inventory/i })).toHaveAttribute("href", "/admin/inventory");
     expect(within(pickerNav).getByRole("link", { name: /fulfilment/i })).toHaveAttribute("href", "/admin/fulfilment");
     expect(within(pickerNav).queryByRole("link", { name: /catalogue/i })).not.toBeInTheDocument();
+    expect(within(pickerNav).queryByRole("link", { name: /purchasing/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /promotions/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /refunds/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /reports/i })).not.toBeInTheDocument();
@@ -105,6 +107,7 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
     const managerRendered = render(managerUi);
     const managerNav = screen.getByRole("navigation", { name: /operations navigation/i });
     expect(within(managerNav).getByRole("link", { name: /catalogue/i })).toHaveAttribute("href", "/admin/catalogue");
+    expect(within(managerNav).getByRole("link", { name: /purchasing/i })).toHaveAttribute("href", "/admin/purchasing");
     expect(within(managerNav).getByRole("link", { name: /promotions/i })).toHaveAttribute("href", "/admin/promotions");
     expect(within(managerNav).getByRole("link", { name: /refunds/i })).toHaveAttribute("href", "/admin/refunds");
     expect(within(managerNav).getByRole("link", { name: /reports/i })).toHaveAttribute("href", "/admin/reports");
@@ -149,6 +152,7 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
     // Catalogue, Promotions, Refunds, Reports deny PICKER_STAFF and allow STORE_MANAGER
     const managerRoutes = [
       { path: "/admin/catalogue", Page: AdminCataloguePage, heading: /catalogue management/i },
+      { path: "/admin/purchasing", Page: AdminPurchasingPage, heading: /purchasing & receiving/i },
       { path: "/admin/promotions", Page: AdminPromotionsPage, heading: /promotions & vouchers/i },
       { path: "/admin/refunds", Page: AdminRefundsPage, heading: /refunds & adjustments/i },
       { path: "/admin/reports", Page: AdminReportsPage, heading: /operational reports/i },

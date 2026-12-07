@@ -125,6 +125,7 @@ test.describe("Admin portal foundation and RBAC", () => {
     // Direct URL access to every manager-only and admin-only route shows Access Denied inside intact shell
     for (const deniedPath of [
       "/admin/catalogue",
+      "/admin/purchasing",
       "/admin/promotions",
       "/admin/refunds",
       "/admin/reports",
@@ -152,6 +153,7 @@ test.describe("Admin portal foundation and RBAC", () => {
 
     const nav = page.getByRole("navigation", { name: /operations navigation/i });
     await expect(nav.getByRole("link", { name: /catalogue/i })).toBeVisible();
+    await expect(nav.getByRole("link", { name: /purchasing/i })).toBeVisible();
     await expect(nav.getByRole("link", { name: /promotions/i })).toBeVisible();
     await expect(nav.getByRole("link", { name: /refunds/i })).toBeVisible();
     await expect(nav.getByRole("link", { name: /reports/i })).toBeVisible();

@@ -48,6 +48,12 @@ EXPECTED_TABLES = {
     "reconciliation_runs",
     "audit_logs",
     "rate_limit_events",
+    "suppliers",
+    "supplier_products",
+    "purchase_orders",
+    "purchase_order_items",
+    "goods_receipts",
+    "goods_receipt_items",
 }
 
 
