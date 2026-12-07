@@ -5,7 +5,7 @@ from sqlalchemy import ColumnElement, Integer, String, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.catalogue.models import CategoryModel, ProductModel
+from app.modules.catalogue.models import CatalogueMediaAssetModel, CategoryModel, ProductModel
 from app.modules.catalogue.schemas import ProductSortOrder
 from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.models import TaxCategoryModel
@@ -15,6 +15,8 @@ class CatalogueRepository(Protocol):
     """Persistence contract for categories and catalogue products (never commits)."""
 
     async def list_active_categories(self) -> list[CategoryModel]: ...
+
+    async def list_categories(self, *, include_inactive: bool = False) -> list[CategoryModel]: ...
 
     async def get_category_by_id(
         self,
@@ -45,6 +47,20 @@ class CatalogueRepository(Protocol):
 
     async def add_inventory_item(self, item: InventoryItemModel) -> InventoryItemModel: ...
 
+    async def add_media_asset(
+        self, asset: CatalogueMediaAssetModel
+    ) -> CatalogueMediaAssetModel: ...
+
+    async def get_media_asset_by_id(
+        self, asset_id: UUID
+    ) -> CatalogueMediaAssetModel | None: ...
+
+    async def get_media_asset_by_storage_key(
+        self, storage_key: str
+    ) -> CatalogueMediaAssetModel | None: ...
+
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None: ...
+
     async def get_product_detail(
         self,
         product_id: UUID,
@@ -63,6 +79,9 @@ class CatalogueRepository(Protocol):
         sort: ProductSortOrder,
         limit: int,
         offset: int,
+        include_inactive: bool = False,
+        is_active: bool | None = None,
+        tax_category_id: UUID | None = None,
     ) -> tuple[list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]], int]: ...
 
 
@@ -73,11 +92,13 @@ class SqlAlchemyCatalogueRepository:
         self._session = session
 
     async def list_active_categories(self) -> list[CategoryModel]:
-        stmt = (
-            select(CategoryModel)
-            .where(CategoryModel.is_active.is_(True))
-            .order_by(CategoryModel.sort_order.asc(), CategoryModel.name.asc())
-        )
+        return await self.list_categories(include_inactive=False)
+
+    async def list_categories(self, *, include_inactive: bool = False) -> list[CategoryModel]:
+        stmt = select(CategoryModel)
+        if not include_inactive:
+            stmt = stmt.where(CategoryModel.is_active.is_(True))
+        stmt = stmt.order_by(CategoryModel.sort_order.asc(), CategoryModel.name.asc())
         return list((await self._session.scalars(stmt)).all())
 
     async def get_category_by_id(
@@ -138,6 +159,31 @@ class SqlAlchemyCatalogueRepository:
         await self._session.flush()
         return item
 
+    async def add_media_asset(
+        self, asset: CatalogueMediaAssetModel
+    ) -> CatalogueMediaAssetModel:
+        self._session.add(asset)
+        await self._session.flush()
+        return asset
+
+    async def get_media_asset_by_id(
+        self, asset_id: UUID
+    ) -> CatalogueMediaAssetModel | None:
+        stmt = select(CatalogueMediaAssetModel).where(CatalogueMediaAssetModel.id == asset_id)
+        return (await self._session.scalars(stmt)).first()
+
+    async def get_media_asset_by_storage_key(
+        self, storage_key: str
+    ) -> CatalogueMediaAssetModel | None:
+        stmt = select(CatalogueMediaAssetModel).where(
+            CatalogueMediaAssetModel.storage_key == storage_key
+        )
+        return (await self._session.scalars(stmt)).first()
+
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
+        await self._session.delete(asset)
+        await self._session.flush()
+
     async def get_product_detail(
         self,
         product_id: UUID,
@@ -171,8 +217,18 @@ class SqlAlchemyCatalogueRepository:
         sort: ProductSortOrder,
         limit: int,
         offset: int,
+        include_inactive: bool = False,
+        is_active: bool | None = None,
+        tax_category_id: UUID | None = None,
     ) -> tuple[list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]], int]:
-        filters: list[ColumnElement[bool]] = [ProductModel.is_active.is_(True)]
+        filters: list[ColumnElement[bool]] = []
+        if is_active is not None:
+            filters.append(ProductModel.is_active.is_(is_active))
+        elif not include_inactive:
+            filters.append(ProductModel.is_active.is_(True))
+
+        if tax_category_id is not None:
+            filters.append(ProductModel.tax_category_id == tax_category_id)
 
         if category_ids is not None:
             filters.append(ProductModel.category_id.in_(category_ids))

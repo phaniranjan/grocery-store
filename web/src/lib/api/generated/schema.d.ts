@@ -11,7 +11,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** List all 2-level categories including inactive entries for admin management */
+        get: operations["list_admin_categories_api_v1_admin_categories_get"];
         put?: never;
         /** Create a product category or sub-category */
         post: operations["create_category_api_v1_admin_categories_post"];
@@ -318,7 +319,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** List and filter all products (active and inactive) for store administration */
+        get: operations["list_admin_products_api_v1_admin_products_get"];
         put?: never;
         /** Create a product and its initial inventory item */
         post: operations["create_product_api_v1_admin_products_post"];
@@ -343,6 +345,24 @@ export interface paths {
         head?: never;
         /** Update product metadata or active status */
         patch: operations["update_product_api_v1_admin_products__product_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/products/{product_id}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload or replace a product image in backend media storage */
+        post: operations["upload_product_image_api_v1_admin_products__product_id__image_post"];
+        /** Delete a product image and detach any managed media metadata */
+        delete: operations["delete_product_image_api_v1_admin_products__product_id__image_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/products/{product_id}/price": {
@@ -849,6 +869,23 @@ export interface paths {
         patch: operations["update_my_address_api_v1_customers_me_addresses__address_id__patch"];
         trace?: never;
     };
+    "/api/v1/media/{storage_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Stream uploaded product media binary from storage provider */
+        get: operations["get_public_media_api_v1_media__storage_key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications/devices": {
         parameters: {
             query?: never;
@@ -1259,6 +1296,14 @@ export interface components {
         };
         /** Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post */
         Body_bulk_import_inventory_api_v1_admin_inventory_bulk_import_post: {
+            /**
+             * File
+             * Format: binary
+             */
+            file: string;
+        };
+        /** Body_upload_product_image_api_v1_admin_products__product_id__image_post */
+        Body_upload_product_image_api_v1_admin_products__product_id__image_post: {
             /**
              * File
              * Format: binary
@@ -3772,6 +3817,26 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_admin_categories_api_v1_admin_categories_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CategoryTreeNodeResponse"][];
+                };
+            };
+        };
+    };
     create_category_api_v1_admin_categories_post: {
         parameters: {
             query?: never;
@@ -4428,6 +4493,44 @@ export interface operations {
             };
         };
     };
+    list_admin_products_api_v1_admin_products_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                category_id?: string | null;
+                tax_category_id?: string | null;
+                is_active?: boolean | null;
+                in_stock_only?: boolean;
+                sort?: components["schemas"]["ProductSortOrder"];
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     create_product_api_v1_admin_products_post: {
         parameters: {
             query?: never;
@@ -4475,6 +4578,72 @@ export interface operations {
                 "application/json": components["schemas"]["ProductUpdateRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_product_image_api_v1_admin_products__product_id__image_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_product_image_api_v1_admin_products__product_id__image_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_product_image_api_v1_admin_products__product_id__image_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -5674,6 +5843,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CustomerAddressResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_media_api_v1_media__storage_key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                storage_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

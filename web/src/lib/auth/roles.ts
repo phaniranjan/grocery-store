@@ -79,9 +79,9 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     id: "catalogue",
     label: "Catalogue",
     href: "/admin/catalogue",
-    description: "Department, product, VAT, and DRS catalogue setup",
+    description: "Categories, products, retail pricing, VAT categories, and product imagery",
     allowedRoles: MANAGER_ROLES,
-    implemented: false,
+    implemented: true,
   },
   {
     id: "inventory",

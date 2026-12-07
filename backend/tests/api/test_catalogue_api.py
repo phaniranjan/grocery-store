@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from types import TracebackType
 from uuid import UUID, uuid4
 
@@ -12,9 +13,10 @@ from app.modules.auth.dependencies import get_auth_service
 from app.modules.auth.models import UserModel
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.catalogue.dependencies import get_catalogue_service
-from app.modules.catalogue.models import CategoryModel, ProductModel
+from app.modules.catalogue.models import CatalogueMediaAssetModel, CategoryModel, ProductModel
 from app.modules.catalogue.schemas import ProductSortOrder
 from app.modules.catalogue.service import CatalogueService
+from app.modules.catalogue.storage import LocalMediaStorageProvider
 from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.models import TaxCategoryModel
 from httpx import ASGITransport, AsyncClient
@@ -50,6 +52,7 @@ class _MemoryState:
         self.tax_categories: dict[UUID, TaxCategoryModel] = {}
         self.products: dict[UUID, ProductModel] = {}
         self.inventory: dict[UUID, InventoryItemModel] = {}
+        self.media_assets: dict[UUID, CatalogueMediaAssetModel] = {}
         self.audit_logs: list[AuditLogModel] = []
         self.now = now
 
@@ -59,8 +62,15 @@ class _MemoryCatalogueRepo:
         self._state = state
 
     async def list_active_categories(self) -> list[CategoryModel]:
+        return await self.list_categories(include_inactive=False)
+
+    async def list_categories(self, *, include_inactive: bool = False) -> list[CategoryModel]:
         return sorted(
-            [c for c in self._state.categories.values() if c.is_active],
+            [
+                c
+                for c in self._state.categories.values()
+                if include_inactive or c.is_active
+            ],
             key=lambda c: (c.sort_order, c.name),
         )
 
@@ -106,6 +116,28 @@ class _MemoryCatalogueRepo:
         self._state.inventory[item.product_id] = item
         return item
 
+    async def add_media_asset(
+        self, asset: CatalogueMediaAssetModel
+    ) -> CatalogueMediaAssetModel:
+        self._state.media_assets[asset.id] = asset
+        return asset
+
+    async def get_media_asset_by_id(
+        self, asset_id: UUID
+    ) -> CatalogueMediaAssetModel | None:
+        return self._state.media_assets.get(asset_id)
+
+    async def get_media_asset_by_storage_key(
+        self, storage_key: str
+    ) -> CatalogueMediaAssetModel | None:
+        return next(
+            (a for a in self._state.media_assets.values() if a.storage_key == storage_key),
+            None,
+        )
+
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
+        self._state.media_assets.pop(asset.id, None)
+
     async def get_product_detail(
         self,
         product_id: UUID,
@@ -129,10 +161,18 @@ class _MemoryCatalogueRepo:
         sort: ProductSortOrder,
         limit: int,
         offset: int,
+        include_inactive: bool = False,
+        is_active: bool | None = None,
+        tax_category_id: UUID | None = None,
     ) -> tuple[list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]], int]:
         rows: list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]] = []
         for p in self._state.products.values():
-            if not p.is_active:
+            if is_active is not None:
+                if p.is_active != is_active:
+                    continue
+            elif not include_inactive and not p.is_active:
+                continue
+            if tax_category_id is not None and p.tax_category_id != tax_category_id:
                 continue
             if category_ids is not None and p.category_id not in category_ids:
                 continue
@@ -176,8 +216,10 @@ class _StubAuthService:
         )
 
 
-def _create_catalogue_client() -> tuple[AsyncClient, _MemoryState, dict[UserRole, str], UUID]:
-    settings = Settings(app_env="test")
+def _create_catalogue_client(
+    media_root: Path | None = None,
+) -> tuple[AsyncClient, _MemoryState, dict[UserRole, str], UUID]:
+    settings = Settings(app_env="test", media_local_root=str(media_root) if media_root else "")
     app = create_app(settings)
     now = datetime.now(UTC)
     state = _MemoryState(now)
@@ -210,6 +252,8 @@ def _create_catalogue_client() -> tuple[AsyncClient, _MemoryState, dict[UserRole
         catalogue_repo_factory=lambda _s: _MemoryCatalogueRepo(state),
         audit_repo_factory=lambda _s: _MemoryAuditRepo(state),
         clock=lambda: now,
+        media_storage=LocalMediaStorageProvider(media_root),
+        max_image_upload_bytes=1024 * 1024,
     )
     app.dependency_overrides[get_auth_service] = lambda: _StubAuthService(state)
     app.dependency_overrides[get_catalogue_service] = lambda: service
@@ -290,3 +334,123 @@ async def test_catalogue_rbac_and_public_storefront_endpoints() -> None:
         assert patch_resp.status_code == 200
         assert (await client.get(f"/api/v1/products/{prod_id}")).status_code == 404
         assert len(state.audit_logs) == 3
+
+
+@pytest.mark.api
+async def test_admin_catalogue_inactive_visibility_and_image_upload_lifecycle(
+    tmp_path: Path,
+) -> None:
+    client, state, tokens, tax_id = _create_catalogue_client(media_root=tmp_path)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    webp_bytes = b"RIFF\x12\x00\x00\x00WEBP" + b"\x00" * 32
+
+    async with client:
+        manager_headers = {"Authorization": f"Bearer {tokens[UserRole.STORE_MANAGER]}"}
+        picker_headers = {"Authorization": f"Bearer {tokens[UserRole.PICKER_STAFF]}"}
+
+        dept = await client.post(
+            "/api/v1/admin/categories",
+            json={"name": "Hidden Dept", "is_active": False},
+            headers=manager_headers,
+        )
+        assert dept.status_code == 201
+        dept_id = dept.json()["id"]
+
+        prod = await client.post(
+            "/api/v1/admin/products",
+            json={
+                "category_id": dept_id,
+                "tax_category_id": str(tax_id),
+                "sku": "HID-001",
+                "name": "Hidden Organic Oats",
+                "pricing_unit": "UNIT",
+                "unit_display_label": "1kg",
+                "unit_price_incl_vat": "3.10",
+                "is_active": False,
+            },
+            headers=manager_headers,
+        )
+        assert prod.status_code == 201
+        prod_id = prod.json()["id"]
+
+        cat_resp = await client.get("/api/v1/admin/categories", headers=picker_headers)
+        assert cat_resp.status_code == 403
+        prod_list_resp = await client.get("/api/v1/admin/products", headers=picker_headers)
+        assert prod_list_resp.status_code == 403
+        assert (
+            await client.post(
+                f"/api/v1/admin/products/{prod_id}/image",
+                files={"file": ("oats.png", png_bytes, "image/png")},
+                headers=picker_headers,
+            )
+        ).status_code == 403
+
+        admin_cats = await client.get("/api/v1/admin/categories", headers=manager_headers)
+        assert admin_cats.status_code == 200
+        assert [c["id"] for c in admin_cats.json()] == [dept_id]
+        assert (await client.get("/api/v1/categories")).json() == []
+
+        admin_prods = await client.get(
+            "/api/v1/admin/products",
+            params={"is_active": "false"},
+            headers=manager_headers,
+        )
+        assert admin_prods.status_code == 200
+        assert admin_prods.json()["total"] == 1
+
+        bad_svg = await client.post(
+            f"/api/v1/admin/products/{prod_id}/image",
+            files={"file": ("bad.svg", b"<svg></svg>", "image/svg+xml")},
+            headers=manager_headers,
+        )
+        assert bad_svg.status_code == 422
+
+        spoofed_png = await client.post(
+            f"/api/v1/admin/products/{prod_id}/image",
+            files={"file": ("fake.png", b"not-actually-a-png", "image/png")},
+            headers=manager_headers,
+        )
+        assert spoofed_png.status_code == 422
+
+        upload_1 = await client.post(
+            f"/api/v1/admin/products/{prod_id}/image",
+            files={"file": ("../evil/oats.png", png_bytes, "image/png")},
+            headers=manager_headers,
+        )
+        assert upload_1.status_code == 200
+        image_url_1 = upload_1.json()["image_url"]
+        assert image_url_1.startswith(f"/api/media/products/{prod_id}/")
+        assert image_url_1.endswith(".png")
+        assert len(state.media_assets) == 1
+
+        media_key_1 = image_url_1.removeprefix("/api/media/")
+        fetched_1 = await client.get(f"/api/v1/media/{media_key_1}")
+        assert fetched_1.status_code == 200
+        assert fetched_1.content == png_bytes
+        assert fetched_1.headers["content-type"] == "image/png"
+
+        upload_2 = await client.post(
+            f"/api/v1/admin/products/{prod_id}/image",
+            files={"file": ("oats.webp", webp_bytes, "image/webp")},
+            headers=manager_headers,
+        )
+        assert upload_2.status_code == 200
+        image_url_2 = upload_2.json()["image_url"]
+        assert image_url_2 != image_url_1
+        assert image_url_2.endswith(".webp")
+        assert len(state.media_assets) == 1
+        assert (await client.get(f"/api/v1/media/{media_key_1}")).status_code == 404
+
+        media_key_2 = image_url_2.removeprefix("/api/media/")
+        fetched_2 = await client.get(f"/api/v1/media/{media_key_2}")
+        assert fetched_2.status_code == 200
+        assert fetched_2.content == webp_bytes
+
+        deleted = await client.delete(
+            f"/api/v1/admin/products/{prod_id}/image",
+            headers=manager_headers,
+        )
+        assert deleted.status_code == 200
+        assert deleted.json()["image_url"] is None
+        assert len(state.media_assets) == 0
+        assert (await client.get(f"/api/v1/media/{media_key_2}")).status_code == 404

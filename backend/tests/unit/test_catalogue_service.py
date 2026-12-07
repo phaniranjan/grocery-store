@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from types import TracebackType
 from typing import cast
 from uuid import UUID, uuid4
@@ -8,7 +9,12 @@ import pytest
 from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainError
 from app.core.security import UserRole
 from app.modules.audit.models import AuditLogModel
-from app.modules.catalogue.models import CategoryModel, PricingUnit, ProductModel
+from app.modules.catalogue.models import (
+    CatalogueMediaAssetModel,
+    CategoryModel,
+    PricingUnit,
+    ProductModel,
+)
 from app.modules.catalogue.schemas import (
     CategoryCreateRequest,
     CategoryTreeNodeResponse,
@@ -19,6 +25,7 @@ from app.modules.catalogue.schemas import (
     ProductUpdateRequest,
 )
 from app.modules.catalogue.service import CatalogueService
+from app.modules.catalogue.storage import LocalMediaStorageProvider, validate_and_sniff_image
 from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.models import TaxCategoryModel
 from pydantic import ValidationError
@@ -59,6 +66,7 @@ class _InMemoryCatalogueStore:
         self.tax_categories: dict[UUID, TaxCategoryModel] = {}
         self.products: dict[UUID, ProductModel] = {}
         self.inventory: dict[UUID, InventoryItemModel] = {}
+        self.media_assets: dict[UUID, CatalogueMediaAssetModel] = {}
         self.audit_logs: list[AuditLogModel] = []
 
 
@@ -67,8 +75,15 @@ class _FakeCatalogueRepo:
         self._store = store
 
     async def list_active_categories(self) -> list[CategoryModel]:
+        return await self.list_categories(include_inactive=False)
+
+    async def list_categories(self, *, include_inactive: bool = False) -> list[CategoryModel]:
         return sorted(
-            [c for c in self._store.categories.values() if c.is_active],
+            [
+                c
+                for c in self._store.categories.values()
+                if include_inactive or c.is_active
+            ],
             key=lambda c: (c.sort_order, c.name),
         )
 
@@ -123,6 +138,28 @@ class _FakeCatalogueRepo:
         self._store.inventory[item.product_id] = item
         return item
 
+    async def add_media_asset(
+        self, asset: CatalogueMediaAssetModel
+    ) -> CatalogueMediaAssetModel:
+        self._store.media_assets[asset.id] = asset
+        return asset
+
+    async def get_media_asset_by_id(
+        self, asset_id: UUID
+    ) -> CatalogueMediaAssetModel | None:
+        return self._store.media_assets.get(asset_id)
+
+    async def get_media_asset_by_storage_key(
+        self, storage_key: str
+    ) -> CatalogueMediaAssetModel | None:
+        return next(
+            (a for a in self._store.media_assets.values() if a.storage_key == storage_key),
+            None,
+        )
+
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
+        self._store.media_assets.pop(asset.id, None)
+
     async def get_product_detail(
         self,
         product_id: UUID,
@@ -148,10 +185,18 @@ class _FakeCatalogueRepo:
         sort: ProductSortOrder,
         limit: int,
         offset: int,
+        include_inactive: bool = False,
+        is_active: bool | None = None,
+        tax_category_id: UUID | None = None,
     ) -> tuple[list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]], int]:
         rows: list[tuple[ProductModel, TaxCategoryModel, InventoryItemModel]] = []
         for p in self._store.products.values():
-            if not p.is_active:
+            if is_active is not None:
+                if p.is_active != is_active:
+                    continue
+            elif not include_inactive and not p.is_active:
+                continue
+            if tax_category_id is not None and p.tax_category_id != tax_category_id:
                 continue
             if category_ids is not None and p.category_id not in category_ids:
                 continue
@@ -516,8 +561,8 @@ async def test_list_category_tree_builds_dtos_before_uow_session_closes() -> Non
             super().__init__(mem_store)
             self._uow = uow
 
-        async def list_active_categories(self) -> list[CategoryModel]:
-            categories = await super().list_active_categories()
+        async def list_categories(self, *, include_inactive: bool = False) -> list[CategoryModel]:
+            categories = await super().list_categories(include_inactive=include_inactive)
             return [
                 cast(CategoryModel, _DetachedGuardCategory(cat, self._uow)) for cat in categories
             ]
@@ -544,3 +589,107 @@ async def test_list_category_tree_builds_dtos_before_uow_session_closes() -> Non
     assert isinstance(tree[0], CategoryTreeNodeResponse)
     assert tree[0].name == "Bakery"
     assert [c.name for c in tree[0].children] == ["Artisan Bread"]
+
+
+@pytest.mark.unit
+async def test_media_storage_validation_lifecycle_and_traversal_guards(tmp_path: Path) -> None:
+    provider = LocalMediaStorageProvider(tmp_path)
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    store = _InMemoryCatalogueStore()
+    uow_log: list[_FakeUoW] = []
+    service = CatalogueService(
+        uow_factory=lambda: _FakeUoW(),  # type: ignore[arg-type,return-value]
+        catalogue_repo_factory=lambda _s: _FakeCatalogueRepo(store),
+        audit_repo_factory=lambda _s: _FakeAuditRepo(store),
+        clock=lambda: now,
+        media_storage=provider,
+        max_image_upload_bytes=1024,
+    )
+    tax_cat = _seed_tax_category(store)
+    actor_id = uuid4()
+
+    dept = await service.create_category(
+        CategoryCreateRequest(name="Dairy", sort_order=1),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+    prod = await service.create_product(
+        ProductCreateRequest(
+            category_id=dept.id,
+            tax_category_id=tax_cat.id,
+            sku="MILK-MEDIA-1",
+            name="Test Milk",
+            unit_display_label="1L",
+            unit_price_incl_vat=Decimal("1.99"),
+        ),
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+
+    with pytest.raises(ValidationDomainError) as empty_exc:
+        validate_and_sniff_image(b"", filename="a.png", declared_content_type="image/png")
+    assert empty_exc.value.code == "EMPTY_IMAGE_FILE"
+
+    with pytest.raises(ValidationDomainError) as large_exc:
+        validate_and_sniff_image(
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048,
+            filename="big.png",
+            declared_content_type="image/png",
+            max_bytes=1024,
+        )
+    assert large_exc.value.code == "IMAGE_TOO_LARGE"
+
+    with pytest.raises(ValidationDomainError) as traversal_exc:
+        await provider.get_bytes("../../etc/passwd")
+    assert traversal_exc.value.code == "INVALID_MEDIA_KEY"
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    first = await service.upload_product_image(
+        prod.id,
+        content=jpeg_bytes,
+        filename="../../weird\\path/photo.jpeg",
+        declared_content_type="image/jpeg",
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+    assert first.image_url is not None
+    first_key = first.image_url.removeprefix("/api/media/")
+    assert (tmp_path / first_key).is_file()
+    first_media_id = store.products[prod.id].image_media_id
+    assert first_media_id is not None
+    assert store.media_assets[first_media_id].original_filename == "photo.jpeg"
+
+    replaced = await service.upload_product_image(
+        prod.id,
+        content=png_bytes,
+        filename="replacement.png",
+        declared_content_type="image/png",
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+    assert replaced.image_url is not None
+    second_key = replaced.image_url.removeprefix("/api/media/")
+    assert not (tmp_path / first_key).exists()
+    assert (tmp_path / second_key).is_file()
+
+    deleted = await service.delete_product_image(
+        prod.id,
+        actor_user_id=actor_id,
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+    assert deleted.image_url is None
+    assert not (tmp_path / second_key).exists()
+    assert len(store.media_assets) == 0
+    assert len(uow_log) == 0  # direct service call uses inline _FakeUoW

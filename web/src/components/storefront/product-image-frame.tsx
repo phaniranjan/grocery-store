@@ -44,6 +44,7 @@ export function ProductImageFrame({
             sizes={IMAGE_SIZES[size]}
             priority={size === "detail"}
             fetchPriority={size === "detail" ? "high" : undefined}
+            unoptimized={safeSrc.startsWith("/api/media/")}
             className="object-contain"
             onError={() => setFailedSrc(safeSrc)}
           />
