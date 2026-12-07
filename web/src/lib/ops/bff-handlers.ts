@@ -112,6 +112,41 @@ function parseOptionalUuid(raw: string | null): string | undefined {
   return trimmed;
 }
 
+function redactAdminOrderDetail(data: unknown): unknown {
+  if (typeof data !== "object" || data === null) {
+    return data;
+  }
+  const record = data as Record<string, unknown>;
+  const cf = record.collection_fulfilment;
+  if (typeof cf === "object" && cf !== null && "pickup_code" in cf) {
+    const { pickup_code: _omitted, ...safeCollection } = cf as Record<string, unknown>;
+    void _omitted;
+    return { ...record, collection_fulfilment: safeCollection };
+  }
+  return data;
+}
+
+function redactCollectionsQueue(data: unknown): unknown {
+  if (typeof data !== "object" || data === null) {
+    return data;
+  }
+  const record = data as Record<string, unknown>;
+  if (!Array.isArray(record.items)) {
+    return data;
+  }
+  return {
+    ...record,
+    items: record.items.map((item) => {
+      if (typeof item === "object" && item !== null && "pickup_code" in item) {
+        const { pickup_code: _omitted, ...safeItem } = item as Record<string, unknown>;
+        void _omitted;
+        return safeItem;
+      }
+      return item;
+    }),
+  };
+}
+
 async function parseJsonObject(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const parsed: unknown = await request.json();
@@ -198,7 +233,10 @@ export async function handleAdminOrderDetailGet(
             params: { path: { order_id: orderId } },
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactAdminOrderDetail(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Orders service is temporarily unavailable.");
@@ -253,7 +291,10 @@ export async function handleAdminOrderStatusPatch(
             body: payload,
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactAdminOrderDetail(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Orders service is temporarily unavailable.");
@@ -322,7 +363,10 @@ export async function handleAdminOrderItemPickPost(
             body: payload,
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactAdminOrderDetail(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Orders service is temporarily unavailable.");
@@ -391,7 +435,10 @@ export async function handleAdminOrderItemSubstitutePost(
             body: payload,
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactAdminOrderDetail(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Orders service is temporarily unavailable.");
@@ -630,7 +677,10 @@ export async function handleCollectionsQueueGet(
             },
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactCollectionsQueue(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Collections service is temporarily unavailable.");
@@ -688,7 +738,10 @@ export async function handleCollectionReadyPatch(
             body: payload,
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactAdminOrderDetail(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Collections service is temporarily unavailable.");
@@ -750,7 +803,10 @@ export async function handleCollectionCollectPost(
             body: payload,
           }),
         );
-        return Response.json(data, { status: 200, headers: { "Cache-Control": "no-store" } });
+        return Response.json(redactAdminOrderDetail(data), {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         if (error instanceof ApiClientError) {
           return mapApiClientError(error, "Collections service is temporarily unavailable.");

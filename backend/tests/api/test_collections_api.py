@@ -90,7 +90,8 @@ async def test_admin_collections_rbac_queue_ready_and_collect_api() -> None:
         )
         assert queue.status_code == 200
         assert queue.json()["total"] == 1
-        assert queue.json()["items"][0]["pickup_code"] == "H9K3M7"
+        assert queue.json()["items"][0]["order_id"] == str(order_id)
+        assert "pickup_code" not in queue.json()["items"][0]
 
         # Handover before ready rejected (409)
         early_collect = await client.post(

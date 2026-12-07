@@ -298,12 +298,89 @@ describe("BFF admin ops (orders & fulfilment) handlers", () => {
     );
     expect(manifestResp.status).toBe(200);
 
+    const collectionsFetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              order_id: ORDER_ID,
+              order_number: "ORD-COLL-1",
+              order_status: "READY_FOR_COLLECTION",
+              slot_id: SLOT_ID,
+              slot: null,
+              item_count: 1,
+              total_amount: "12.00",
+              customer_name: "Liam Byrne",
+              customer_phone: "+353871234567",
+              customer_notes: null,
+              pickup_code: "AB12CD",
+              staging_zone: "A1",
+              collection_status: "READY",
+              ready_at: null,
+              collected_at: null,
+              verified_by_user_id: null,
+              order_created_at: "2026-12-07T09:00:00Z",
+            },
+          ],
+          total: 1,
+          limit: 25,
+          offset: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
     const collectionsResp = await handleCollectionsQueueGet(
-      new Request("http://localhost:3000/api/admin/fulfilment/collections?collection_status=READY&pickup_code=AB12"),
+      new Request(
+        "http://localhost:3000/api/admin/fulfilment/collections?collection_status=READY&pickup_code=AB12",
+      ),
       pickerCookie,
-      { apiBaseUrl: "http://127.0.0.1:8000", keyring: TEST_KEYRING, isProduction: false, nowMs: NOW_MS, fetch: fetchMock },
+      {
+        apiBaseUrl: "http://127.0.0.1:8000",
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+        fetch: collectionsFetchMock,
+      },
     );
     expect(collectionsResp.status).toBe(200);
+    expect(getCalledUrl(collectionsFetchMock.mock.calls[0])).toContain("pickup_code=AB12");
+    const collectionsJson = (await collectionsResp.json()) as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(collectionsJson.items).toHaveLength(1);
+    expect("pickup_code" in (collectionsJson.items[0] ?? {})).toBe(false);
+
+    const orderWithSecretMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          id: ORDER_ID,
+          order_number: "ORD-COLL-1",
+          status: "READY_FOR_COLLECTION",
+          collection_fulfilment: {
+            pickup_code: "AB12CD",
+            staging_zone: "A1",
+            status: "READY",
+            ready_at: "2026-12-07T10:00:00Z",
+            collected_at: null,
+            verified_by_user_id: null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const adminDetailResp = await handleAdminOrderDetailGet(ORDER_ID, pickerCookie, {
+      apiBaseUrl: "http://127.0.0.1:8000",
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: NOW_MS,
+      fetch: orderWithSecretMock,
+    });
+    expect(adminDetailResp.status).toBe(200);
+    const adminDetailJson = (await adminDetailResp.json()) as {
+      collection_fulfilment?: Record<string, unknown> | null;
+    };
+    expect("pickup_code" in (adminDetailJson.collection_fulfilment ?? {})).toBe(false);
   });
 
   it("handles role-aware slot listing and restricts slot mutations to STORE_MANAGER+", async () => {

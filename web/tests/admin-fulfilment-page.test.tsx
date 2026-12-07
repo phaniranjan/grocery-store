@@ -130,7 +130,6 @@ function makeCollectionOrderDetailResponse(
     items: [],
     delivery_fulfilment: null,
     collection_fulfilment: {
-      pickup_code: item.pickup_code,
       staging_zone: item.staging_zone,
       status: item.collection_status,
       ready_at: item.ready_at,
@@ -182,7 +181,6 @@ describe("AdminFulfilmentWorkspace", () => {
       collection_status: "STAGING",
       slot_id: SLOT_ID,
       slot: { ...FIRST_SLOT, slot_type: "COLLECTION" },
-      pickup_code: "PICK99",
       staging_zone: null,
       ready_at: null,
       collected_at: null,
@@ -251,6 +249,18 @@ describe("AdminFulfilmentWorkspace", () => {
         );
       }
       if (url === `/api/admin/fulfilment/collections/${COLL_ORDER_ID}/collect` && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { pickup_code?: string };
+        if (body.pickup_code?.toUpperCase() !== "PICK99") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "INVALID_PICKUP_CODE",
+                message: "Customer pickup code does not match.",
+              },
+            }),
+            { status: 422 },
+          );
+        }
         collectionItem = {
           ...collectionItem,
           order_status: "COLLECTED",
@@ -277,16 +287,23 @@ describe("AdminFulfilmentWorkspace", () => {
     await user.click(screen.getByRole("button", { name: /mark delivered/i }));
     expect(await screen.findByRole("status")).toHaveTextContent(/marked ord-deliv-1 as delivered/i);
 
-    // 2. Click & Collect: Ready + Handover
+    // 2. Click & Collect: Ready + Negative/Positive Handover (code never shown to staff UI)
     await user.click(screen.getByRole("tab", { name: /click & collect/i }));
     expect(await screen.findByText("ORD-COLL-1")).toBeInTheDocument();
+    expect(screen.queryByText(/PICK99/i)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /mark ready/i }));
     await user.type(screen.getByLabelText(/staging zone/i), "Chilled-B1");
     await user.click(screen.getByRole("button", { name: /confirm ready/i }));
     expect(await screen.findByRole("status")).toHaveTextContent(/ready for pickup/i);
 
-    await user.click(screen.getByRole("button", { name: /complete handover/i }));
-    await user.type(screen.getByLabelText(/verify customer pickup code/i), "PICK99");
+    await user.click(screen.getByRole("button", { name: /^complete handover$/i }));
+    const codeInput = screen.getByLabelText(/verify customer pickup code/i);
+    await user.type(codeInput, "WRNG99");
+    await user.click(screen.getByRole("button", { name: /verify & handover/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/pickup code does not match/i);
+
+    await user.clear(codeInput);
+    await user.type(codeInput, "PICK99");
     await user.click(screen.getByRole("button", { name: /verify & handover/i }));
     expect(await screen.findByRole("status")).toHaveTextContent(/handover completed/i);
 

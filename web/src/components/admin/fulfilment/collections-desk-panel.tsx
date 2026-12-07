@@ -392,11 +392,10 @@ export function CollectionsDeskPanel({
                         </span>
                       </p>
                       <p className="mt-1 text-xs text-stone-700">
-                        Pickup Code:{" "}
-                        <span className="font-mono font-bold text-stone-900">
-                          {item.pickup_code}
+                        Staging Zone:{" "}
+                        <span className="font-medium text-stone-900">
+                          {item.staging_zone || "Not staged yet"}
                         </span>
-                        {item.staging_zone ? ` • Zone: ${item.staging_zone}` : ""}
                         {item.customer_name ? ` • ${item.customer_name}` : ""}
                         {item.customer_phone ? ` (${item.customer_phone})` : ""}
                       </p>

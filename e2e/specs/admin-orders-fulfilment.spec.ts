@@ -39,7 +39,7 @@ test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
     await page.getByRole("button", { name: "Complete Simulated Payment" }).click();
     await expect(page.getByRole("heading", { name: "Order Confirmed" })).toBeVisible();
 
-    // 2. Customer places Click & Collect Order #2
+    // 2. Customer places Click & Collect Order #2 and obtains their pickup code from customer UI
     await prepareCollectionCheckout(page, {
       productName: SEED_PRODUCTS.sourdough.name,
       quantity: 5,
@@ -47,6 +47,15 @@ test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
     await page.getByRole("button", { name: "Place Order & Pay" }).click();
     await page.getByRole("button", { name: "Complete Simulated Payment" }).click();
     await expect(page.getByRole("heading", { name: "Order Confirmed" })).toBeVisible();
+
+    await page.getByRole("link", { name: "View Order Details" }).click();
+    await expect(page).toHaveURL(/\/orders\/[0-9a-f-]+$/);
+    const customerPickupCodeEl = page.locator(
+      'xpath=//p[normalize-space(.)="Pickup Code"]/following-sibling::p[1]',
+    );
+    await expect(customerPickupCodeEl).toBeVisible();
+    const customerPickupCode = (await customerPickupCodeEl.innerText()).trim();
+    expect(customerPickupCode).toMatch(/^[A-Z0-9]{4,16}$/);
 
     // 3. Customer places Click & Collect Order #3 for Manager cancellation verification
     await prepareCollectionCheckout(page, {
@@ -114,12 +123,13 @@ test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
     await page.getByRole("button", { name: /^Mark Packed$/i }).click();
     await expect(page.getByRole("status")).toContainText(/moved to packed/i);
 
-    // Search and pack Click & Collect Order #2
+    // Search and pack Click & Collect Order #2 (pickup code is redacted from staff order detail)
     await page.getByLabel(/search order number/i).fill(collectOrder!.order_number);
     await page.getByRole("button", { name: /^Filter$/i }).click();
     await expect(
       page.getByRole("heading", { name: `Order ${collectOrder!.order_number}` }),
     ).toBeVisible();
+    await expect(page.getByRole("main")).not.toContainText(customerPickupCode);
 
     await page.getByRole("button", { name: /^Start Picking$/i }).click();
     await expect(page.getByRole("status")).toContainText(/moved to picking/i);
@@ -150,23 +160,50 @@ test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
       new RegExp(`Marked ${deliveryOrder!.order_number} as Delivered`, "i"),
     );
 
-    // Click & Collect tab: Stage & verify pickup code handover for Order #2
+    // Click & Collect tab: assert staff queue omits pickup_code while allowing customer-code search
     await page.getByRole("tab", { name: /click & collect/i }).click();
     const collectionCard = page.getByTestId(`collection-row-${collectOrder!.order_number}`);
     await expect(collectionCard).toBeVisible();
+    await expect(collectionCard).not.toContainText(customerPickupCode);
 
-    const cardText = await collectionCard.innerText();
-    const codeMatch = /Pickup Code:\s*([A-Z0-9]{4,16})/i.exec(cardText);
-    expect(codeMatch?.[1]).toBeTruthy();
-    const pickupCode = codeMatch![1]!;
+    const queueCheck = await page.evaluate(async (code) => {
+      const resp = await fetch(
+        `/api/admin/fulfilment/collections?pickup_code=${encodeURIComponent(code)}`,
+      );
+      const json = (await resp.json()) as { items: Array<Record<string, unknown>> };
+      return {
+        status: resp.status,
+        count: json.items.length,
+        hasPickupCodeField: json.items.some((entry) =>
+          Object.prototype.hasOwnProperty.call(entry, "pickup_code"),
+        ),
+        orderIds: json.items.map((entry) => entry.order_id),
+      };
+    }, customerPickupCode);
+    expect(queueCheck.status).toBe(200);
+    expect(queueCheck.count).toBe(1);
+    expect(queueCheck.hasPickupCodeField).toBe(false);
+    expect(queueCheck.orderIds).toContain(collectOrder!.id);
 
     await collectionCard.getByRole("button", { name: /^Mark Ready$/i }).click();
     await collectionCard.getByLabel(/staging zone/i).fill("Chilled-B2");
     await collectionCard.getByRole("button", { name: /^Confirm Ready$/i }).click();
     await expect(page.getByRole("status")).toContainText(/ready for pickup/i);
 
+    // Search via customer-supplied pickup code in staff UI without exposing the code
+    await page.getByLabel(/^Pickup Code$/i).fill(customerPickupCode);
+    await page.getByRole("button", { name: /^Apply$/i }).click();
+    await expect(collectionCard).toBeVisible();
+    await expect(collectionCard).not.toContainText(customerPickupCode);
+
+    // Reject wrong pickup code before accepting customer-provided code
     await collectionCard.getByRole("button", { name: /^Complete Handover$/i }).click();
-    await collectionCard.getByLabel(/verify customer pickup code/i).fill(pickupCode);
+    const verifyCodeInput = collectionCard.getByLabel(/verify customer pickup code/i);
+    await verifyCodeInput.fill("WRNG99");
+    await collectionCard.getByRole("button", { name: /^Verify & Handover$/i }).click();
+    await expect(page.getByRole("alert")).toBeVisible();
+
+    await verifyCodeInput.fill(customerPickupCode);
     await collectionCard.getByRole("button", { name: /^Verify & Handover$/i }).click();
     await expect(page.getByRole("status")).toContainText(
       new RegExp(`Handover completed for ${collectOrder!.order_number}`, "i"),

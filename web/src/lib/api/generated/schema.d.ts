@@ -2218,8 +2218,6 @@ export interface components {
             /** Order Number */
             order_number: string;
             order_status: components["schemas"]["OrderStatus"];
-            /** Pickup Code */
-            pickup_code: string;
             /** Ready At */
             ready_at: string | null;
             slot: components["schemas"]["OrderSlotSummaryResponse"] | null;

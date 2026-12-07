@@ -39,7 +39,6 @@ class CollectionQueueItemResponse(BaseModel):
     customer_name: str | None
     customer_phone: str | None
     customer_notes: str | None
-    pickup_code: str
     staging_zone: str | None
     collection_status: CollectionFulfilmentStatus
     ready_at: datetime | None

@@ -428,16 +428,13 @@ export function OrderDetailPanel({
             ) : order.fulfilment_type === "COLLECTION" && order.collection_fulfilment ? (
               <div className="mt-2 space-y-1 text-stone-700">
                 <p>
-                  Pickup Code:{" "}
-                  <span className="font-mono text-sm font-bold text-stone-900">
-                    {order.collection_fulfilment.pickup_code}
-                  </span>
-                </p>
-                <p>
                   Staging Zone:{" "}
                   <span className="font-medium text-stone-900">
                     {order.collection_fulfilment.staging_zone || "Not staged yet"}
                   </span>
+                </p>
+                <p className="text-[11px] text-stone-600">
+                  Customer presents pickup code at collection desk for verification.
                 </p>
                 <div className="pt-1">
                   <Badge tone={collectionStatusBadgeTone(order.collection_fulfilment.status)}>

@@ -12,7 +12,16 @@ export type CollectionFulfilmentStatus = components["schemas"]["CollectionFulfil
 export type SubstitutionPreference = components["schemas"]["SubstitutionPreference"];
 
 export type OrderSummaryResponse = components["schemas"]["OrderSummaryResponse"];
-export type OrderDetailResponse = components["schemas"]["OrderDetailResponse"];
+export type AdminCollectionFulfilmentSnapshot = Omit<
+  components["schemas"]["CollectionFulfilmentSnapshotResponse"],
+  "pickup_code"
+>;
+export type OrderDetailResponse = Omit<
+  components["schemas"]["OrderDetailResponse"],
+  "collection_fulfilment"
+> & {
+  collection_fulfilment?: AdminCollectionFulfilmentSnapshot | null;
+};
 export type OrderListResponse = components["schemas"]["OrderListResponse"];
 export type OrderItemResponse = components["schemas"]["OrderItemResponse"];
 export type OrderSlotSummaryResponse = components["schemas"]["OrderSlotSummaryResponse"];
