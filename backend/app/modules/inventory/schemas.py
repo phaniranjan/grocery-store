@@ -94,6 +94,7 @@ class InventoryAdjustmentRequest(BaseModel):
     counted_qty: Decimal | None = None
     low_stock_threshold: Decimal | None = None
     note: str | None = Field(default=None, max_length=300)
+    expected_version: int | None = Field(default=None, ge=1)
 
     @field_validator("delta_qty", mode="before")
     @classmethod
@@ -163,4 +164,5 @@ class BulkInventoryImportResponse(BaseModel):
     batch_id: UUID
     processed_count: int
     adjusted_count: int
+    skipped_count: int
     items: list[InventoryItemResponse]

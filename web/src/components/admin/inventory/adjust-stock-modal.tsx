@@ -93,8 +93,17 @@ export function AdjustStockModal({
         setErrorMessage(qtyError);
         return;
       }
-      if (Number(deltaQty.trim()) === 0) {
+      const deltaMilli = Math.round(Number(deltaQty.trim()) * 1000);
+      if (deltaMilli === 0) {
         setErrorMessage("Quantity change cannot be zero.");
+        return;
+      }
+      const resultingMilli = Math.round(Number(item.on_hand_qty) * 1000) + deltaMilli;
+      const reservedMilli = Math.round(Number(item.reserved_qty) * 1000);
+      if (resultingMilli < 0 || resultingMilli < reservedMilli) {
+        setErrorMessage(
+          `Resulting on-hand stock cannot fall below reserved quantity (${item.reserved_qty}).`,
+        );
         return;
       }
       payload.reason = reason;
@@ -107,6 +116,14 @@ export function AdjustStockModal({
       });
       if (countError) {
         setErrorMessage(countError);
+        return;
+      }
+      const countedMilli = Math.round(Number(countedQty.trim()) * 1000);
+      const reservedMilli = Math.round(Number(item.reserved_qty) * 1000);
+      if (countedMilli < reservedMilli) {
+        setErrorMessage(
+          `Counted stock quantity cannot be below reserved quantity (${item.reserved_qty}).`,
+        );
         return;
       }
       payload.reason = "STOCK_TAKE";
@@ -125,6 +142,8 @@ export function AdjustStockModal({
       }
       payload.low_stock_threshold = threshold.trim();
     }
+
+    payload.expected_version = item.version;
 
     const trimmedNote = note.trim();
     if (trimmedNote) {
@@ -186,7 +205,7 @@ export function AdjustStockModal({
               Adjust Stock &amp; Threshold
             </h2>
             <p className="mt-1 text-sm text-stone-600">
-              {item.product_name} ({item.sku})
+              {item.product_name} ({item.sku}) · Version #{item.version}
             </p>
           </div>
           <Button type="button" variant="ghost" onClick={onClose} disabled={isSubmitting}>
@@ -332,8 +351,8 @@ export function AdjustStockModal({
               <p className="font-medium">{errorMessage}</p>
               {errorDetails.length > 0 ? (
                 <ul className="mt-1 list-disc pl-5 text-xs">
-                  {errorDetails.map((detail) => (
-                    <li key={detail}>{detail}</li>
+                  {errorDetails.map((detail, idx) => (
+                    <li key={`${idx}-${detail}`}>{detail}</li>
                   ))}
                 </ul>
               ) : null}

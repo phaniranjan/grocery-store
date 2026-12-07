@@ -2,7 +2,7 @@ import { unwrapApiResult } from "@/lib/api/client";
 import { ApiClientError, toApiClientError } from "@/lib/api/errors";
 import type { components } from "@/lib/api/generated/schema";
 import { withAdminSession, type BffHandlerDeps } from "@/lib/auth/bff-handlers";
-import { validateSameOriginRequest } from "@/lib/auth/csrf";
+import { extractForwardedClientHeaders, validateSameOriginRequest } from "@/lib/auth/csrf";
 import { MANAGER_ROLES, PICKER_ROLES } from "@/lib/auth/roles";
 import type { InventoryAdjustmentRequest, InventoryMovementReason } from "@/lib/inventory/types";
 
@@ -101,6 +101,72 @@ export async function handleInventoryListGet(
   });
 }
 
+export async function handleInventoryExportGet(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  const url = new URL(request.url);
+  const q = url.searchParams.get("q")?.trim() || undefined;
+  const lowStockOnly = url.searchParams.get("low_stock_only") === "true";
+  const outOfStockOnly = url.searchParams.get("out_of_stock_only") === "true";
+
+  return withAdminSession(
+    cookieValue,
+    { ...deps, allowedRoles: MANAGER_ROLES },
+    async ({ accessToken, apiBaseUrl, fetchImpl }) => {
+      const params = new URLSearchParams();
+      if (q) {
+        params.set("q", q);
+      }
+      if (lowStockOnly) {
+        params.set("low_stock_only", "true");
+      }
+      if (outOfStockOnly) {
+        params.set("out_of_stock_only", "true");
+      }
+      const querySuffix = params.toString();
+      const targetUrl = `${apiBaseUrl}/api/v1/admin/inventory/export${querySuffix ? `?${querySuffix}` : ""}`;
+
+      let backendResponse: Response;
+      try {
+        backendResponse = await fetchImpl(targetUrl, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+      } catch (cause) {
+        return mapApiClientError(toApiClientError({ status: 0, cause }));
+      }
+
+      if (!backendResponse.ok) {
+        let errorBody: unknown = null;
+        try {
+          errorBody = await backendResponse.json();
+        } catch {
+          errorBody = null;
+        }
+        return mapApiClientError(
+          toApiClientError({
+            status: backendResponse.status,
+            errorBody,
+            responseHeaders: backendResponse.headers,
+          }),
+        );
+      }
+
+      const csvBody = await backendResponse.text();
+      return new Response(csvBody, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="inventory-stock-take.csv"',
+          "Cache-Control": "no-store",
+        },
+      });
+    },
+  );
+}
+
 export async function handleInventoryAdjustPost(
   request: Request,
   productId: string,
@@ -122,6 +188,11 @@ export async function handleInventoryAdjustPost(
     return jsonBffError(400, "INVALID_REQUEST", "Invalid JSON adjustment payload.");
   }
 
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
+
   return withAdminSession(
     cookieValue,
     { ...deps, allowedRoles: MANAGER_ROLES },
@@ -129,11 +200,11 @@ export async function handleInventoryAdjustPost(
       try {
         const data = await unwrapApiResult(
           client.POST("/api/v1/admin/inventory/{product_id}/adjust", {
-          headers: { Authorization: `Bearer ${accessToken}` },
-          params: { path: { product_id: productId } },
-          body,
-        }),
-      );
+            headers: { ...forwardedHeaders, Authorization: `Bearer ${accessToken}` },
+            params: { path: { product_id: productId } },
+            body,
+          }),
+        );
       return Response.json(data, {
         status: 200,
         headers: { "Cache-Control": "no-store" },
@@ -234,6 +305,11 @@ export async function handleInventoryBulkImportPost(
       : "stock-take.csv";
   const fileType = uploadedFile.type || "text/csv";
 
+  const forwardedHeaders = extractForwardedClientHeaders(request, {
+    trustProxyHeaders: deps.trustProxyHeaders,
+    trustedProxyHosts: deps.trustedProxyHosts,
+  });
+
   return withAdminSession(
     cookieValue,
     { ...deps, allowedRoles: MANAGER_ROLES },
@@ -246,6 +322,7 @@ export async function handleInventoryBulkImportPost(
       backendResponse = await fetchImpl(`${apiBaseUrl}/api/v1/admin/inventory/bulk-import`, {
         method: "POST",
         headers: {
+          ...forwardedHeaders,
           Authorization: `Bearer ${accessToken}`,
         },
         body: outgoing,

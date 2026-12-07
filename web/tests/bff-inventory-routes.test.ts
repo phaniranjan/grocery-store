@@ -3,6 +3,7 @@ import { getSessionCookieName, sealSessionCookie } from "@/lib/auth/session";
 import {
   handleInventoryAdjustPost,
   handleInventoryBulkImportPost,
+  handleInventoryExportGet,
   handleInventoryListGet,
   handleInventoryMovementsGet,
 } from "@/lib/inventory/bff-handlers";
@@ -479,5 +480,134 @@ describe("BFF inventory handlers", () => {
     // Refreshed session cookie is preserved (not cleared) for valid PICKER_STAFF user
     expect(resp.headers.get("Set-Cookie")).toBeTruthy();
     expect(resp.headers.get("Set-Cookie")).not.toContain("Max-Age=0");
+  });
+
+  it("exports stock-take CSV for managers, blocks PICKER_STAFF with 403, and forwards trusted proxy client IP", async () => {
+    const pickerCookie = makeValidCookie(600, "PICKER_STAFF");
+    const managerCookie = makeValidCookie(600, "STORE_MANAGER");
+
+    const pickerExportResp = await handleInventoryExportGet(
+      new Request("http://localhost:3000/api/admin/inventory/export?low_stock_only=true"),
+      pickerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: vi.fn(),
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(pickerExportResp.status).toBe(403);
+
+    const exportFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response("sku,counted_qty,low_stock_threshold,reason,note\nMILK-1L,10.000,5.000,STOCK_TAKE,\n", {
+        status: 200,
+        headers: { "Content-Type": "text/csv; charset=utf-8" },
+      }),
+    );
+
+    const exportResp = await handleInventoryExportGet(
+      new Request("http://localhost:3000/api/admin/inventory/export?q=MILK&low_stock_only=true"),
+      managerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: exportFetch,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(exportResp.status).toBe(200);
+    expect(exportResp.headers.get("Content-Type")).toContain("text/csv");
+    expect(exportResp.headers.get("Content-Disposition")).toContain("inventory-stock-take.csv");
+    expect(await exportResp.text()).toContain("MILK-1L,10.000,5.000,STOCK_TAKE,");
+    const exportedUrl = String(exportFetch.mock.calls[0]?.[0]);
+    expect(exportedUrl).toContain("/api/v1/admin/inventory/export");
+    expect(exportedUrl).toContain("q=MILK");
+    expect(exportedUrl).toContain("low_stock_only=true");
+
+    // Oversized export 422 JSON error envelope is preserved cleanly by the BFF
+    const oversizedFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "INVENTORY_EXPORT_TOO_LARGE",
+            message: "Export matches 10001 SKUs, which exceeds the 10,000-row export limit.",
+            details: [{ total: 10001, max_rows: 10000 }],
+          },
+        }),
+        { status: 422, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const oversizedResp = await handleInventoryExportGet(
+      new Request("http://localhost:3000/api/admin/inventory/export"),
+      managerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: oversizedFetch,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(oversizedResp.status).toBe(422);
+    const oversizedJson = (await oversizedResp.json()) as {
+      error: { code: string; details: Array<{ total: number; max_rows: number }> };
+    };
+    expect(oversizedJson.error.code).toBe("INVENTORY_EXPORT_TOO_LARGE");
+    expect(oversizedJson.error.details).toEqual([{ total: 10001, max_rows: 10000 }]);
+
+    // Trusted proxy client IP headers forwarded on adjust and bulk-import
+    const adjustFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          item: {
+            product_id: PRODUCT_ID,
+            sku: "MILK-1L",
+            barcode: null,
+            product_name: "Whole Milk 1L",
+            pricing_unit: "UNIT",
+            unit_display_label: "1L",
+            is_active: true,
+            on_hand_qty: "12.000",
+            reserved_qty: "0.000",
+            available_qty: "12.000",
+            low_stock_threshold: "5.000",
+            in_stock: true,
+            low_stock: false,
+            version: 2,
+            updated_at: "2026-12-03T12:05:00Z",
+          },
+          movement: null,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const adjustResp = await handleInventoryAdjustPost(
+      new Request(`http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+          "X-Forwarded-For": "198.51.100.24",
+        },
+        body: JSON.stringify({ low_stock_threshold: "5", expected_version: 1 }),
+      }),
+      PRODUCT_ID,
+      managerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: adjustFetch,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+        trustProxyHeaders: true,
+        trustedProxyHosts: "localhost:3000",
+      },
+    );
+    expect(adjustResp.status).toBe(200);
+    const adjustReq = adjustFetch.mock.calls[0]?.[0] as Request;
+    expect(adjustReq.headers.get("x-forwarded-for")).toBe("198.51.100.24");
   });
 });

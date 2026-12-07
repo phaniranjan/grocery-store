@@ -12,6 +12,7 @@ from app.modules.auth.dependencies import get_auth_service
 from app.modules.auth.models import UserModel
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.catalogue.models import PricingUnit, ProductModel
+from app.modules.inventory import service as inventory_service_module
 from app.modules.inventory.dependencies import get_inventory_service
 from app.modules.inventory.models import (
     InventoryItemModel,
@@ -73,7 +74,11 @@ class _MemoryInventoryRepo:
         for product_id, inv in self._state.inventory.items():
             product = self._state.products[product_id]
             available = max(Decimal("0.000"), inv.on_hand_qty - inv.reserved_qty)
-            if needle and needle not in product.sku.lower() and needle not in product.name.lower():
+            if needle and (
+                needle not in product.sku.lower()
+                and needle not in product.name.lower()
+                and needle not in (product.barcode or "").lower()
+            ):
                 continue
             if low_stock_only and available > inv.low_stock_threshold:
                 continue
@@ -231,13 +236,32 @@ async def test_inventory_rbac_matrix_adjust_movements_and_csv_import() -> None:
     )
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Anonymous rejected with 401
+        # Anonymous rejected with 401 across all inventory endpoints
         assert (await client.get("/api/v1/admin/inventory")).status_code == 401
+        assert (await client.get("/api/v1/admin/inventory/export")).status_code == 401
+        assert (
+            await client.post(
+                f"/api/v1/admin/inventory/{product.id}/adjust",
+                json={"reason": "RESTOCK", "delta_qty": "1"},
+            )
+        ).status_code == 401
+        assert (
+            await client.post(
+                "/api/v1/admin/inventory/bulk-import",
+                files={"file": ("stock.csv", b"sku,counted_qty\nBUTTER-250,10\n", "text/csv")},
+            )
+        ).status_code == 401
+        assert (
+            await client.get(f"/api/v1/admin/inventory/{product.id}/movements")
+        ).status_code == 401
 
         # Customer rejected with 403 across all inventory endpoints
         cust_headers = {"Authorization": f"Bearer {tokens[UserRole.CUSTOMER]}"}
         assert (
             await client.get("/api/v1/admin/inventory", headers=cust_headers)
+        ).status_code == 403
+        assert (
+            await client.get("/api/v1/admin/inventory/export", headers=cust_headers)
         ).status_code == 403
         assert (
             await client.post(
@@ -246,17 +270,34 @@ async def test_inventory_rbac_matrix_adjust_movements_and_csv_import() -> None:
                 headers=cust_headers,
             )
         ).status_code == 403
+        assert (
+            await client.post(
+                "/api/v1/admin/inventory/bulk-import",
+                files={"file": ("stock.csv", b"sku,counted_qty\nBUTTER-250,10\n", "text/csv")},
+                headers=cust_headers,
+            )
+        ).status_code == 403
+        assert (
+            await client.get(
+                f"/api/v1/admin/inventory/{product.id}/movements",
+                headers=cust_headers,
+            )
+        ).status_code == 403
 
-        # Picker staff can read /admin/inventory, but is 403 on adjust, bulk-import, and movements
+        # Picker staff can read /admin/inventory,
+        # but is 403 on export, adjust, bulk-import, and movements
         picker_headers = {"Authorization": f"Bearer {tokens[UserRole.PICKER_STAFF]}"}
         picker_list = await client.get(
-            "/api/v1/admin/inventory?low_stock_only=true",
+            "/api/v1/admin/inventory?low_stock_only=true&q=539000200001",
             headers=picker_headers,
         )
         assert picker_list.status_code == 200
         assert picker_list.json()["total"] == 1
         assert picker_list.json()["items"][0]["low_stock"] is True
 
+        assert (
+            await client.get("/api/v1/admin/inventory/export", headers=picker_headers)
+        ).status_code == 403
         assert (
             await client.post(
                 f"/api/v1/admin/inventory/{product.id}/adjust",
@@ -317,15 +358,149 @@ async def test_inventory_rbac_matrix_adjust_movements_and_csv_import() -> None:
         assert good_csv.status_code == 200
         assert good_csv.json()["processed_count"] == 1
         assert good_csv.json()["adjusted_count"] == 1
+        assert good_csv.json()["skipped_count"] == 0
         assert good_csv.json()["items"][0]["on_hand_qty"] == "15.000"
 
+        # Extra-column CSV returns clean 422 (no 500) and contradictory RESTOCK returns 422
+        extra_col_csv = await client.post(
+            "/api/v1/admin/inventory/bulk-import",
+            files={
+                "file": (
+                    "extra.csv",
+                    b"sku,counted_qty\nBUTTER-250,15,unexpected\n",
+                    "text/csv",
+                )
+            },
+            headers=mgr_headers,
+        )
+        assert extra_col_csv.status_code == 422
+        assert extra_col_csv.json()["error"]["code"] == "INVALID_CSV_ROW"
+
+        bad_reason_csv = await client.post(
+            "/api/v1/admin/inventory/bulk-import",
+            files={
+                "file": (
+                    "bad-reason.csv",
+                    b"sku,counted_qty,reason\nBUTTER-250,12,RESTOCK\n",
+                    "text/csv",
+                )
+            },
+            headers=mgr_headers,
+        )
+        assert bad_reason_csv.status_code == 422
+        assert bad_reason_csv.json()["error"]["code"] == "INVALID_CSV_ADJUSTMENT"
+
+        # No-op bulk CSV skips without recording a 0.000 movement
+        noop_csv = await client.post(
+            "/api/v1/admin/inventory/bulk-import",
+            files={"file": ("noop.csv", b"sku,counted_qty\nBUTTER-250,15\n", "text/csv")},
+            headers=mgr_headers,
+        )
+        assert noop_csv.status_code == 200
+        assert noop_csv.json()["adjusted_count"] == 0
+        assert noop_csv.json()["skipped_count"] == 1
+
         movements_resp = await client.get(
-            f"/api/v1/admin/inventory/{product.id}/movements",
+            f"/api/v1/admin/inventory/{product.id}/movements?reason=STOCK_TAKE",
             headers=mgr_headers,
         )
         assert movements_resp.status_code == 200
-        assert movements_resp.json()["total"] == 2
-        assert [m["reason"] for m in movements_resp.json()["items"]] == [
-            "STOCK_TAKE",
-            "RESTOCK",
-        ]
+        assert movements_resp.json()["total"] == 1
+        assert movements_resp.json()["items"][0]["reason"] == "STOCK_TAKE"
+
+        # ADMIN can access export, adjust (with expected_version check), and movements
+        admin_headers = {"Authorization": f"Bearer {tokens[UserRole.ADMIN]}"}
+        export_resp = await client.get("/api/v1/admin/inventory/export", headers=admin_headers)
+        assert export_resp.status_code == 200
+        assert "text/csv" in export_resp.headers["content-type"]
+        assert "BUTTER-250,15.000,4.000,STOCK_TAKE," in export_resp.text
+
+        stale_adjust = await client.post(
+            f"/api/v1/admin/inventory/{product.id}/adjust",
+            json={"reason": "DAMAGE", "delta_qty": "-1", "expected_version": 1},
+            headers=admin_headers,
+        )
+        assert stale_adjust.status_code == 409
+        assert stale_adjust.json()["error"]["code"] == "INVENTORY_VERSION_CONFLICT"
+
+        admin_adjust = await client.post(
+            f"/api/v1/admin/inventory/{product.id}/adjust",
+            json={"reason": "DAMAGE", "delta_qty": "-1", "expected_version": 3},
+            headers=admin_headers,
+        )
+        assert admin_adjust.status_code == 200
+        assert admin_adjust.json()["item"]["on_hand_qty"] == "14.000"
+
+
+@pytest.mark.api
+async def test_inventory_export_rejects_oversized_result_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    state = _MemoryState(now=now)
+    app, settings = _create_test_app(state)
+    mgr = UserModel(
+        id=uuid4(),
+        email="mgr-export@grocerystore.ie",
+        password_hash="h",
+        role=UserRole.STORE_MANAGER.value,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    state.users[mgr.id] = mgr
+    token = create_access_token(
+        subject=str(mgr.id), role=UserRole.STORE_MANAGER, settings=settings, now=now
+    )
+    for idx in range(3):
+        prod = ProductModel(
+            id=uuid4(),
+            category_id=uuid4(),
+            tax_category_id=uuid4(),
+            sku=f"EXP-{idx}",
+            barcode=None,
+            name=f"Export Item {idx}",
+            slug=f"export-item-{idx}",
+            brand="Glen",
+            description=None,
+            pricing_unit=PricingUnit.UNIT.value,
+            unit_display_label="1 pack",
+            estimated_weight_grams=None,
+            unit_price_incl_vat=Decimal("1.99"),
+            compare_at_price=None,
+            deposit_amount_eur=Decimal("0.00"),
+            allergens=[],
+            dietary_tags=[],
+            image_url=None,
+            is_age_restricted=False,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
+        state.products[prod.id] = prod
+        state.inventory[prod.id] = InventoryItemModel(
+            product_id=prod.id,
+            on_hand_qty=Decimal("5.000"),
+            reserved_qty=Decimal("0.000"),
+            low_stock_threshold=Decimal("2.000"),
+            version=1,
+            updated_at=now,
+        )
+
+    monkeypatch.setattr(inventory_service_module, "_MAX_EXPORT_ROWS", 2)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(
+            "/api/v1/admin/inventory/export",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "INVENTORY_EXPORT_TOO_LARGE"
+        assert resp.json()["error"]["details"] == [{"total": 3, "max_rows": 2}]
+
+        filtered = await client.get(
+            "/api/v1/admin/inventory/export?q=EXP-1",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert filtered.status_code == 200
+        assert "EXP-1,5.000,2.000,STOCK_TAKE," in filtered.text

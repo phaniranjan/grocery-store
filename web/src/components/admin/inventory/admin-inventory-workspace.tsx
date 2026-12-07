@@ -7,6 +7,7 @@ import { AdminPortalHeader } from "@/components/admin/admin-session-gate";
 import { AdjustStockModal } from "@/components/admin/inventory/adjust-stock-modal";
 import { BulkCsvImportModal } from "@/components/admin/inventory/bulk-csv-import-modal";
 import {
+  downloadInventoryCsvExport,
   InventoryStatusBadge,
   parseBffError,
 } from "@/components/admin/inventory/inventory-helpers";
@@ -44,10 +45,14 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [lastImportBatch, setLastImportBatch] = useState<BulkInventoryImportResponse | null>(
+    null,
+  );
 
   const [adjustingItem, setAdjustingItem] = useState<InventoryItem | null>(null);
   const [historyItem, setHistoryItem] = useState<InventoryItem | null>(null);
   const [isBulkOpen, setIsBulkOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
 
   const handleSessionExpired = useCallback(() => {
     routerRef.current.replace("/admin/login?reason=session_expired");
@@ -119,13 +124,56 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
 
   function handleBulkImportSuccess(result: BulkInventoryImportResponse) {
     setIsBulkOpen(false);
+    setLastImportBatch(result);
     setStatusNotice(
-      `Imported stock-take batch ${result.batch_id.slice(0, 8)}: ${result.processed_count} SKUs processed, ${result.adjusted_count} adjusted.`,
+      `Imported stock-take batch ${result.batch_id.slice(0, 8)}: ${result.processed_count} SKUs processed, ${result.adjusted_count} adjusted, ${result.skipped_count} skipped.`,
     );
     void fetchInventory();
   }
 
+  function handleClearFilters() {
+    setSearchInput("");
+    setAppliedSearch("");
+    setLowStockOnly(false);
+    setOutOfStockOnly(false);
+    setOffset(0);
+  }
+
   const canManageInventory = isManagerRole(user.role);
+  const hasActiveFilters = Boolean(appliedSearch) || lowStockOnly || outOfStockOnly;
+  const exportParams = new URLSearchParams();
+  if (appliedSearch) {
+    exportParams.set("q", appliedSearch);
+  }
+  if (lowStockOnly) {
+    exportParams.set("low_stock_only", "true");
+  }
+  if (outOfStockOnly) {
+    exportParams.set("out_of_stock_only", "true");
+  }
+  const exportQuery = exportParams.toString();
+  const exportHref = `/api/admin/inventory/export${exportQuery ? `?${exportQuery}` : ""}`;
+
+  async function handleExportCsv() {
+    setLoadError(null);
+    setIsExporting(true);
+    try {
+      const outcome = await downloadInventoryCsvExport(exportHref);
+      if (!outcome.ok) {
+        if (outcome.sessionExpired) {
+          handleSessionExpired();
+          return;
+        }
+        setLoadError(
+          outcome.details.length > 0
+            ? `${outcome.message} (${outcome.details.join("; ")})`
+            : outcome.message,
+        );
+      }
+    } finally {
+      setIsExporting(false);
+    }
+  }
   const lowStockInView = items.filter((item) => item.low_stock).length;
   const outOfStockInView = items.filter((item) => !item.in_stock).length;
   const hasPrev = offset > 0;
@@ -182,9 +230,19 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
               Admin Home
             </Link>
             {canManageInventory ? (
-              <Button type="button" variant="primary" onClick={() => setIsBulkOpen(true)}>
-                Bulk CSV Stock-Take
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={isExporting}
+                  onClick={() => void handleExportCsv()}
+                >
+                  {isExporting ? "Exporting..." : "Export Stock-Take CSV"}
+                </Button>
+                <Button type="button" variant="primary" onClick={() => setIsBulkOpen(true)}>
+                  Bulk CSV Stock-Take
+                </Button>
+              </>
             ) : null}
           </div>
         </div>
@@ -236,6 +294,11 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
           <Button type="submit" variant="secondary">
             Search
           </Button>
+          {hasActiveFilters ? (
+            <Button type="button" variant="ghost" onClick={handleClearFilters}>
+              Clear filters
+            </Button>
+          ) : null}
           <Button type="button" variant="ghost" onClick={() => void fetchInventory()}>
             Refresh
           </Button>
@@ -255,6 +318,36 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
             >
               Dismiss
             </button>
+          </div>
+        ) : null}
+
+        {lastImportBatch && lastImportBatch.items.length > 0 ? (
+          <div className="mt-4 rounded-xl border border-stone-200 bg-stone-50 px-4 py-3 text-xs text-stone-700">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-semibold text-stone-900">
+                Last Batch #{lastImportBatch.batch_id.slice(0, 8)} ·{" "}
+                {lastImportBatch.adjusted_count} adjusted · {lastImportBatch.skipped_count} skipped
+              </p>
+              <button
+                type="button"
+                onClick={() => setLastImportBatch(null)}
+                className="font-semibold underline hover:no-underline"
+              >
+                Hide summary
+              </button>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {lastImportBatch.items.slice(0, 12).map((item) => (
+                <Badge key={item.product_id} tone={item.in_stock ? "neutral" : "amber"}>
+                  {item.sku}: {item.on_hand_qty} on hand ({item.available_qty} avail)
+                </Badge>
+              ))}
+              {lastImportBatch.items.length > 12 ? (
+                <span className="self-center text-stone-500">
+                  +{lastImportBatch.items.length - 12} more SKUs
+                </span>
+              ) : null}
+            </div>
           </div>
         ) : null}
 
@@ -424,6 +517,7 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
 
       {canManageInventory && isBulkOpen ? (
         <BulkCsvImportModal
+          exportHref={exportHref}
           onClose={() => setIsBulkOpen(false)}
           onSessionExpired={handleSessionExpired}
           onSuccess={handleBulkImportSuccess}
