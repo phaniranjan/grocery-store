@@ -43,16 +43,16 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await catDialog.getByLabel(/category name/i).fill(deptName);
     await catDialog.getByLabel(/sort order/i).fill("9");
     await catDialog.getByRole("button", { name: /save category/i }).click();
-    await expect(page.getByText(deptName)).toBeVisible();
+    await expect(page.locator("tr", { hasText: deptName })).toBeVisible();
 
     await page.getByRole("button", { name: /new category/i }).click();
     const tempCatDialog = page.getByRole("dialog", { name: /create category/i });
     await tempCatDialog.getByLabel(/category name/i).fill(deleteCatName);
     await tempCatDialog.getByRole("button", { name: /save category/i }).click();
-    await expect(page.getByText(deleteCatName)).toBeVisible();
+    await expect(page.locator("tr", { hasText: deleteCatName })).toBeVisible();
     const tempRow = page.locator("tr", { hasText: deleteCatName });
     await tempRow.getByRole("button", { name: /delete/i }).click();
-    await expect(page.getByText(deleteCatName)).toHaveCount(0);
+    await expect(page.locator("tr", { hasText: deleteCatName })).toHaveCount(0);
 
     // 2. Create product
     await page.getByRole("tab", { name: /^products/i }).click();
@@ -70,7 +70,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await createDialog.getByLabel(/retail price incl\. vat/i).fill("3.40");
     await createDialog.getByLabel(/initial stock qty/i).fill("8.000");
     await createDialog.getByRole("button", { name: /save product/i }).click();
-    await expect(page.getByText(productName)).toBeVisible();
+    await expect(page.locator("tr", { hasText: productName })).toBeVisible();
 
     // 3. Upload valid PNG, reject invalid SVG, and replace with second PNG
     const productRow = page.locator("tr", { hasText: productName });
@@ -178,7 +178,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     // 7. STORE_MANAGER sees VAT categories read-only (and BFF rejects POST /api/admin/tax-categories)
     await page.goto("/admin/catalogue");
     await page.getByRole("tab", { name: /^vat categories/i }).click();
-    await expect(page.getByText("STANDARD_23")).toBeVisible();
+    await expect(page.locator("tr", { hasText: "STANDARD_23" })).toBeVisible();
     await expect(page.getByRole("button", { name: /new vat category/i })).toHaveCount(0);
     const managerVatCreateStatus = await page.evaluate(async (code) => {
       const resp = await fetch("/api/admin/tax-categories", {
@@ -204,7 +204,8 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await vatDialog.getByLabel(/display name/i).fill(`E2E Reduced ${suffix}`);
     await vatDialog.getByLabel(/rate decimal/i).fill("0.1350");
     await vatDialog.getByRole("button", { name: /save vat category/i }).click();
-    await expect(page.getByText(vatCode)).toBeVisible();
-    await expect(page.getByText("13.5% (0.1350)")).toBeVisible();
+    const vatRow = page.locator("tr", { hasText: vatCode });
+    await expect(vatRow).toBeVisible();
+    await expect(vatRow).toContainText("13.5% (0.1350)");
   });
 });
