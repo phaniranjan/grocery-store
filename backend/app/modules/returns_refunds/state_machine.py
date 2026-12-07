@@ -1,9 +1,9 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from uuid import UUID
 
 from app.core.exceptions import InvalidOrderStateTransitionError, ValidationDomainError
-from app.core.money import ZERO_EUR, quantize_eur
+from app.core.money import ZERO_EUR, quantize_eur, to_stripe_cents
 from app.modules.catalogue.models import PricingUnit
 from app.modules.orders.models import (
     OrderItemModel,
@@ -12,6 +12,8 @@ from app.modules.orders.models import (
     SubstitutionRecordModel,
 )
 from app.modules.returns_refunds.models import (
+    RefundRequestItemModel,
+    RefundRequestModel,
     RefundRequestStatus,
     ReturnItemModel,
     ReturnRequestModel,
@@ -251,3 +253,75 @@ def validate_inspection_breakdown(
             ],
         )
     return restock, damaged, disposed
+
+
+def compute_item_consumed_refunds_eur(
+    existing_rows: Sequence[tuple[RefundRequestModel, RefundRequestItemModel]],
+    *,
+    include_pending_requests: bool,
+    exclude_request_id: UUID | None = None,
+) -> dict[UUID, Decimal]:
+    """Sum prior active and/or approved EUR refund claims per order_item_id."""
+    totals: dict[UUID, Decimal] = {}
+    for req, item in existing_rows:
+        if exclude_request_id is not None and req.id == exclude_request_id:
+            continue
+        if req.status in (RefundRequestStatus.REJECTED.value, RefundRequestStatus.CANCELLED.value):
+            continue
+        if req.status in (RefundRequestStatus.APPROVED.value, RefundRequestStatus.REFUNDED.value):
+            consumed = quantize_eur(
+                item.approved_amount if item.approved_amount is not None else item.requested_amount
+            )
+        elif include_pending_requests and req.status in (
+            RefundRequestStatus.REQUESTED.value,
+            RefundRequestStatus.UNDER_REVIEW.value,
+        ):
+            consumed = quantize_eur(item.requested_amount)
+        else:
+            continue
+        totals[item.order_item_id] = quantize_eur(
+            totals.get(item.order_item_id, ZERO_EUR) + consumed
+        )
+    return totals
+
+
+def allocate_approved_amounts_to_items(
+    req_items: Sequence[RefundRequestItemModel],
+    approved_amount: Decimal,
+) -> list[tuple[RefundRequestItemModel, Decimal]]:
+    """Allocate a header approved_amount across itemized refund_request_items."""
+    if not req_items:
+        return []
+    ordered_items = sorted(req_items, key=lambda line: (str(line.order_item_id), str(line.id)))
+    target_eur = quantize_eur(approved_amount)
+    requested_total = quantize_eur(
+        sum((quantize_eur(line.requested_amount) for line in ordered_items), ZERO_EUR)
+    )
+    if target_eur == requested_total:
+        return [(line, quantize_eur(line.requested_amount)) for line in ordered_items]
+    if len(ordered_items) == 1:
+        return [(ordered_items[0], target_eur)]
+
+    target_cents = to_stripe_cents(target_eur)
+    requested_cents_total = sum(
+        to_stripe_cents(quantize_eur(line.requested_amount)) for line in ordered_items
+    )
+    if requested_cents_total <= 0:
+        base_cents, extra = divmod(target_cents, len(ordered_items))
+        allocations: list[tuple[RefundRequestItemModel, Decimal]] = []
+        for idx, line in enumerate(ordered_items):
+            cents = base_cents + (1 if idx == len(ordered_items) - 1 else 0) * extra
+            allocations.append((line, quantize_eur(Decimal(cents) / Decimal(100))))
+        return allocations
+
+    allocated_cents = 0
+    allocations = []
+    for idx, line in enumerate(ordered_items):
+        if idx == len(ordered_items) - 1:
+            line_cents = target_cents - allocated_cents
+        else:
+            line_req_cents = to_stripe_cents(quantize_eur(line.requested_amount))
+            line_cents = (target_cents * line_req_cents) // requested_cents_total
+            allocated_cents += line_cents
+        allocations.append((line, quantize_eur(Decimal(line_cents) / Decimal(100))))
+    return allocations

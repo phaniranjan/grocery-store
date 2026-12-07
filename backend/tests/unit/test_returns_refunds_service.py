@@ -153,6 +153,17 @@ class _MemoryReturnsRefundsRepo(_MemoryOrdersRepo):
             if item.refund_request_id == refund_request_id
         ]
 
+    async def list_refund_request_items_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[tuple[RefundRequestModel, RefundRequestItemModel]]:
+        _ = for_update
+        out: list[tuple[RefundRequestModel, RefundRequestItemModel]] = []
+        for item in self._rstate.refund_request_items:
+            req = self._rstate.refund_requests.get(item.refund_request_id)
+            if req is not None and req.order_id == order_id:
+                out.append((req, item))
+        return out
+
     async def list_refund_requests(
         self,
         *,
@@ -881,3 +892,138 @@ async def test_stripe_timeout_rejection_retry_and_webhook_reconciliation_converg
     )
     assert settled_replay.status == RefundRequestStatus.REFUNDED
     assert gateway.refund_calls == calls_before
+
+
+@pytest.mark.unit
+async def test_cumulative_item_level_refund_cap_across_claims_and_approvals() -> None:
+    now = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)
+    state = _ReturnsMemoryState(now)
+    order_id, cust_user_id, _, order_items = _seed_delivered_order(
+        state, amount_captured=Decimal("20.00")
+    )
+    # Override both lines to 10.00 each (20.00 total) so payment balance cannot mask item cap.
+    item_a, item_b = order_items[0], order_items[1]
+    item_a.unit_price_incl_vat = Decimal("5.00")
+    item_a.line_total = Decimal("10.00")
+    item_b.unit_price_incl_vat = Decimal("5.00")
+    item_b.line_total = Decimal("10.00")
+
+    gateway = _RefundTestGateway()
+    svc = ReturnsRefundsService(
+        uow_factory=lambda: _ReturnsSnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryReturnsRefundsRepo(state),
+        now_fn=lambda: now,
+    )
+    manager_id = uuid4()
+
+    # Claim 1 claims 6.00 EUR on item A (cap 10.00)
+    req1 = await svc.create_customer_refund_request(
+        user_id=cust_user_id,
+        order_id=order_id,
+        payload=RefundRequestCreateRequest(
+            reason_code=RefundReasonCode.DAMAGED_OR_SPOILED,
+            reason="Partial damage item A",
+            items=[
+                RefundRequestItemInput(
+                    order_item_id=item_a.id,
+                    requested_qty=Decimal("1"),
+                    requested_amount=Decimal("6.00"),
+                )
+            ],
+        ),
+    )
+
+    # Claim 2 (5.00 on item A) exceeds cumulative 10.00 item cap despite 20.00 payment balance.
+    with pytest.raises(ValidationDomainError) as over_item:
+        await svc.create_customer_refund_request(
+            user_id=cust_user_id,
+            order_id=order_id,
+            payload=RefundRequestCreateRequest(
+                reason_code=RefundReasonCode.DAMAGED_OR_SPOILED,
+                reason="Over-claiming item A",
+                items=[
+                    RefundRequestItemInput(
+                        order_item_id=item_a.id,
+                        requested_qty=Decimal("1"),
+                        requested_amount=Decimal("5.00"),
+                    )
+                ],
+            ),
+        )
+    assert over_item.value.code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+    # Claim 2 for exact remaining 4.00 EUR on item A succeeds (6.00 + 4.00 = 10.00)
+    req2 = await svc.create_customer_refund_request(
+        user_id=cust_user_id,
+        order_id=order_id,
+        payload=RefundRequestCreateRequest(
+            reason_code=RefundReasonCode.QUALITY_ISSUE,
+            reason="Remaining item A issue",
+            items=[
+                RefundRequestItemInput(
+                    order_item_id=item_a.id,
+                    requested_qty=Decimal("1"),
+                    requested_amount=Decimal("4.00"),
+                )
+            ],
+        ),
+    )
+
+    # Manager overrides Claim 1 approval upwards to 8.00 EUR (still <= 10.00 cap on item A)
+    approved_req1 = await svc.approve_refund_request(
+        request_id=req1.id,
+        payload=RefundRequestApproveRequest(approved_amount=Decimal("8.00")),
+        idempotency_key="item-cap-app-1",
+        actor_user_id=manager_id,
+        actor_role=UserRole.STORE_MANAGER.value,
+    )
+    assert approved_req1.status == RefundRequestStatus.REFUNDED
+    assert approved_req1.items[0].approved_amount == Decimal("8.00")
+
+    # Now approving Claim 2 (4.00 EUR on item A) must be blocked at approval (8.00 + 4.00 > 10.00)
+    with pytest.raises(ValidationDomainError) as over_app:
+        await svc.approve_refund_request(
+            request_id=req2.id,
+            payload=RefundRequestApproveRequest(),
+            idempotency_key="item-cap-app-2",
+            actor_user_id=manager_id,
+            actor_role=UserRole.STORE_MANAGER.value,
+        )
+    assert over_app.value.code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+    # Rejecting Claim 2 frees pending claim capacity so remaining 2.00 A + 10.00 B succeeds.
+    await svc.reject_refund_request(
+        request_id=req2.id,
+        payload=RefundRequestDecisionRequest(resolution_note="Use remaining cap"),
+        actor_user_id=manager_id,
+        actor_role=UserRole.STORE_MANAGER.value,
+    )
+    req3 = await svc.create_customer_refund_request(
+        user_id=cust_user_id,
+        order_id=order_id,
+        payload=RefundRequestCreateRequest(
+            reason_code=RefundReasonCode.DAMAGED_OR_SPOILED,
+            reason="Remaining A plus full B",
+            items=[
+                RefundRequestItemInput(
+                    order_item_id=item_a.id,
+                    requested_qty=Decimal("1"),
+                    requested_amount=Decimal("2.00"),
+                ),
+                RefundRequestItemInput(
+                    order_item_id=item_b.id,
+                    requested_qty=Decimal("1"),
+                    requested_amount=Decimal("10.00"),
+                ),
+            ],
+        ),
+    )
+    approved_req3 = await svc.approve_refund_request(
+        request_id=req3.id,
+        payload=RefundRequestApproveRequest(),
+        idempotency_key="item-cap-app-3",
+        actor_user_id=manager_id,
+        actor_role=UserRole.STORE_MANAGER.value,
+    )
+    assert approved_req3.status == RefundRequestStatus.REFUNDED

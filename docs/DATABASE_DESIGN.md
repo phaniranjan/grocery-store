@@ -683,6 +683,11 @@ CREATE TABLE return_items (
     CONSTRAINT uq_return_items_return_order_item UNIQUE (return_id, order_item_id),
     CONSTRAINT ck_return_items_inspection_le_received CHECK (restockable_qty + damaged_qty + disposed_qty <= received_qty)
 );
+-- Cross-table PostgreSQL DEFERRABLE INITIALLY DEFERRED constraint triggers
+-- (`trg_return_requests_inspection_exact` and `trg_return_items_inspection_exact` calling
+-- `enforce_return_inspection_exact_qty()`) enforce that once `return_requests.status = 'INSPECTED'`,
+-- every item satisfies `restockable_qty + damaged_qty + disposed_qty = received_qty`, and that
+-- non-`INSPECTED` returns retain zero breakdown quantities (`SQLSTATE 23514`).
 ```
 
 ---

@@ -406,8 +406,88 @@ def upgrade() -> None:
         sa.UniqueConstraint("return_id", "order_item_id", name="uq_return_items_return_order_item"),
     )
 
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION enforce_return_inspection_exact_qty()
+        RETURNS TRIGGER AS $$
+        DECLARE
+            v_return_id UUID;
+            v_status VARCHAR(32);
+            v_bad_count INTEGER;
+        BEGIN
+            IF TG_TABLE_NAME = 'return_requests' THEN
+                v_return_id := NEW.id;
+            ELSE
+                v_return_id := NEW.return_id;
+            END IF;
+
+            SELECT status INTO v_status
+            FROM return_requests
+            WHERE id = v_return_id;
+
+            IF NOT FOUND THEN
+                RETURN NULL;
+            END IF;
+
+            IF v_status = 'INSPECTED' THEN
+                SELECT COUNT(*) INTO v_bad_count
+                FROM return_items
+                WHERE return_id = v_return_id
+                  AND (restockable_qty + damaged_qty + disposed_qty) <> received_qty;
+
+                IF v_bad_count > 0 THEN
+                    RAISE EXCEPTION
+                        USING ERRCODE = '23514',
+                              CONSTRAINT = 'ck_return_items_inspected_exact_received_qty',
+                              MESSAGE = 'Inspected return items must satisfy '
+                                        'restockable + damaged + disposed = received_qty';
+                END IF;
+            ELSE
+                SELECT COUNT(*) INTO v_bad_count
+                FROM return_items
+                WHERE return_id = v_return_id
+                  AND (restockable_qty + damaged_qty + disposed_qty) > 0;
+
+                IF v_bad_count > 0 THEN
+                    RAISE EXCEPTION
+                        USING ERRCODE = '23514',
+                              CONSTRAINT = 'ck_return_items_uninspected_zero_breakdown',
+                              MESSAGE = 'Non-inspected returns must have zero '
+                                        'restockable, damaged, and disposed quantities';
+                END IF;
+            END IF;
+
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_return_requests_inspection_exact
+        AFTER INSERT OR UPDATE OF status ON return_requests
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW
+        EXECUTE FUNCTION enforce_return_inspection_exact_qty();
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_return_items_inspection_exact
+        AFTER INSERT OR UPDATE OF
+            received_qty, restockable_qty, damaged_qty, disposed_qty, return_id
+        ON return_items
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW
+        EXECUTE FUNCTION enforce_return_inspection_exact_qty();
+        """
+    )
+
 
 def downgrade() -> None:
+    op.execute("DROP TRIGGER IF EXISTS trg_return_items_inspection_exact ON return_items;")
+    op.execute("DROP TRIGGER IF EXISTS trg_return_requests_inspection_exact ON return_requests;")
+    op.execute("DROP FUNCTION IF EXISTS enforce_return_inspection_exact_qty();")
     op.drop_table("return_items")
     op.drop_index("ix_return_requests_refund_request_id", table_name="return_requests")
     op.drop_index("ix_return_requests_status_created", table_name="return_requests")

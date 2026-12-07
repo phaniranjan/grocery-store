@@ -13,6 +13,8 @@ from app.modules.orders.models import (
 )
 from app.modules.returns_refunds.models import (
     RefundReasonCode,
+    RefundRequestItemModel,
+    RefundRequestModel,
     RefundRequestStatus,
     ReturnMethod,
     ReturnStatus,
@@ -26,6 +28,8 @@ from app.modules.returns_refunds.schemas import (
 from app.modules.returns_refunds.state_machine import (
     REFUND_REQUEST_ALLOWED_TRANSITIONS,
     RETURN_ALLOWED_TRANSITIONS,
+    allocate_approved_amounts_to_items,
+    compute_item_consumed_refunds_eur,
     compute_item_fulfilled_qty,
     compute_item_refundable_cap_eur,
     resolve_physical_delivered_product_id,
@@ -280,3 +284,104 @@ def test_inspection_breakdown_and_schema_validation_rules() -> None:
                 "disposed_qty": "0",
             }
         )
+
+
+@pytest.mark.unit
+def test_cumulative_item_refund_consumption_and_approval_allocation() -> None:
+    order_id = uuid4()
+    cust_id = uuid4()
+    user_id = uuid4()
+    prod_id = uuid4()
+    oi_a = uuid4()
+    oi_b = uuid4()
+
+    req_approved = RefundRequestModel(
+        id=uuid4(),
+        request_number="RFR-1",
+        order_id=order_id,
+        customer_id=cust_id,
+        requested_by_user_id=user_id,
+        status=RefundRequestStatus.APPROVED.value,
+        reason_code=RefundReasonCode.DAMAGED_OR_SPOILED.value,
+        reason="Damaged pack",
+        requires_return=False,
+        requested_amount=Decimal("6.00"),
+        approved_amount=Decimal("4.50"),
+    )
+    req_pending = RefundRequestModel(
+        id=uuid4(),
+        request_number="RFR-2",
+        order_id=order_id,
+        customer_id=cust_id,
+        requested_by_user_id=user_id,
+        status=RefundRequestStatus.REQUESTED.value,
+        reason_code=RefundReasonCode.QUALITY_ISSUE.value,
+        reason="Open review",
+        requires_return=False,
+        requested_amount=Decimal("2.00"),
+    )
+    req_rejected = RefundRequestModel(
+        id=uuid4(),
+        request_number="RFR-3",
+        order_id=order_id,
+        customer_id=cust_id,
+        requested_by_user_id=user_id,
+        status=RefundRequestStatus.REJECTED.value,
+        reason_code=RefundReasonCode.OTHER.value,
+        reason="Rejected",
+        requires_return=False,
+        requested_amount=Decimal("5.00"),
+    )
+
+    line_a_app = RefundRequestItemModel(
+        id=uuid4(),
+        refund_request_id=req_approved.id,
+        order_item_id=oi_a,
+        product_id=prod_id,
+        requested_qty=Decimal("1.000"),
+        requested_amount=Decimal("6.00"),
+        approved_amount=Decimal("4.50"),
+    )
+    line_a_pend = RefundRequestItemModel(
+        id=uuid4(),
+        refund_request_id=req_pending.id,
+        order_item_id=oi_a,
+        product_id=prod_id,
+        requested_qty=Decimal("1.000"),
+        requested_amount=Decimal("2.00"),
+    )
+    line_a_rej = RefundRequestItemModel(
+        id=uuid4(),
+        refund_request_id=req_rejected.id,
+        order_item_id=oi_a,
+        product_id=prod_id,
+        requested_qty=Decimal("1.000"),
+        requested_amount=Decimal("5.00"),
+    )
+    rows = [(req_approved, line_a_app), (req_pending, line_a_pend), (req_rejected, line_a_rej)]
+
+    assert compute_item_consumed_refunds_eur(rows, include_pending_requests=True) == {
+        oi_a: Decimal("6.50")
+    }
+    assert compute_item_consumed_refunds_eur(rows, include_pending_requests=False) == {
+        oi_a: Decimal("4.50")
+    }
+
+    line_alloc_1 = RefundRequestItemModel(
+        id=uuid4(),
+        refund_request_id=req_pending.id,
+        order_item_id=oi_a,
+        product_id=prod_id,
+        requested_qty=Decimal("1.000"),
+        requested_amount=Decimal("6.00"),
+    )
+    line_alloc_2 = RefundRequestItemModel(
+        id=uuid4(),
+        refund_request_id=req_pending.id,
+        order_item_id=oi_b,
+        product_id=prod_id,
+        requested_qty=Decimal("1.000"),
+        requested_amount=Decimal("4.00"),
+    )
+    allocs = allocate_approved_amounts_to_items([line_alloc_1, line_alloc_2], Decimal("5.00"))
+    assert sum(amount for _, amount in allocs) == Decimal("5.00")

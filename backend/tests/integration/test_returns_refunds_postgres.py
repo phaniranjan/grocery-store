@@ -28,6 +28,7 @@ from app.modules.returns_refunds.models import (
 from app.modules.returns_refunds.schemas import (
     RefundRequestApproveRequest,
     RefundRequestCreateRequest,
+    RefundRequestItemInput,
     ReturnCreateRequest,
     ReturnDecisionRequest,
     ReturnInspectItemInput,
@@ -39,6 +40,7 @@ from app.modules.returns_refunds.schemas import (
 from app.modules.returns_refunds.service import ReturnsRefundsService
 from app.modules.slots.models import FulfilmentType
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from tests.integration.test_admin_refunds_postgres import _ConcurrentPostgresRefundGateway
 from tests.integration.test_orders_postgres import _seed_postgres_world
@@ -309,5 +311,172 @@ async def test_postgres_returns_refunds_concurrency_inspection_and_stripe_recove
             ).one()
             assert pmt_row.status == PaymentStatus.REFUNDED.value
             assert pmt_row.amount_refunded == Decimal("40.00")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_return_inspection_db_triggers_and_item_refund_cap(
+    returns_refunds_migrated_db: Settings,
+) -> None:
+    from app.core.database import create_db_engine, create_session_factory
+
+    engine = create_db_engine(returns_refunds_migrated_db)
+    session_factory = create_session_factory(engine)
+    now = datetime.now(UTC)
+    gw = _ConcurrentPostgresRefundGateway()
+
+    try:
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            ids = await _seed_postgres_world(uow.session, now)
+            await uow.commit()
+
+        checkout_svc = CheckoutService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            payment_gateway=gw,
+            now_fn=lambda: now,
+        )
+        confirm = await checkout_svc.confirm_checkout(
+            user_id=ids["cust_user_id"],
+            payload=CheckoutConfirmRequest(
+                fulfilment_type=FulfilmentType.DELIVERY,
+                slot_id=ids["slot_id"],
+                address_id=ids["addr_id"],
+            ),
+            idempotency_key=f"pg-3g7-trig-checkout-{uuid4()}",
+        )
+        order_id = confirm.order_id
+        pi_id = confirm.payment_intent_id
+        gw.intents[pi_id] = StripePaymentIntentSnapshot(
+            payment_intent_id=pi_id,
+            status="succeeded",
+            amount_cents=to_stripe_cents(confirm.total_amount),
+            currency="EUR",
+            order_id_metadata=str(order_id),
+        )
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyPaymentWebhookRepository(uow.session)
+            await confirm_pending_order_payment(
+                repo,
+                order_id=order_id,
+                payment_intent_id=pi_id,
+                now=now,
+                history_reason="PG trigger test payment confirmed",
+                amount_captured_eur=confirm.total_amount,
+            )
+            await uow.commit()
+
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(
+                text("UPDATE orders SET status = :st WHERE id = :oid"),
+                {"st": OrderStatus.DELIVERED.value, "oid": order_id},
+            )
+            await uow.session.execute(
+                text(
+                    "UPDATE payments SET amount_authorized = 50.00, amount_captured = 50.00 "
+                    "WHERE order_id = :oid"
+                ),
+                {"oid": order_id},
+            )
+            order_item_row = (
+                await uow.session.execute(
+                    text(
+                        "SELECT id, line_total FROM order_items "
+                        "WHERE order_id = :oid ORDER BY sku_snapshot LIMIT 1"
+                    ),
+                    {"oid": order_id},
+                )
+            ).one()
+            await uow.commit()
+
+        item_id = order_item_row.id
+        line_total = Decimal(order_item_row.line_total)
+        first_claim = (line_total / Decimal("2")).quantize(Decimal("0.01"))
+        second_over_claim = line_total - first_claim + Decimal("0.50")
+
+        svc = ReturnsRefundsService(
+            uow_factory=lambda: SqlAlchemyUnitOfWork(session_factory),
+            payment_gateway=gw,
+            now_fn=lambda: now,
+        )
+
+        # 1. Cumulative per-item refund cap holds in PostgreSQL even when payment cap is 50.00 EUR
+        await svc.create_customer_refund_request(
+            user_id=ids["cust_user_id"],
+            order_id=order_id,
+            payload=RefundRequestCreateRequest(
+                reason_code=RefundReasonCode.DAMAGED_OR_SPOILED,
+                reason="First partial line claim",
+                items=[
+                    RefundRequestItemInput(
+                        order_item_id=item_id,
+                        requested_qty=Decimal("1"),
+                        requested_amount=first_claim,
+                    )
+                ],
+            ),
+        )
+        with pytest.raises(ValidationDomainError) as item_cap_exc:
+            await svc.create_customer_refund_request(
+                user_id=ids["cust_user_id"],
+                order_id=order_id,
+                payload=RefundRequestCreateRequest(
+                    reason_code=RefundReasonCode.QUALITY_ISSUE,
+                    reason="Second over-claiming same line",
+                    items=[
+                        RefundRequestItemInput(
+                            order_item_id=item_id,
+                            requested_qty=Decimal("1"),
+                            requested_amount=second_over_claim,
+                        )
+                    ],
+                ),
+            )
+        assert item_cap_exc.value.code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+        # 2. DB constraint triggers reject marking return INSPECTED without exact qty conservation,
+        #    and reject non-zero inspection dispositions while return status is non-INSPECTED.
+        ret = await svc.create_customer_return(
+            user_id=ids["cust_user_id"],
+            order_id=order_id,
+            payload=ReturnCreateRequest(
+                return_method=ReturnMethod.IN_STORE_DROP_OFF,
+                reason="Trigger test return",
+                items=[ReturnItemCreateInput(order_item_id=item_id, requested_qty=Decimal("2"))],
+            ),
+        )
+        await svc.receive_return(
+            return_id=ret.id,
+            payload=ReturnReceiveRequest(
+                items=[
+                    ReturnReceiveItemInput(
+                        return_item_id=ret.items[0].id, received_qty=Decimal("2")
+                    )
+                ]
+            ),
+            idempotency_key="pg-trig-rec-1",
+            actor_user_id=ids["picker_user_id"],
+            actor_role=UserRole.STORE_MANAGER.value,
+        )
+
+        with pytest.raises(IntegrityError):
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                await uow.session.execute(
+                    text("UPDATE return_items SET restockable_qty = 1.000 WHERE return_id = :rid"),
+                    {"rid": ret.id},
+                )
+                await uow.session.execute(
+                    text("UPDATE return_requests SET status = 'INSPECTED' WHERE id = :rid"),
+                    {"rid": ret.id},
+                )
+                await uow.commit()
+
+        with pytest.raises(IntegrityError):
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                await uow.session.execute(
+                    text("UPDATE return_items SET restockable_qty = 2.000 WHERE return_id = :rid"),
+                    {"rid": ret.id},
+                )
+                await uow.commit()
     finally:
         await engine.dispose()

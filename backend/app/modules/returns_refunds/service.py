@@ -70,6 +70,8 @@ from app.modules.returns_refunds.schemas import (
     ReturnResponse,
 )
 from app.modules.returns_refunds.state_machine import (
+    allocate_approved_amounts_to_items,
+    compute_item_consumed_refunds_eur,
     compute_item_fulfilled_qty,
     compute_item_refundable_cap_eur,
     compute_return_item_consumed_qty,
@@ -331,10 +333,24 @@ class ReturnsRefundsService:
             items_by_id: dict[UUID, OrderItemModel] = {item.id: item for item in order_items}
             substitutions = await repo.list_substitutions_for_order(order.id)
             subs_by_item_id = {sub.order_item_id: sub for sub in substitutions}
+            existing_req_items = await repo.list_refund_request_items_for_order(
+                order.id, for_update=True
+            )
+            consumed_by_item = compute_item_consumed_refunds_eur(
+                existing_req_items,
+                include_pending_requests=True,
+            )
 
+            seen_item_ids: set[UUID] = set()
             request_items: list[RefundRequestItemModel] = []
             req_id = uuid4()
             for entry in payload.items:
+                if entry.order_item_id in seen_item_ids:
+                    raise ValidationDomainError(
+                        f"Duplicate order item '{entry.order_item_id}' in refund request.",
+                        code="DUPLICATE_ORDER_ITEM",
+                    )
+                seen_item_ids.add(entry.order_item_id)
                 order_item = items_by_id.get(entry.order_item_id)
                 if order_item is None:
                     raise NotFoundError(
@@ -355,11 +371,22 @@ class ReturnsRefundsService:
                     )
                 sub = subs_by_item_id.get(order_item.id)
                 line_cap = compute_item_refundable_cap_eur(order_item, sub)
-                if entry.requested_amount > line_cap:
+                already_claimed = consumed_by_item.get(order_item.id, ZERO_EUR)
+                remaining_item_cap = max(ZERO_EUR, quantize_eur(line_cap - already_claimed))
+                req_line_amount = quantize_eur(entry.requested_amount)
+                if req_line_amount > remaining_item_cap:
                     raise ValidationDomainError(
-                        f"Requested refund ({entry.requested_amount:.2f}) exceeds net refundable "
-                        f"line balance ({line_cap:.2f}) for '{order_item.sku_snapshot}'.",
+                        f"Requested refund ({req_line_amount:.2f}) exceeds remaining refundable "
+                        f"line balance ({remaining_item_cap:.2f}) for '{order_item.sku_snapshot}'.",
                         code="EXCEEDS_ITEM_REFUNDABLE_CAP",
+                        details=[
+                            {
+                                "order_item_id": str(order_item.id),
+                                "line_cap": f"{line_cap:.2f}",
+                                "already_claimed_or_refunded": f"{already_claimed:.2f}",
+                                "remaining_item_refundable": f"{remaining_item_cap:.2f}",
+                            }
+                        ],
                     )
                 request_items.append(
                     RefundRequestItemModel(
@@ -368,7 +395,7 @@ class ReturnsRefundsService:
                         order_item_id=order_item.id,
                         product_id=resolve_physical_delivered_product_id(order_item, sub),
                         requested_qty=entry.requested_qty,
-                        requested_amount=quantize_eur(entry.requested_amount),
+                        requested_amount=req_line_amount,
                         reason=entry.reason,
                     )
                 )
@@ -883,6 +910,16 @@ class ReturnsRefundsService:
                             "Requested refund exceeds remaining captured payment amount.",
                             code="REFUND_EXCEEDS_CAPTURED_AMOUNT",
                         )
+                    try:
+                        await self._validate_and_allocate_item_approval(
+                            repo,
+                            order_id=order.id,
+                            req=req,
+                            approved_amount=amount_needed,
+                        )
+                    except ValidationDomainError:
+                        await uow.rollback()
+                        raise
                     lease_token = f"retry:{uuid4()}"
                     target_refund = RefundModel(
                         id=uuid4(),
@@ -1071,6 +1108,55 @@ class ReturnsRefundsService:
             lease_token=lease_token,
         )
 
+    async def _validate_and_allocate_item_approval(
+        self,
+        repo: ReturnsRefundsRepository,
+        *,
+        order_id: UUID,
+        req: RefundRequestModel,
+        approved_amount: Decimal,
+    ) -> None:
+        req_items = await repo.list_refund_request_items(req.id)
+        if not req_items:
+            return
+
+        order_items = await repo.list_order_items(order_id)
+        items_by_id = {item.id: item for item in order_items}
+        substitutions = await repo.list_substitutions_for_order(order_id)
+        subs_by_item_id = {sub.order_item_id: sub for sub in substitutions}
+        existing_rows = await repo.list_refund_request_items_for_order(order_id, for_update=True)
+        consumed_approved = compute_item_consumed_refunds_eur(
+            existing_rows,
+            include_pending_requests=False,
+            exclude_request_id=req.id,
+        )
+
+        allocations = allocate_approved_amounts_to_items(req_items, approved_amount)
+        for line, alloc in allocations:
+            order_item = items_by_id.get(line.order_item_id)
+            if order_item is None:
+                continue
+            sub = subs_by_item_id.get(order_item.id)
+            line_cap = compute_item_refundable_cap_eur(order_item, sub)
+            already_approved = consumed_approved.get(order_item.id, ZERO_EUR)
+            remaining_item_cap = max(ZERO_EUR, quantize_eur(line_cap - already_approved))
+            if alloc > remaining_item_cap:
+                raise ValidationDomainError(
+                    f"Approved refund ({alloc:.2f}) exceeds remaining refundable line balance "
+                    f"({remaining_item_cap:.2f}) for '{order_item.sku_snapshot}'.",
+                    code="EXCEEDS_ITEM_REFUNDABLE_CAP",
+                    details=[
+                        {
+                            "order_item_id": str(order_item.id),
+                            "line_cap": f"{line_cap:.2f}",
+                            "already_approved_or_refunded": f"{already_approved:.2f}",
+                            "remaining_item_refundable": f"{remaining_item_cap:.2f}",
+                        }
+                    ],
+                )
+        for line, alloc in allocations:
+            line.approved_amount = alloc
+
     async def _prepare_or_replay_approval(
         self,
         *,
@@ -1202,6 +1288,17 @@ class ReturnsRefundsService:
                     ],
                 )
 
+            try:
+                await self._validate_and_allocate_item_approval(
+                    repo,
+                    order_id=order.id,
+                    req=req,
+                    approved_amount=approved_amount,
+                )
+            except ValidationDomainError:
+                await uow.rollback()
+                raise
+
             lease_token = f"approve:{uuid4()}"
             refund = RefundModel(
                 id=uuid4(),
@@ -1230,11 +1327,6 @@ class ReturnsRefundsService:
                 req.resolution_note = payload.resolution_note
             req.version += 1
             req.updated_at = now
-
-            req_items = await repo.list_refund_request_items(req.id)
-            if req_items and approved_amount == req.requested_amount:
-                for line in req_items:
-                    line.approved_amount = line.requested_amount
 
             await repo.add_audit_log(
                 AuditLogModel(
@@ -1423,63 +1515,63 @@ class ReturnsRefundsService:
                 req.version += 1
                 req.updated_at = now
 
-            if order is not None:
-                await repo.add_order_status_history(
-                    OrderStatusHistoryModel(
-                        id=uuid4(),
-                        order_id=order.id,
-                        from_status=order.status,
-                        to_status=order.status,
-                        changed_by_user_id=actor_user_id,
-                        reason=(
-                            f"Refund request {task.request_number} settled "
-                            f"{task.amount_eur:.2f} EUR ({stripe_result.stripe_refund_id})."
-                        ),
-                        created_at=now,
+                if order is not None:
+                    await repo.add_order_status_history(
+                        OrderStatusHistoryModel(
+                            id=uuid4(),
+                            order_id=order.id,
+                            from_status=order.status,
+                            to_status=order.status,
+                            changed_by_user_id=actor_user_id,
+                            reason=(
+                                f"Refund request {task.request_number} settled "
+                                f"{task.amount_eur:.2f} EUR ({stripe_result.stripe_refund_id})."
+                            ),
+                            created_at=now,
+                        )
                     )
-                )
-                await repo.add_audit_log(
-                    AuditLogModel(
-                        id=uuid4(),
-                        actor_user_id=actor_user_id,
-                        actor_role=actor_role,
-                        action="REFUND_REQUEST_REFUNDED",
-                        entity_type="refund_request",
-                        entity_id=req.id,
-                        before_state={"status": RefundRequestStatus.APPROVED.value},
-                        after_state={
-                            "status": RefundRequestStatus.REFUNDED.value,
-                            "refund_id": str(target_refund.id),
-                            "stripe_refund_id": stripe_result.stripe_refund_id,
-                            "amount": f"{task.amount_eur:.2f}",
-                            "payment_status": payment.status,
-                        },
-                        ip_address=ip_address,
-                        request_id=req_trace_id,
-                        created_at=now,
+                    await repo.add_audit_log(
+                        AuditLogModel(
+                            id=uuid4(),
+                            actor_user_id=actor_user_id,
+                            actor_role=actor_role,
+                            action="REFUND_REQUEST_REFUNDED",
+                            entity_type="refund_request",
+                            entity_id=req.id,
+                            before_state={"status": RefundRequestStatus.APPROVED.value},
+                            after_state={
+                                "status": RefundRequestStatus.REFUNDED.value,
+                                "refund_id": str(target_refund.id),
+                                "stripe_refund_id": stripe_result.stripe_refund_id,
+                                "amount": f"{task.amount_eur:.2f}",
+                                "payment_status": payment.status,
+                            },
+                            ip_address=ip_address,
+                            request_id=req_trace_id,
+                            created_at=now,
+                        )
                     )
-                )
-                await repo.enqueue_outbox_job_idempotent(
-                    OutboxJobModel(
-                        id=uuid4(),
-                        job_type="SEND_EMAIL",
-                        dedupe_key=f"refund_request_completed:{req.id}",
-                        payload={
-                            "event": "REFUND_REQUEST_COMPLETED",
-                            "order_id": str(order.id),
-                            "order_number": order.order_number,
-                            "customer_id": str(order.customer_id),
-                            "request_number": req.request_number,
-                            "refund_amount": f"{task.amount_eur:.2f}",
-                            "stripe_refund_id": stripe_result.stripe_refund_id,
-                        },
-                        next_retry_at=now,
-                        status="PENDING",
-                        attempts=0,
-                        max_attempts=5,
-                        created_at=now,
+                    await repo.enqueue_outbox_job_idempotent(
+                        OutboxJobModel(
+                            id=uuid4(),
+                            job_type="SEND_EMAIL",
+                            dedupe_key=f"refund_request_completed:{req.id}",
+                            payload={
+                                "event": "REFUND_REQUEST_COMPLETED",
+                                "order_id": str(order.id),
+                                "order_number": order.order_number,
+                                "customer_id": str(order.customer_id),
+                                "request_number": req.request_number,
+                                "refund_amount": f"{task.amount_eur:.2f}",
+                                "stripe_refund_id": stripe_result.stripe_refund_id,
+                            },
+                            next_retry_at=now,
+                            status="PENDING",
+                            attempts=0,
+                            max_attempts=5,
+                            created_at=now,
+                        )
                     )
-                )
 
             resp = await self._hydrate_refund_request(repo, req)
             if idem is not None:

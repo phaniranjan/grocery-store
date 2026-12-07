@@ -47,6 +47,10 @@ class ReturnsRefundsRepository(PaymentWebhookRepository, Protocol):
         self, refund_request_id: UUID
     ) -> list[RefundRequestItemModel]: ...
 
+    async def list_refund_request_items_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[tuple[RefundRequestModel, RefundRequestItemModel]]: ...
+
     async def list_refund_requests(
         self,
         *,
@@ -140,6 +144,25 @@ class SqlAlchemyReturnsRefundsRepository(SqlAlchemyOrdersRepository):
             .order_by(RefundRequestItemModel.id.asc())
         )
         return list((await self._session.scalars(stmt)).all())
+
+    async def list_refund_request_items_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[tuple[RefundRequestModel, RefundRequestItemModel]]:
+        stmt = (
+            select(RefundRequestModel, RefundRequestItemModel)
+            .join(
+                RefundRequestItemModel,
+                RefundRequestItemModel.refund_request_id == RefundRequestModel.id,
+            )
+            .where(RefundRequestModel.order_id == order_id)
+            .order_by(RefundRequestModel.created_at.asc(), RefundRequestItemModel.id.asc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update(of=RefundRequestModel).execution_options(
+                populate_existing=True
+            )
+        rows = (await self._session.execute(stmt)).all()
+        return [(row[0], row[1]) for row in rows]
 
     async def list_refund_requests(
         self,
