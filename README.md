@@ -162,3 +162,15 @@ Playwright `global-setup.ts` runs Alembic migrations and `python -m scripts.seed
 - Migrations are managed in `backend/alembic/` (`alembic upgrade head`).
 - `python -m scripts.seed_local_dev` is non-destructive (`ON CONFLICT DO NOTHING`) for store tax settings, user accounts, addresses, inventory quantities, and rolling 3-day delivery/collection slots, and is safe to run repeatedly.
 - Pass `--refresh-catalogue` if you want to refresh seeded category/product copy without altering inventory counts.
+
+## CI & Branch Protection
+
+Pull requests run `.github/workflows/ci-pr.yml` using `scripts/ci/select_tests.py` across three PR levels, plus scheduled/main full regression:
+
+- **L1 (`ci-l1-gate`)**: Fast static checks, linting, type checks, unit/API/Vitest suites, Next.js build, and OpenAPI drift check (skipped on docs-only PRs).
+- **L2 (`ci-l2-gate`)**: Change-aware PostgreSQL 16 integration tests and Alembic upgrade/downgrade verification when schema/migrations change.
+- **L3 (`ci-l3-gate`)**: Targeted sharded Playwright E2E specs when frontend, BFF, or critical backend domains change.
+- **L4 (`.github/workflows/ci-nightly.yml`)**: Full backend, frontend, PostgreSQL integration, and Playwright regression on `main` pushes and the nightly schedule.
+
+The `main` branch repository ruleset requires pull requests with resolved review threads and passing `ci-l1-gate`, `ci-l2-gate`, and `ci-l3-gate` status checks before merge.
+
