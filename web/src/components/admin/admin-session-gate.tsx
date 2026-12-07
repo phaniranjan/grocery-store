@@ -63,7 +63,6 @@ export function renderAdminSessionGate(
               >
                 Return to Dashboard
               </Link>
-              <AdminLogoutButton />
             </div>
           </Card>
         </AdminPortalShell>

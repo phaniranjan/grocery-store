@@ -18,7 +18,7 @@ test.describe("Admin portal foundation and RBAC", () => {
     await expect(page).toHaveURL(/\/admin\/orders$/);
     await expect(page.getByRole("heading", { name: /orders & picking queue/i })).toBeVisible();
 
-    await page.getByRole("button", { name: /sign out/i }).click();
+    await page.getByRole("banner").getByRole("button", { name: /sign out/i }).click();
     await expect(page).toHaveURL(/\/admin\/login\?reason=signed_out$/);
 
     await page.goto("/admin/login?next=https://evil.example/phish");
@@ -43,7 +43,9 @@ test.describe("Admin portal foundation and RBAC", () => {
       password: customerCredentials.password,
     });
     await expect(page).toHaveURL(/\/admin\/login/);
-    await expect(page.getByRole("alert")).toContainText(/staff role|operations portal/i);
+    await expect(page.locator("form").getByRole("alert")).toContainText(
+      /staff role|operations portal/i,
+    );
 
     await loginAdminPortalViaUi(page, SEED_ADMIN_CREDENTIALS);
     await expect(page).toHaveURL(/\/admin$/);
@@ -111,7 +113,7 @@ test.describe("Admin portal foundation and RBAC", () => {
     await page.goto("/admin/staff");
     await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
 
-    await page.getByRole("button", { name: /sign out/i }).click();
+    await page.getByRole("banner").getByRole("button", { name: /sign out/i }).click();
     await expect(page).toHaveURL(/\/admin\/login\?reason=signed_out$/);
 
     await page.goto("/admin");
@@ -142,7 +144,7 @@ test.describe("Admin portal foundation and RBAC", () => {
     await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
     await expect(page.getByRole("main")).toContainText(/System Admin/i);
 
-    await page.getByRole("button", { name: /sign out/i }).click();
+    await page.getByRole("banner").getByRole("button", { name: /sign out/i }).click();
     await expect(page).toHaveURL(/\/admin\/login\?reason=signed_out$/);
 
     await loginAdminPortalViaUi(page, SEED_ADMIN_CREDENTIALS);
