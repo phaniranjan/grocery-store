@@ -142,13 +142,16 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
 
     // 5. Verify on public storefront: price, VAT, DRS, and uploaded image render cleanly
     await page.goto(`/catalogue?q=${encodeURIComponent(productName)}`);
-    const productCard = page.locator("article", { hasText: productName });
+    const productCard = page
+      .locator("div.grid > div")
+      .filter({ has: page.getByRole("heading", { name: productName }) });
     await expect(productCard).toBeVisible();
     await expect(productCard).toContainText("€4.15");
     await expect(productCard).toContainText(/23%/);
     await expect(productCard).toContainText(/0\.15.*DRS/i);
-    const storefrontImg = productCard.getByAltText(productName);
+    const storefrontImg = productCard.locator("img");
     await expect(storefrontImg).toBeVisible();
+    await expect(storefrontImg).toHaveAttribute("alt", productName);
     await expect(async () => {
       const loaded = await storefrontImg.evaluate(
         (img) => img instanceof HTMLImageElement && img.complete && img.naturalWidth > 0,
@@ -173,7 +176,8 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await expect(page.locator("tr", { hasText: productName })).toContainText("Hidden");
 
     await page.goto(`/catalogue?q=${encodeURIComponent(productName)}`);
-    await expect(page.getByText(productName)).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: productName })).toHaveCount(0);
+    await expect(page.getByText(/no products found/i)).toBeVisible();
 
     // 7. STORE_MANAGER sees VAT categories read-only (and BFF rejects POST /api/admin/tax-categories)
     await page.goto("/admin/catalogue");
