@@ -51,9 +51,7 @@ class CatalogueRepository(Protocol):
         self, asset: CatalogueMediaAssetModel
     ) -> CatalogueMediaAssetModel: ...
 
-    async def get_media_asset_by_id(
-        self, asset_id: UUID
-    ) -> CatalogueMediaAssetModel | None: ...
+    async def get_media_asset_by_id(self, asset_id: UUID) -> CatalogueMediaAssetModel | None: ...
 
     async def get_media_asset_by_storage_key(
         self, storage_key: str
@@ -159,16 +157,12 @@ class SqlAlchemyCatalogueRepository:
         await self._session.flush()
         return item
 
-    async def add_media_asset(
-        self, asset: CatalogueMediaAssetModel
-    ) -> CatalogueMediaAssetModel:
+    async def add_media_asset(self, asset: CatalogueMediaAssetModel) -> CatalogueMediaAssetModel:
         self._session.add(asset)
         await self._session.flush()
         return asset
 
-    async def get_media_asset_by_id(
-        self, asset_id: UUID
-    ) -> CatalogueMediaAssetModel | None:
+    async def get_media_asset_by_id(self, asset_id: UUID) -> CatalogueMediaAssetModel | None:
         stmt = select(CatalogueMediaAssetModel).where(CatalogueMediaAssetModel.id == asset_id)
         return (await self._session.scalars(stmt)).first()
 

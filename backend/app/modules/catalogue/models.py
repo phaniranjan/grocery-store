@@ -174,9 +174,7 @@ class CatalogueMediaAssetModel(Base):
     )
     storage_provider: Mapped[str] = mapped_column(String(32), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
-    original_filename: Mapped[str | None] = mapped_column(
-        String(255), nullable=True, default=None
-    )
+    original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     content_type: Mapped[str] = mapped_column(String(64), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sha256_checksum: Mapped[str] = mapped_column(String(64), nullable=False)

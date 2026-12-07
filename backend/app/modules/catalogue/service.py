@@ -838,9 +838,7 @@ class CatalogueService:
 
             before_state: dict[str, Any] = {
                 "image_url": product.image_url,
-                "image_media_id": (
-                    str(product.image_media_id) if product.image_media_id else None
-                ),
+                "image_media_id": (str(product.image_media_id) if product.image_media_id else None),
             }
 
             product.image_media_id = None

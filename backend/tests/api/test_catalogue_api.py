@@ -66,11 +66,7 @@ class _MemoryCatalogueRepo:
 
     async def list_categories(self, *, include_inactive: bool = False) -> list[CategoryModel]:
         return sorted(
-            [
-                c
-                for c in self._state.categories.values()
-                if include_inactive or c.is_active
-            ],
+            [c for c in self._state.categories.values() if include_inactive or c.is_active],
             key=lambda c: (c.sort_order, c.name),
         )
 
@@ -116,15 +112,11 @@ class _MemoryCatalogueRepo:
         self._state.inventory[item.product_id] = item
         return item
 
-    async def add_media_asset(
-        self, asset: CatalogueMediaAssetModel
-    ) -> CatalogueMediaAssetModel:
+    async def add_media_asset(self, asset: CatalogueMediaAssetModel) -> CatalogueMediaAssetModel:
         self._state.media_assets[asset.id] = asset
         return asset
 
-    async def get_media_asset_by_id(
-        self, asset_id: UUID
-    ) -> CatalogueMediaAssetModel | None:
+    async def get_media_asset_by_id(self, asset_id: UUID) -> CatalogueMediaAssetModel | None:
         return self._state.media_assets.get(asset_id)
 
     async def get_media_asset_by_storage_key(

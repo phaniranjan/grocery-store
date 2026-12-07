@@ -37,7 +37,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await expect(page.getByRole("heading", { name: /catalogue management/i })).toBeVisible();
 
     // 1. Create, edit, and delete category
-    await page.getByRole("tab", { name: /categories/i }).click();
+    await page.getByRole("tab", { name: /^categories/i }).click();
     await page.getByRole("button", { name: /new category/i }).click();
     const catDialog = page.getByRole("dialog", { name: /create category/i });
     await catDialog.getByLabel(/category name/i).fill(deptName);
@@ -55,7 +55,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await expect(page.getByText(deleteCatName)).toHaveCount(0);
 
     // 2. Create product
-    await page.getByRole("tab", { name: /products/i }).click();
+    await page.getByRole("tab", { name: /^products/i }).click();
     await page.getByRole("button", { name: /new product/i }).click();
     const createDialog = page.getByRole("dialog", { name: /create product/i });
     await createDialog.getByLabel(/product name/i).fill(productName);
@@ -142,11 +142,12 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
 
     // 5. Verify on public storefront: price, VAT, DRS, and uploaded image render cleanly
     await page.goto(`/catalogue?q=${encodeURIComponent(productName)}`);
-    await expect(page.getByText(productName)).toBeVisible();
-    await expect(page.getByText("€4.15")).toBeVisible();
-    await expect(page.getByText(/23%/)).toBeVisible();
-    await expect(page.getByText(/0\.15.*DRS/i)).toBeVisible();
-    const storefrontImg = page.getByAltText(productName);
+    const productCard = page.locator("article", { hasText: productName });
+    await expect(productCard).toBeVisible();
+    await expect(productCard).toContainText("€4.15");
+    await expect(productCard).toContainText(/23%/);
+    await expect(productCard).toContainText(/0\.15.*DRS/i);
+    const storefrontImg = productCard.getByAltText(productName);
     await expect(storefrontImg).toBeVisible();
     await expect(async () => {
       const loaded = await storefrontImg.evaluate(
@@ -176,7 +177,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
 
     // 7. STORE_MANAGER sees VAT categories read-only (and BFF rejects POST /api/admin/tax-categories)
     await page.goto("/admin/catalogue");
-    await page.getByRole("tab", { name: /vat categories/i }).click();
+    await page.getByRole("tab", { name: /^vat categories/i }).click();
     await expect(page.getByText("STANDARD_23")).toBeVisible();
     await expect(page.getByRole("button", { name: /new vat category/i })).toHaveCount(0);
     const managerVatCreateStatus = await page.evaluate(async (code) => {
@@ -196,7 +197,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     await expect(page).toHaveURL(/\/admin$/);
 
     await page.goto("/admin/catalogue");
-    await page.getByRole("tab", { name: /vat categories/i }).click();
+    await page.getByRole("tab", { name: /^vat categories/i }).click();
     await page.getByRole("button", { name: /new vat category/i }).click();
     const vatDialog = page.getByRole("dialog", { name: /create vat category/i });
     await vatDialog.getByLabel(/vat code/i).fill(vatCode);
