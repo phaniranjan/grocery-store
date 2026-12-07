@@ -434,6 +434,127 @@ export interface paths {
         patch: operations["update_promotion_api_v1_admin_promotions__promotion_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/purchase-orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List and filter purchase orders (STORE_MANAGER+) */
+        get: operations["list_purchase_orders_api_v1_admin_purchase_orders_get"];
+        put?: never;
+        /** Create a DRAFT purchase order with cost snapshots (STORE_MANAGER+) */
+        post: operations["create_purchase_order_api_v1_admin_purchase_orders_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/purchase-orders/from-low-stock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generate a DRAFT purchase order from low-stock items (STORE_MANAGER+) */
+        post: operations["draft_purchase_order_from_low_stock_api_v1_admin_purchase_orders_from_low_stock_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/purchase-orders/{po_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get full purchase order details and receipt history (STORE_MANAGER+) */
+        get: operations["get_purchase_order_detail_api_v1_admin_purchase_orders__po_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update a DRAFT purchase order header or lines (STORE_MANAGER+) */
+        patch: operations["update_draft_purchase_order_api_v1_admin_purchase_orders__po_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/purchase-orders/{po_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a DRAFT or unreceived SUBMITTED purchase order (STORE_MANAGER+) */
+        post: operations["cancel_purchase_order_api_v1_admin_purchase_orders__po_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/purchase-orders/{po_id}/close-short": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close remaining outstanding quantities short on a partial PO (STORE_MANAGER+) */
+        post: operations["close_short_purchase_order_api_v1_admin_purchase_orders__po_id__close_short_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/purchase-orders/{po_id}/receive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently record goods receipt quantities and restock accepted items */
+        post: operations["receive_purchase_order_api_v1_admin_purchase_orders__po_id__receive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/purchase-orders/{po_id}/submit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit a DRAFT purchase order to the supplier (STORE_MANAGER+) */
+        post: operations["submit_purchase_order_api_v1_admin_purchase_orders__po_id__submit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/reports/daily-sales": {
         parameters: {
             query?: never;
@@ -570,6 +691,76 @@ export interface paths {
         head?: never;
         /** Update slot max_orders capacity, cutoff_at, or block status */
         patch: operations["update_slot_api_v1_admin_slots__slot_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/suppliers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List and search grocery suppliers (STORE_MANAGER+) */
+        get: operations["list_suppliers_api_v1_admin_suppliers_get"];
+        put?: never;
+        /** Create a supplier (STORE_MANAGER+) */
+        post: operations["create_supplier_api_v1_admin_suppliers_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/suppliers/{supplier_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get supplier detail and mapped products (STORE_MANAGER+) */
+        get: operations["get_supplier_detail_api_v1_admin_suppliers__supplier_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update supplier details or active status (STORE_MANAGER+) */
+        patch: operations["update_supplier_api_v1_admin_suppliers__supplier_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/suppliers/{supplier_id}/products": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Map or update supplier-product cost and MOQ terms (STORE_MANAGER+) */
+        put: operations["upsert_supplier_product_api_v1_admin_suppliers__supplier_id__products_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/suppliers/{supplier_id}/products/{product_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a product mapping from a supplier (STORE_MANAGER+) */
+        delete: operations["delete_supplier_product_api_v1_admin_suppliers__supplier_id__products__product_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/tax-categories": {
@@ -2480,6 +2671,36 @@ export interface components {
          */
         DiscountType: "PERCENTAGE" | "FIXED_AMOUNT";
         /**
+         * DraftPurchaseOrderFromLowStockItemInput
+         * @description Optional explicit quantity override when drafting a PO from low-stock items.
+         */
+        DraftPurchaseOrderFromLowStockItemInput: {
+            /** Ordered Qty */
+            ordered_qty?: number | string | null;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+        };
+        /**
+         * DraftPurchaseOrderFromLowStockRequest
+         * @description Generate a DRAFT purchase order (requiring explicit manager review) from low stock.
+         */
+        DraftPurchaseOrderFromLowStockRequest: {
+            /** Expected Delivery At */
+            expected_delivery_at?: string | null;
+            /** Items */
+            items?: components["schemas"]["DraftPurchaseOrderFromLowStockItemInput"][] | null;
+            /** Notes */
+            notes?: string | null;
+            /**
+             * Supplier Id
+             * Format: uuid
+             */
+            supplier_id: string;
+        };
+        /**
          * FulfilmentQuoteResponse
          * @description Eircode geographic serviceability check and delivery/collection fee quote.
          *
@@ -2526,6 +2747,121 @@ export interface components {
          * @enum {string}
          */
         FulfilmentType: "DELIVERY" | "COLLECTION";
+        /**
+         * GoodsReceiptCreateRequest
+         * @description Idempotent goods receipt payload against a SUBMITTED or PARTIALLY_RECEIVED PO.
+         */
+        GoodsReceiptCreateRequest: {
+            /** Items */
+            items: components["schemas"]["GoodsReceiptLineInput"][];
+            /** Notes */
+            notes?: string | null;
+        };
+        /**
+         * GoodsReceiptItemResponse
+         * @description Per-line outcome inside a recorded goods receipt.
+         */
+        GoodsReceiptItemResponse: {
+            /** Accepted Qty */
+            accepted_qty: string;
+            /** Damaged Qty */
+            damaged_qty: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Note */
+            note: string | null;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name Snapshot */
+            product_name_snapshot: string;
+            /**
+             * Purchase Order Item Id
+             * Format: uuid
+             */
+            purchase_order_item_id: string;
+            /** Rejected Qty */
+            rejected_qty: string;
+            /** Sku Snapshot */
+            sku_snapshot: string;
+        };
+        /**
+         * GoodsReceiptLineInput
+         * @description Received physical outcome counts per purchase order line.
+         */
+        GoodsReceiptLineInput: {
+            /**
+             * Accepted Qty
+             * @default 0.000
+             */
+            accepted_qty: number | string;
+            /**
+             * Damaged Qty
+             * @default 0.000
+             */
+            damaged_qty: number | string;
+            /** Note */
+            note?: string | null;
+            /**
+             * Purchase Order Item Id
+             * Format: uuid
+             */
+            purchase_order_item_id: string;
+            /**
+             * Rejected Qty
+             * @default 0.000
+             */
+            rejected_qty: number | string;
+        };
+        /**
+         * GoodsReceiptResponse
+         * @description Immutable goods receipt note (GRN) with item counts and actor identity.
+         */
+        GoodsReceiptResponse: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Items */
+            items: components["schemas"]["GoodsReceiptItemResponse"][];
+            /** Notes */
+            notes: string | null;
+            /**
+             * Purchase Order Id
+             * Format: uuid
+             */
+            purchase_order_id: string;
+            /** Receipt Number */
+            receipt_number: string;
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
+            /** Received By Email */
+            received_by_email: string | null;
+            /**
+             * Received By User Id
+             * Format: uuid
+             */
+            received_by_user_id: string;
+        };
+        /**
+         * GoodsReceiptResultResponse
+         * @description Outcome of a goods receipt call including replay indicator and updated PO.
+         */
+        GoodsReceiptResultResponse: {
+            purchase_order: components["schemas"]["PurchaseOrderDetailResponse"];
+            receipt: components["schemas"]["GoodsReceiptResponse"];
+            /** Replayed */
+            replayed: boolean;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -3566,6 +3902,274 @@ export interface components {
             total: number;
         };
         /**
+         * PurchaseOrderCancelRequest
+         * @description Cancellation payload for an unreceived DRAFT or SUBMITTED purchase order.
+         */
+        PurchaseOrderCancelRequest: {
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * PurchaseOrderCloseShortRequest
+         * @description Explicit manager closure of remaining outstanding quantities on a partial PO.
+         */
+        PurchaseOrderCloseShortRequest: {
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * PurchaseOrderCreateRequest
+         * @description Request to create a DRAFT purchase order for a supplier.
+         */
+        PurchaseOrderCreateRequest: {
+            /** Expected Delivery At */
+            expected_delivery_at?: string | null;
+            /** Items */
+            items: components["schemas"]["PurchaseOrderLineInput"][];
+            /** Notes */
+            notes?: string | null;
+            /**
+             * Supplier Id
+             * Format: uuid
+             */
+            supplier_id: string;
+        };
+        /**
+         * PurchaseOrderDetailResponse
+         * @description Complete purchase order dossier with costed lines and goods receipts.
+         */
+        PurchaseOrderDetailResponse: {
+            /** Cancellation Reason */
+            cancellation_reason: string | null;
+            /** Cancelled At */
+            cancelled_at: string | null;
+            /** Cancelled By User Id */
+            cancelled_by_user_id: string | null;
+            /** Closed Short At */
+            closed_short_at: string | null;
+            /** Closed Short By Email */
+            closed_short_by_email: string | null;
+            /** Closed Short By User Id */
+            closed_short_by_user_id: string | null;
+            /** Closed Short Reason */
+            closed_short_reason: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Created By User Id
+             * Format: uuid
+             */
+            created_by_user_id: string;
+            /** Expected Delivery At */
+            expected_delivery_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Items */
+            items: components["schemas"]["PurchaseOrderItemResponse"][];
+            /** Line Count */
+            line_count: number;
+            /** Notes */
+            notes: string | null;
+            /** Po Number */
+            po_number: string;
+            /** Receipts */
+            receipts: components["schemas"]["GoodsReceiptResponse"][];
+            /** Received At */
+            received_at: string | null;
+            status: components["schemas"]["PurchaseOrderStatus"];
+            /** Submitted At */
+            submitted_at: string | null;
+            /** Submitted By User Id */
+            submitted_by_user_id: string | null;
+            /** Supplier Code */
+            supplier_code: string;
+            /**
+             * Supplier Id
+             * Format: uuid
+             */
+            supplier_id: string;
+            /** Supplier Name */
+            supplier_name: string;
+            /** Total Accepted Cost Excl Vat */
+            total_accepted_cost_excl_vat: string;
+            /** Total Accepted Qty */
+            total_accepted_qty: string;
+            /** Total Damaged Qty */
+            total_damaged_qty: string;
+            /** Total Ordered Cost Excl Vat */
+            total_ordered_cost_excl_vat: string;
+            /** Total Ordered Qty */
+            total_ordered_qty: string;
+            /** Total Outstanding Qty */
+            total_outstanding_qty: string;
+            /** Total Rejected Qty */
+            total_rejected_qty: string;
+            /** Total Short Closed Qty */
+            total_short_closed_qty: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * PurchaseOrderItemResponse
+         * @description PO line item showing cost snapshot and ordered/accepted/damaged/rejected/outstanding qtys.
+         */
+        PurchaseOrderItemResponse: {
+            /** Accepted Qty */
+            accepted_qty: string;
+            /** Damaged Qty */
+            damaged_qty: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Line Accepted Cost Excl Vat */
+            line_accepted_cost_excl_vat: string;
+            /** Line Ordered Cost Excl Vat */
+            line_ordered_cost_excl_vat: string;
+            /** Ordered Qty */
+            ordered_qty: string;
+            /** Outstanding Qty */
+            outstanding_qty: string;
+            pricing_unit_snapshot: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name Snapshot */
+            product_name_snapshot: string;
+            /** Rejected Qty */
+            rejected_qty: string;
+            /** Short Closed Qty */
+            short_closed_qty: string;
+            /** Sku Snapshot */
+            sku_snapshot: string;
+            /** Supplier Sku Snapshot */
+            supplier_sku_snapshot: string | null;
+            /** Unit Cost Excl Vat Snapshot */
+            unit_cost_excl_vat_snapshot: string;
+            /** Unit Display Label Snapshot */
+            unit_display_label_snapshot: string;
+        };
+        /**
+         * PurchaseOrderLineInput
+         * @description Input line when creating or updating a DRAFT purchase order.
+         */
+        PurchaseOrderLineInput: {
+            /** Ordered Qty */
+            ordered_qty: number | string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Unit Cost Excl Vat Override */
+            unit_cost_excl_vat_override?: number | string | null;
+        };
+        /**
+         * PurchaseOrderListResponse
+         * @description Paginated purchase order list.
+         */
+        PurchaseOrderListResponse: {
+            /** Items */
+            items: components["schemas"]["PurchaseOrderSummaryResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * PurchaseOrderStatus
+         * @description Lifecycle states for store purchase orders mapped to purchase_orders.status.
+         * @enum {string}
+         */
+        PurchaseOrderStatus: "DRAFT" | "SUBMITTED" | "PARTIALLY_RECEIVED" | "RECEIVED" | "CANCELLED";
+        /**
+         * PurchaseOrderSummaryResponse
+         * @description Purchase order summary row for manager listing and status tracking.
+         */
+        PurchaseOrderSummaryResponse: {
+            /** Closed Short At */
+            closed_short_at: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Expected Delivery At */
+            expected_delivery_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Line Count */
+            line_count: number;
+            /** Po Number */
+            po_number: string;
+            /** Received At */
+            received_at: string | null;
+            status: components["schemas"]["PurchaseOrderStatus"];
+            /** Submitted At */
+            submitted_at: string | null;
+            /** Supplier Code */
+            supplier_code: string;
+            /**
+             * Supplier Id
+             * Format: uuid
+             */
+            supplier_id: string;
+            /** Supplier Name */
+            supplier_name: string;
+            /** Total Accepted Cost Excl Vat */
+            total_accepted_cost_excl_vat: string;
+            /** Total Accepted Qty */
+            total_accepted_qty: string;
+            /** Total Damaged Qty */
+            total_damaged_qty: string;
+            /** Total Ordered Cost Excl Vat */
+            total_ordered_cost_excl_vat: string;
+            /** Total Ordered Qty */
+            total_ordered_qty: string;
+            /** Total Outstanding Qty */
+            total_outstanding_qty: string;
+            /** Total Rejected Qty */
+            total_rejected_qty: string;
+            /** Total Short Closed Qty */
+            total_short_closed_qty: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * PurchaseOrderUpdateRequest
+         * @description Update a DRAFT purchase order header and/or replace its line items.
+         */
+        PurchaseOrderUpdateRequest: {
+            /** Expected Delivery At */
+            expected_delivery_at?: string | null;
+            /** Items */
+            items?: components["schemas"]["PurchaseOrderLineInput"][] | null;
+            /** Notes */
+            notes?: string | null;
+        };
+        /**
          * ReconciliationRunListResponse
          * @description Paginated list of Stripe reconciliation runs.
          */
@@ -3917,6 +4521,235 @@ export interface components {
          * @enum {string}
          */
         SubstitutionPreference: "ALLOW_SIMILAR" | "REFUND";
+        /**
+         * SupplierCreateRequest
+         * @description Request payload for creating a grocery supplier.
+         */
+        SupplierCreateRequest: {
+            /** Code */
+            code: string;
+            /** Contact Name */
+            contact_name?: string | null;
+            /** Email */
+            email?: string | null;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Lead Time Days
+             * @default 2
+             */
+            lead_time_days: number;
+            /** Name */
+            name: string;
+            /** Notes */
+            notes?: string | null;
+            /** Phone */
+            phone?: string | null;
+        };
+        /**
+         * SupplierDetailResponse
+         * @description Detailed supplier record with sourced products.
+         */
+        SupplierDetailResponse: {
+            /** Code */
+            code: string;
+            /** Contact Name */
+            contact_name: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Email */
+            email: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Lead Time Days */
+            lead_time_days: number;
+            /** Mapped Product Count */
+            mapped_product_count: number;
+            /** Name */
+            name: string;
+            /** Notes */
+            notes: string | null;
+            /** Open Po Count */
+            open_po_count: number;
+            /** Phone */
+            phone: string | null;
+            /** Products */
+            products: components["schemas"]["SupplierProductResponse"][];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * SupplierListResponse
+         * @description Paginated supplier directory response.
+         */
+        SupplierListResponse: {
+            /** Items */
+            items: components["schemas"]["SupplierSummaryResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * SupplierProductResponse
+         * @description Supplier-product sourcing row enriched with live product and stock visibility.
+         */
+        SupplierProductResponse: {
+            /** Available Qty */
+            available_qty: string;
+            /** Case Size */
+            case_size: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Is Preferred */
+            is_preferred: boolean;
+            /** Is Product Active */
+            is_product_active: boolean;
+            /** Low Stock Threshold */
+            low_stock_threshold: string;
+            /** Min Order Qty */
+            min_order_qty: string;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name */
+            product_name: string;
+            /** Sku */
+            sku: string;
+            /**
+             * Supplier Id
+             * Format: uuid
+             */
+            supplier_id: string;
+            /** Supplier Sku */
+            supplier_sku: string | null;
+            /** Unit Cost Excl Vat */
+            unit_cost_excl_vat: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * SupplierProductUpsertRequest
+         * @description Upsert supplier-specific SKU, unit cost, and MOQ/case sizing for a product.
+         */
+        SupplierProductUpsertRequest: {
+            /** Case Size */
+            case_size?: number | string | null;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Is Preferred
+             * @default false
+             */
+            is_preferred: boolean;
+            /**
+             * Min Order Qty
+             * @default 1.000
+             */
+            min_order_qty: number | string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Supplier Sku */
+            supplier_sku?: string | null;
+            /** Unit Cost Excl Vat */
+            unit_cost_excl_vat: number | string;
+        };
+        /**
+         * SupplierSummaryResponse
+         * @description Supplier list item with mapped product and open PO counts.
+         */
+        SupplierSummaryResponse: {
+            /** Code */
+            code: string;
+            /** Contact Name */
+            contact_name: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Email */
+            email: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Lead Time Days */
+            lead_time_days: number;
+            /** Mapped Product Count */
+            mapped_product_count: number;
+            /** Name */
+            name: string;
+            /** Notes */
+            notes: string | null;
+            /** Open Po Count */
+            open_po_count: number;
+            /** Phone */
+            phone: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * SupplierUpdateRequest
+         * @description Partial update payload for a supplier record.
+         */
+        SupplierUpdateRequest: {
+            /** Contact Name */
+            contact_name?: string | null;
+            /** Email */
+            email?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Lead Time Days */
+            lead_time_days?: number | null;
+            /** Name */
+            name?: string | null;
+            /** Notes */
+            notes?: string | null;
+            /** Phone */
+            phone?: string | null;
+        };
         /**
          * TaxCategoryCreateRequest
          * @description Admin payload for creating a configurable VAT category.
@@ -5144,6 +5977,311 @@ export interface operations {
             };
         };
     };
+    list_purchase_orders_api_v1_admin_purchase_orders_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["PurchaseOrderStatus"] | null;
+                supplier_id?: string | null;
+                q?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_purchase_order_api_v1_admin_purchase_orders_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PurchaseOrderCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    draft_purchase_order_from_low_stock_api_v1_admin_purchase_orders_from_low_stock_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DraftPurchaseOrderFromLowStockRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_purchase_order_detail_api_v1_admin_purchase_orders__po_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                po_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_draft_purchase_order_api_v1_admin_purchase_orders__po_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                po_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PurchaseOrderUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_purchase_order_api_v1_admin_purchase_orders__po_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                po_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PurchaseOrderCancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    close_short_purchase_order_api_v1_admin_purchase_orders__po_id__close_short_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                po_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PurchaseOrderCloseShortRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    receive_purchase_order_api_v1_admin_purchase_orders__po_id__receive_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                po_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoodsReceiptCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoodsReceiptResultResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_purchase_order_api_v1_admin_purchase_orders__po_id__submit_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                po_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchaseOrderDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_daily_sales_report_api_v1_admin_reports_daily_sales_get: {
         parameters: {
             query?: {
@@ -5454,6 +6592,206 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SlotResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_suppliers_api_v1_admin_suppliers_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                active_only?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupplierListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_supplier_api_v1_admin_suppliers_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SupplierCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupplierDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_supplier_detail_api_v1_admin_suppliers__supplier_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                supplier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupplierDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_supplier_api_v1_admin_suppliers__supplier_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                supplier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SupplierUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupplierDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_supplier_product_api_v1_admin_suppliers__supplier_id__products_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                supplier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SupplierProductUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupplierDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_supplier_product_api_v1_admin_suppliers__supplier_id__products__product_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                supplier_id: string;
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupplierDetailResponse"];
                 };
             };
             /** @description Validation Error */

@@ -481,6 +481,112 @@ CREATE TABLE audit_logs (
 CREATE INDEX ix_audit_logs_entity ON audit_logs(entity_type, entity_id, created_at DESC);
 ```
 
+### 2.5 Purchasing, Suppliers & Goods Receiving (Increment 3G.5)
+
+```sql
+CREATE TABLE suppliers (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code           VARCHAR(40) NOT NULL UNIQUE,
+    name           VARCHAR(160) NOT NULL,
+    contact_name   VARCHAR(120) NULL,
+    email          VARCHAR(255) NULL,
+    phone          VARCHAR(40) NULL,
+    lead_time_days INTEGER NOT NULL DEFAULT 2 CHECK (lead_time_days >= 0),
+    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+    notes          VARCHAR(500) NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE supplier_products (
+    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    supplier_id        UUID NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+    product_id         UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    supplier_sku       VARCHAR(64) NULL,
+    unit_cost_excl_vat NUMERIC(12, 2) NOT NULL CHECK (unit_cost_excl_vat >= 0),
+    min_order_qty      NUMERIC(10, 3) NOT NULL DEFAULT 1.000 CHECK (min_order_qty > 0),
+    case_size          NUMERIC(10, 3) NULL CHECK (case_size IS NULL OR case_size > 0),
+    is_preferred       BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active          BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_supplier_products_supplier_product UNIQUE (supplier_id, product_id)
+);
+CREATE INDEX ix_supplier_products_product_id ON supplier_products(product_id);
+
+CREATE TABLE purchase_orders (
+    id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    po_number                VARCHAR(32) NOT NULL UNIQUE,
+    supplier_id              UUID NOT NULL REFERENCES suppliers(id) ON DELETE RESTRICT,
+    status                   VARCHAR(24) NOT NULL CHECK (status IN (
+                                 'DRAFT', 'SUBMITTED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'CANCELLED'
+                             )),
+    expected_delivery_at     TIMESTAMPTZ NULL,
+    notes                    VARCHAR(500) NULL,
+    created_by_user_id       UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    submitted_by_user_id     UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    submitted_at             TIMESTAMPTZ NULL,
+    cancelled_by_user_id     UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    cancelled_at             TIMESTAMPTZ NULL,
+    cancellation_reason      VARCHAR(300) NULL,
+    closed_short_by_user_id  UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    closed_short_at          TIMESTAMPTZ NULL,
+    closed_short_reason      VARCHAR(300) NULL,
+    received_at              TIMESTAMPTZ NULL,
+    version                  INTEGER NOT NULL DEFAULT 1,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_purchase_orders_supplier_status ON purchase_orders(supplier_id, status);
+CREATE INDEX ix_purchase_orders_status_created ON purchase_orders(status, created_at DESC);
+
+CREATE TABLE purchase_order_items (
+    id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    purchase_order_id           UUID NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    product_id                  UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    sku_snapshot                VARCHAR(64) NOT NULL,
+    product_name_snapshot       VARCHAR(200) NOT NULL,
+    pricing_unit_snapshot       VARCHAR(16) NOT NULL CHECK (pricing_unit_snapshot IN ('UNIT', 'KG')),
+    unit_display_label_snapshot VARCHAR(32) NOT NULL,
+    supplier_sku_snapshot       VARCHAR(64) NULL,
+    unit_cost_excl_vat_snapshot NUMERIC(12, 2) NOT NULL CHECK (unit_cost_excl_vat_snapshot >= 0),
+    ordered_qty                 NUMERIC(10, 3) NOT NULL CHECK (ordered_qty > 0),
+    accepted_qty                NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (accepted_qty >= 0),
+    damaged_qty                 NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (damaged_qty >= 0),
+    rejected_qty                NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (rejected_qty >= 0),
+    short_closed_qty            NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (short_closed_qty >= 0),
+    outstanding_qty             NUMERIC(10, 3) NOT NULL CHECK (outstanding_qty >= 0),
+    CONSTRAINT uq_po_items_po_product UNIQUE (purchase_order_id, product_id),
+    CONSTRAINT ck_po_items_qty_balance CHECK (accepted_qty + short_closed_qty + outstanding_qty = ordered_qty)
+);
+CREATE INDEX ix_po_items_po_id ON purchase_order_items(purchase_order_id);
+
+CREATE TABLE goods_receipts (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    receipt_number      VARCHAR(32) NOT NULL UNIQUE,
+    purchase_order_id   UUID NOT NULL REFERENCES purchase_orders(id) ON DELETE RESTRICT,
+    idempotency_key     VARCHAR(128) NOT NULL,
+    request_hash        VARCHAR(64) NOT NULL,
+    received_by_user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    notes               VARCHAR(500) NULL,
+    received_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_goods_receipts_po_idempotency UNIQUE (purchase_order_id, idempotency_key)
+);
+
+CREATE TABLE goods_receipt_items (
+    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    goods_receipt_id       UUID NOT NULL REFERENCES goods_receipts(id) ON DELETE CASCADE,
+    purchase_order_item_id UUID NOT NULL REFERENCES purchase_order_items(id) ON DELETE RESTRICT,
+    product_id             UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    accepted_qty           NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (accepted_qty >= 0),
+    damaged_qty            NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (damaged_qty >= 0),
+    rejected_qty           NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (rejected_qty >= 0),
+    note                   VARCHAR(300) NULL,
+    CONSTRAINT ck_goods_receipt_items_nonzero CHECK (accepted_qty + damaged_qty + rejected_qty > 0),
+    CONSTRAINT uq_goods_receipt_items_receipt_po_item UNIQUE (goods_receipt_id, purchase_order_item_id)
+);
+```
+
 ---
 
 ## 3. Data Integrity, Retention & Operational Notes

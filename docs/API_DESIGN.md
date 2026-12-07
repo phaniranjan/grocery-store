@@ -149,3 +149,22 @@
 | `GET` | `/api/v1/admin/reports/low-stock` | `STORE_MANAGER`+ | Products at or below `low_stock_threshold` |
 | `GET` | `/api/v1/admin/audit-logs` | `ADMIN` | Query immutable admin audit logs |
 | `POST` | `/api/v1/admin/users` | `ADMIN` | Create/manage staff accounts (`PICKER_STAFF`, `STORE_MANAGER`) |
+
+### 3.11 Purchasing, Suppliers & Goods Receiving (`purchasing`) — Increment 3G.5
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/suppliers` | `STORE_MANAGER`+ | List/search suppliers and active status |
+| `POST` | `/api/v1/admin/suppliers` | `STORE_MANAGER`+ | Create supplier |
+| `GET` | `/api/v1/admin/suppliers/{supplier_id}` | `STORE_MANAGER`+ | Get supplier details with sourced products |
+| `PATCH` | `/api/v1/admin/suppliers/{supplier_id}` | `STORE_MANAGER`+ | Update supplier details or active status |
+| `PUT` | `/api/v1/admin/suppliers/{supplier_id}/products` | `STORE_MANAGER`+ | Upsert supplier-product sourcing terms (`unit_cost_excl_vat`, MOQ, preferred) |
+| `DELETE` | `/api/v1/admin/suppliers/{supplier_id}/products/{product_id}` | `STORE_MANAGER`+ | Remove product mapping from supplier |
+| `GET` | `/api/v1/admin/purchase-orders` | `STORE_MANAGER`+ | List/filter purchase orders (`status`, `supplier_id`, `q`) |
+| `POST` | `/api/v1/admin/purchase-orders` | `STORE_MANAGER`+ | Create `DRAFT` purchase order with cost snapshots |
+| `POST` | `/api/v1/admin/purchase-orders/from-low-stock` | `STORE_MANAGER`+ | Generate `DRAFT` purchase order from selected low-stock items (`shortfall_qty`) |
+| `GET` | `/api/v1/admin/purchase-orders/{po_id}` | `STORE_MANAGER`+ | View full PO lines, quantities, cost snapshots, and goods receipt history |
+| `PATCH` | `/api/v1/admin/purchase-orders/{po_id}` | `STORE_MANAGER`+ | Update `DRAFT` PO header or line items |
+| `POST` | `/api/v1/admin/purchase-orders/{po_id}/submit` | `STORE_MANAGER`+ | Explicitly submit `DRAFT` PO to supplier (`SUBMITTED`) |
+| `POST` | `/api/v1/admin/purchase-orders/{po_id}/cancel` | `STORE_MANAGER`+ | Cancel `DRAFT` or unreceived `SUBMITTED` PO with reason |
+| `POST` | `/api/v1/admin/purchase-orders/{po_id}/receive` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): record accepted/damaged/rejected quantities; accepted adds `RESTOCK` inventory |
+| `POST` | `/api/v1/admin/purchase-orders/{po_id}/close-short` | `STORE_MANAGER`+ | Explicitly close remaining `outstanding_qty` (`PARTIALLY_RECEIVED` → `RECEIVED`) with reason |
