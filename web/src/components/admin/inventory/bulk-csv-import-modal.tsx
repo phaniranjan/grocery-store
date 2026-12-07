@@ -5,13 +5,17 @@ import { Button } from "@/components/ui/button";
 import { parseBffError } from "@/components/admin/inventory/inventory-helpers";
 import type { BulkInventoryImportResponse } from "@/lib/inventory/types";
 
+const MAX_CSV_BYTES = 2 * 1024 * 1024;
+
 export interface BulkCsvImportModalProps {
+  exportHref?: string;
   onClose: () => void;
   onSessionExpired: () => void;
   onSuccess: (result: BulkInventoryImportResponse) => void;
 }
 
 export function BulkCsvImportModal({
+  exportHref,
   onClose,
   onSessionExpired,
   onSuccess,
@@ -53,6 +57,24 @@ export function BulkCsvImportModal({
 
     if (!selectedFile) {
       setErrorMessage("Please select a UTF-8 CSV file to import.");
+      return;
+    }
+    if (selectedFile.size === 0) {
+      setErrorMessage("Selected CSV file is empty.");
+      return;
+    }
+    if (selectedFile.size > MAX_CSV_BYTES) {
+      setErrorMessage("CSV file exceeds the 2 MiB maximum upload limit.");
+      return;
+    }
+    const lowerName = selectedFile.name.toLowerCase();
+    const isCsvMime =
+      selectedFile.type === "text/csv" ||
+      selectedFile.type === "application/vnd.ms-excel" ||
+      selectedFile.type === "text/plain" ||
+      selectedFile.type === "";
+    if (!lowerName.endsWith(".csv") && !isCsvMime) {
+      setErrorMessage("Please upload a .csv file.");
       return;
     }
 
@@ -127,13 +149,26 @@ export function BulkCsvImportModal({
             sku,counted_qty[,low_stock_threshold,reason,note]
           </p>
           <p className="mt-1.5 text-stone-600">
-            If any row contains an unknown SKU, invalid quantity scale, duplicate SKU, or
-            falls below <code>reserved_qty</code>, the entire import rolls back cleanly.
+            <code>counted_qty</code> is the final physical quantity counted (not a delta).
+            Omitted <code>reason</code> defaults to <code>STOCK_TAKE</code>;{" "}
+            <code>RESTOCK</code> requires positive change and <code>DAMAGE</code>/
+            <code>EXPIRY</code> require negative change. Unchanged rows (delta 0 with unchanged
+            threshold) are skipped with no movement recorded, while any invalid row rolls back the
+            entire batch.
           </p>
-          <div className="mt-2.5">
+          <div className="mt-2.5 flex flex-wrap gap-2">
             <Button type="button" variant="secondary" onClick={handleDownloadTemplate}>
               Download CSV Template
             </Button>
+            {exportHref ? (
+              <a
+                href={exportHref}
+                download="inventory-stock-take.csv"
+                className="inline-flex min-h-11 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              >
+                Download Current Stock CSV
+              </a>
+            ) : null}
           </div>
         </div>
 
@@ -165,8 +200,8 @@ export function BulkCsvImportModal({
               <p className="font-medium">{errorMessage}</p>
               {errorDetails.length > 0 ? (
                 <ul className="mt-1 list-disc pl-5 text-xs">
-                  {errorDetails.map((detail) => (
-                    <li key={detail}>{detail}</li>
+                  {errorDetails.map((detail, idx) => (
+                    <li key={`${idx}-${detail}`}>{detail}</li>
                   ))}
                 </ul>
               ) : null}

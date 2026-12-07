@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 
 from app.api.v1.catalogue import _extract_request_context
 from app.modules.auth.dependencies import require_picker_staff, require_store_manager
@@ -44,6 +44,34 @@ async def list_inventory(
     )
 
 
+@admin_router.get(
+    "/inventory/export",
+    status_code=status.HTTP_200_OK,
+    summary="Export store inventory stock-take template CSV",
+    responses={200: {"content": {"text/csv": {}}}},
+)
+async def export_inventory_csv(
+    _: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    inventory_service: Annotated[InventoryService, Depends(get_inventory_service)],
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    low_stock_only: Annotated[bool, Query()] = False,
+    out_of_stock_only: Annotated[bool, Query()] = False,
+) -> Response:
+    csv_body = await inventory_service.export_inventory_csv(
+        q=q,
+        low_stock_only=low_stock_only,
+        out_of_stock_only=out_of_stock_only,
+    )
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="inventory-stock-take.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @admin_router.post(
     "/inventory/{product_id}/adjust",
     response_model=InventoryAdjustmentResponse,
@@ -80,7 +108,10 @@ async def bulk_import_inventory(
     current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
     inventory_service: Annotated[InventoryService, Depends(get_inventory_service)],
 ) -> BulkInventoryImportResponse:
-    raw_bytes = await file.read(_MAX_CSV_BYTES + 1)
+    try:
+        raw_bytes = await file.read(_MAX_CSV_BYTES + 1)
+    finally:
+        await file.close()
     ip_address, request_id = _extract_request_context(request)
     return await inventory_service.bulk_import_csv(
         raw_bytes,

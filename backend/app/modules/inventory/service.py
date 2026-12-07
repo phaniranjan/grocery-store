@@ -38,6 +38,7 @@ _ZERO_QTY = Decimal("0.000")
 _MAX_ABS_QTY = Decimal("9999999.999")
 _MAX_CSV_BYTES = 2 * 1024 * 1024
 _MAX_CSV_ROWS = 5000
+_MAX_EXPORT_ROWS = 10000
 
 
 def _utc_now() -> datetime:
@@ -161,8 +162,14 @@ def _parse_bulk_csv(raw_bytes: bytes) -> list[_ParsedCsvRow]:
                 f"CSV exceeds maximum allowed {_MAX_CSV_ROWS} data rows.",
                 code="CSV_TOO_MANY_ROWS",
             )
+        if None in raw_row:
+            raise ValidationDomainError(
+                f"Unexpected extra column(s) on CSV row {row_number}.",
+                code="INVALID_CSV_ROW",
+                details=[{"row": row_number, "field": "columns"}],
+            )
         normalized = {
-            (key.strip().lower() if key is not None else ""): (val or "")
+            (key.strip().lower() if key is not None else ""): (val if isinstance(val, str) else "")
             for key, val in raw_row.items()
         }
         if not any(v.strip() for v in normalized.values()):
@@ -223,6 +230,7 @@ def _parse_bulk_csv(raw_bytes: bytes) -> list[_ParsedCsvRow]:
                     details=[{"row": row_number, "sku": sku, "field": "reason"}],
                 )
         else:
+            # Explicit documented default when reason is omitted in CSV stock-take uploads.
             reason = InventoryMovementReason.STOCK_TAKE
 
         raw_note = normalized.get("note", "").strip()
@@ -294,6 +302,39 @@ class InventoryService:
                 offset=offset,
             )
 
+    async def export_inventory_csv(
+        self,
+        *,
+        q: str | None = None,
+        low_stock_only: bool = False,
+        out_of_stock_only: bool = False,
+    ) -> str:
+        """Export current stock balances in the bulk-import stock-take CSV format."""
+        async with self._uow_factory() as uow:
+            repo = self._inventory_repo_factory(uow.session)
+            rows, _ = await repo.list_inventory_items(
+                q=q,
+                low_stock_only=low_stock_only,
+                out_of_stock_only=out_of_stock_only,
+                limit=_MAX_EXPORT_ROWS,
+                offset=0,
+            )
+
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerow(["sku", "counted_qty", "low_stock_threshold", "reason", "note"])
+        for inv, prod in rows:
+            writer.writerow(
+                [
+                    prod.sku,
+                    str(inv.on_hand_qty.quantize(_QTY_SCALE)),
+                    str(inv.low_stock_threshold.quantize(_QTY_SCALE)),
+                    InventoryMovementReason.STOCK_TAKE.value,
+                    "",
+                ]
+            )
+        return output.getvalue()
+
     async def list_movements(
         self,
         product_id: UUID,
@@ -340,6 +381,22 @@ class InventoryService:
             if pair is None:
                 raise NotFoundError("Product inventory not found.", code="PRODUCT_NOT_FOUND")
             inventory, product = pair
+            if (
+                payload.expected_version is not None
+                and inventory.version != payload.expected_version
+            ):
+                raise ConflictError(
+                    "Stock record was updated by another user. Refresh and retry.",
+                    code="INVENTORY_VERSION_CONFLICT",
+                    details=[
+                        {
+                            "product_id": str(product.id),
+                            "sku": product.sku,
+                            "expected_version": payload.expected_version,
+                            "current_version": inventory.version,
+                        }
+                    ],
+                )
             pricing_unit = PricingUnit(product.pricing_unit)
 
             before_state: dict[str, Any] = {
@@ -420,7 +477,11 @@ class InventoryService:
                         "reserved_qty": str(inventory.reserved_qty),
                         "low_stock_threshold": str(inventory.low_stock_threshold),
                         "version": inventory.version,
-                        "reason": payload.reason.value if payload.reason else None,
+                        "reason": (
+                            payload.reason.value
+                            if movement is not None and payload.reason
+                            else None
+                        ),
                     },
                     ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
@@ -496,6 +557,7 @@ class InventoryService:
                 )
 
             below_reserved: list[dict[str, Any]] = []
+            reason_conflicts: list[dict[str, Any]] = []
             for pid in ordered_ids:
                 row, product = rows_by_product_id[pid]
                 inv = locked_inventory[pid]
@@ -508,39 +570,77 @@ class InventoryService:
                             "reserved_qty": str(inv.reserved_qty),
                         }
                     )
+                delta = (row.counted_qty - inv.on_hand_qty).quantize(_QTY_SCALE)
+                is_invalid_restock = (
+                    delta < _ZERO_QTY and row.reason == InventoryMovementReason.RESTOCK
+                )
+                is_invalid_loss = delta > _ZERO_QTY and row.reason in (
+                    InventoryMovementReason.DAMAGE,
+                    InventoryMovementReason.EXPIRY,
+                )
+                if is_invalid_restock or is_invalid_loss:
+                    reason_conflicts.append(
+                        {
+                            "row": row.row_number,
+                            "sku": product.sku,
+                            "field": "reason",
+                            "reason": row.reason.value,
+                            "delta_qty": str(delta),
+                            "current_on_hand_qty": str(inv.on_hand_qty.quantize(_QTY_SCALE)),
+                            "counted_qty": str(row.counted_qty),
+                        }
+                    )
             if below_reserved:
                 raise ConflictError(
                     "Counted quantity cannot be below currently reserved_qty.",
                     code="STOCK_BELOW_RESERVED",
                     details=below_reserved,
                 )
+            if reason_conflicts:
+                raise ValidationDomainError(
+                    "CSV reason conflicts with stock delta direction: RESTOCK requires positive "
+                    "delta and DAMAGE/EXPIRY require negative delta.",
+                    code="INVALID_CSV_ADJUSTMENT",
+                    details=reason_conflicts,
+                )
 
             adjusted_count = 0
+            skipped_count = 0
+            adjusted_skus: list[str] = []
             response_items: list[InventoryItemResponse] = []
             for pid in ordered_ids:
                 row, product = rows_by_product_id[pid]
                 inv = locked_inventory[pid]
                 delta = (row.counted_qty - inv.on_hand_qty).quantize(_QTY_SCALE)
+                threshold_changed = (
+                    row.low_stock_threshold is not None
+                    and row.low_stock_threshold != inv.low_stock_threshold.quantize(_QTY_SCALE)
+                )
+                if delta == _ZERO_QTY and not threshold_changed:
+                    skipped_count += 1
+                    response_items.append(_to_inventory_item_response(inv, product))
+                    continue
+
+                adjusted_count += 1
+                adjusted_skus.append(product.sku)
                 if delta != _ZERO_QTY:
-                    adjusted_count += 1
-                inv.on_hand_qty = row.counted_qty
-                if row.low_stock_threshold is not None:
+                    inv.on_hand_qty = row.counted_qty
+                    await repo.add_movement(
+                        InventoryMovementModel(
+                            id=uuid4(),
+                            product_id=pid,
+                            delta_qty=delta,
+                            reason=row.reason.value,
+                            reference_id=batch_id,
+                            note=row.note,
+                            actor_user_id=actor_user_id,
+                            created_at=now,
+                        )
+                    )
+                if threshold_changed and row.low_stock_threshold is not None:
                     inv.low_stock_threshold = row.low_stock_threshold
                 inv.version += 1
                 inv.updated_at = now
-
-                await repo.add_movement(
-                    InventoryMovementModel(
-                        id=uuid4(),
-                        product_id=pid,
-                        delta_qty=delta,
-                        reason=row.reason.value,
-                        reference_id=batch_id,
-                        note=row.note,
-                        actor_user_id=actor_user_id,
-                        created_at=now,
-                    )
-                )
                 response_items.append(_to_inventory_item_response(inv, product))
 
             await audit_repo.add_entry(
@@ -556,6 +656,8 @@ class InventoryService:
                         "batch_id": str(batch_id),
                         "processed_count": len(parsed_rows),
                         "adjusted_count": adjusted_count,
+                        "skipped_count": skipped_count,
+                        "adjusted_skus": adjusted_skus[:50],
                     },
                     ip_address=normalize_ip_for_inet(ip_address),
                     request_id=request_id[:64] if request_id else None,
@@ -567,5 +669,6 @@ class InventoryService:
                 batch_id=batch_id,
                 processed_count=len(parsed_rows),
                 adjusted_count=adjusted_count,
+                skipped_count=skipped_count,
                 items=response_items,
             )

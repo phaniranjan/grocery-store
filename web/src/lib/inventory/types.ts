@@ -18,9 +18,16 @@ export interface BffErrorDetail {
   sku?: string;
   field?: string;
   product_id?: string;
+  reason?: string;
+  delta_qty?: string;
+  current_on_hand_qty?: string;
   reserved_qty?: string;
   requested_on_hand_qty?: string;
   counted_qty?: string;
+  expected_version?: number;
+  current_version?: number;
+  loc?: unknown;
+  msg?: string;
   [key: string]: unknown;
 }
 

@@ -234,6 +234,7 @@ describe("AdminInventoryPage and Workspace", () => {
             batch_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
             processed_count: 1,
             adjusted_count: 1,
+            skipped_count: 0,
             items: [],
           }),
           { status: 200 },
@@ -352,5 +353,223 @@ describe("AdminInventoryPage and Workspace", () => {
     await waitFor(() => {
       expect(replaceMock).toHaveBeenCalledWith("/admin/login?reason=session_expired");
     });
+  });
+
+  it("supports search/clear filters, STOCK_TAKE count with reserved floor guard, version conflict, movement reason filter, and skipped CSV summary", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      // 1. Initial load
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [MILK_ITEM, APPLES_ITEM],
+            total: 2,
+            limit: 20,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 2. Search submit
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [MILK_ITEM],
+            total: 1,
+            limit: 20,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 3. Clear filters reload
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [MILK_ITEM, APPLES_ITEM],
+            total: 2,
+            limit: 20,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 4. Stale version 409 response on STOCK_TAKE_COUNT
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INVENTORY_VERSION_CONFLICT",
+              message: "Stock record was updated by another user. Refresh and retry.",
+              details: [{ sku: "MILK-1L", expected_version: 1, current_version: 2 }],
+            },
+          }),
+          { status: 409 },
+        ),
+      )
+      // 5. History initial load
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "99999999-9999-9999-9999-999999999999",
+                product_id: MILK_ITEM.product_id,
+                delta_qty: "4.000",
+                reason: "STOCK_TAKE",
+                reference_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                note: "Batch count",
+                actor_user_id: ADMIN_USER.id,
+                created_at: "2026-12-03T12:05:00Z",
+              },
+            ],
+            total: 1,
+            limit: 10,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 6. History filtered by DAMAGE
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [],
+            total: 0,
+            limit: 10,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 7. Contradictory RESTOCK error on bulk CSV
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INVALID_CSV_ADJUSTMENT",
+              message: "CSV reason conflicts with stock delta direction.",
+              details: [
+                {
+                  row: 2,
+                  sku: "MILK-1L",
+                  field: "reason",
+                  reason: "RESTOCK",
+                  current_on_hand_qty: "4.000",
+                  counted_qty: "2.000",
+                  delta_qty: "-2.000",
+                },
+              ],
+            },
+          }),
+          { status: 422 },
+        ),
+      )
+      // 8. Valid bulk CSV with skipped_count = 1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            batch_id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
+            processed_count: 2,
+            adjusted_count: 1,
+            skipped_count: 1,
+            items: [
+              {
+                ...APPLES_ITEM,
+                on_hand_qty: "12.500",
+                available_qty: "12.500",
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      // 9. Reload after bulk CSV
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [MILK_ITEM, APPLES_ITEM],
+            total: 2,
+            limit: 20,
+            offset: 0,
+          }),
+          { status: 200 },
+        ),
+      );
+
+    render(<AdminInventoryWorkspace user={ADMIN_USER} />);
+    await screen.findByText("Whole Milk 1L");
+    expect(screen.getByRole("link", { name: /export stock-take csv/i })).toHaveAttribute(
+      "href",
+      "/api/admin/inventory/export",
+    );
+
+    // Search and clear filters
+    await user.type(screen.getByPlaceholderText(/search by sku/i), "MILK");
+    await user.click(screen.getByRole("button", { name: /^search$/i }));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls[1]?.[0]).toContain("q=MILK");
+    });
+    await user.click(screen.getByRole("button", { name: /clear filters/i }));
+    await screen.findByText("Irish Apples");
+
+    // Adjust modal: STOCK_TAKE_COUNT reserved floor validation + 409 version conflict
+    const adjustButtons = screen.getAllByRole("button", { name: /^adjust$/i });
+    await user.click(adjustButtons[0]!);
+    const dialog = screen.getByRole("dialog", { name: /adjust stock & threshold/i });
+    await user.selectOptions(within(dialog).getByLabelText(/operation mode/i), "STOCK_TAKE_COUNT");
+    const countedInput = within(dialog).getByLabelText(/counted on-hand stock/i);
+    await user.clear(countedInput);
+    await user.type(countedInput, "0");
+    await user.click(within(dialog).getByRole("button", { name: /save adjustment/i }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      /cannot be below reserved quantity \(1\.000\)/i,
+    );
+
+    await user.clear(countedInput);
+    await user.type(countedInput, "10");
+    await user.click(within(dialog).getByRole("button", { name: /save adjustment/i }));
+    const conflictAlert = await within(dialog).findByRole("alert");
+    expect(conflictAlert).toHaveTextContent(/version 1 vs 2/i);
+    const adjustBody = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body));
+    expect(adjustBody.expected_version).toBe(1);
+    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+
+    // Movement history reason filter & reference display
+    const historyButtons = screen.getAllByRole("button", { name: /^history$/i });
+    await user.click(historyButtons[0]!);
+    const historyDialog = await screen.findByRole("dialog", { name: /stock movement ledger/i });
+    expect(await within(historyDialog).findByText("#bbbbbbbb")).toBeInTheDocument();
+    await user.selectOptions(within(historyDialog).getByLabelText(/filter by reason/i), "DAMAGE");
+    expect(await within(historyDialog).findByText(/no inventory movements recorded/i)).toBeInTheDocument();
+    await user.click(within(historyDialog).getByRole("button", { name: /done/i }));
+
+    // Bulk CSV: empty file client guard, contradictory RESTOCK error details, and valid batch summary
+    await user.click(screen.getByRole("button", { name: /bulk csv stock-take/i }));
+    const csvDialog = screen.getByRole("dialog", { name: /bulk csv stock-take import/i });
+    const fileInput = within(csvDialog).getByLabelText(/csv stock-take file/i);
+    await user.upload(fileInput, new File([""], "empty.csv", { type: "text/csv" }));
+    await user.click(within(csvDialog).getByRole("button", { name: /import csv/i }));
+    expect(within(csvDialog).getByRole("alert")).toHaveTextContent(/empty/i);
+
+    await user.upload(
+      fileInput,
+      new File(["sku,counted_qty,reason\nMILK-1L,2,RESTOCK\n"], "bad.csv", { type: "text/csv" }),
+    );
+    await user.click(within(csvDialog).getByRole("button", { name: /import csv/i }));
+    const csvAlert = await within(csvDialog).findByRole("alert");
+    expect(csvAlert).toHaveTextContent(/Row 2 · SKU MILK-1L .* reason RESTOCK/i);
+
+    await user.upload(
+      fileInput,
+      new File(["sku,counted_qty\nAPPLES-KG,12.500\nMILK-1L,4\n"], "ok.csv", { type: "text/csv" }),
+    );
+    await user.click(within(csvDialog).getByRole("button", { name: /import csv/i }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /2 SKUs processed, 1 adjusted, 1 skipped/i,
+    );
+    expect(await screen.findByText(/Last Batch #cccccccc · 1 adjusted · 1 skipped/i)).toBeInTheDocument();
   });
 });

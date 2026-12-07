@@ -176,6 +176,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/inventory/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export store inventory stock-take template CSV */
+        get: operations["export_inventory_csv_api_v1_admin_inventory_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/inventory/{product_id}/adjust": {
         parameters: {
             query?: never;
@@ -1326,6 +1343,8 @@ export interface components {
             items: components["schemas"]["InventoryItemResponse"][];
             /** Processed Count */
             processed_count: number;
+            /** Skipped Count */
+            skipped_count: number;
         };
         /**
          * CartItemAddRequest
@@ -2385,6 +2404,8 @@ export interface components {
             counted_qty?: number | string | null;
             /** Delta Qty */
             delta_qty?: number | string | null;
+            /** Expected Version */
+            expected_version?: number | null;
             /** Low Stock Threshold */
             low_stock_threshold?: number | string | null;
             /** Note */
@@ -4200,6 +4221,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BulkInventoryImportResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_inventory_csv_api_v1_admin_inventory_export_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                low_stock_only?: boolean;
+                out_of_stock_only?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                    "text/csv": unknown;
                 };
             };
             /** @description Validation Error */

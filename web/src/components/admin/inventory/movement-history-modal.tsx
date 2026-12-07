@@ -169,6 +169,9 @@ export function MovementHistoryModal({
                   Delta
                 </th>
                 <th scope="col" className="px-3.5 py-2.5">
+                  Reference
+                </th>
+                <th scope="col" className="px-3.5 py-2.5">
                   Note
                 </th>
               </tr>
@@ -176,13 +179,13 @@ export function MovementHistoryModal({
             <tbody className="divide-y divide-stone-200">
               {isLoading ? (
                 <tr>
-                  <td colSpan={4} className="px-3.5 py-6 text-center text-stone-500">
+                  <td colSpan={5} className="px-3.5 py-6 text-center text-stone-500">
                     Loading movement ledger...
                   </td>
                 </tr>
               ) : movements.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="px-3.5 py-6 text-center text-stone-500">
+                  <td colSpan={5} className="px-3.5 py-6 text-center text-stone-500">
                     No inventory movements recorded for this selection.
                   </td>
                 </tr>
@@ -209,6 +212,18 @@ export function MovementHistoryModal({
                         }
                       >
                         {formattedDelta}
+                      </td>
+                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-xs text-stone-600">
+                        {movement.reference_id ? (
+                          <span title={movement.reference_id}>
+                            #{movement.reference_id.slice(0, 8)}
+                          </span>
+                        ) : (
+                          <span>Manual</span>
+                        )}
+                        <span className="ml-1.5 font-sans text-stone-400">
+                          · {movement.actor_user_id ? "Staff" : "System"}
+                        </span>
                       </td>
                       <td className="px-3.5 py-2.5 text-stone-700">
                         {movement.note || <span className="text-stone-400">—</span>}
