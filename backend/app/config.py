@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     fcm_project_id: str = ""
     fcm_access_token: str = ""
     fcm_service_account_json: str = ""
+    media_storage_backend: Literal["local"] = "local"
+    media_local_root: str = ""
+    media_max_upload_bytes: int = 5 * 1024 * 1024
 
     @field_validator("database_url")
     @classmethod

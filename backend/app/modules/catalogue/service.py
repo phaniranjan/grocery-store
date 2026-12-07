@@ -1,3 +1,4 @@
+import contextlib
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -13,7 +14,12 @@ from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel
 from app.modules.audit.models import normalize_ip_for_inet as normalize_ip_for_inet
 from app.modules.audit.repository import AuditLogRepository, SqlAlchemyAuditLogRepository
-from app.modules.catalogue.models import CategoryModel, PricingUnit, ProductModel
+from app.modules.catalogue.models import (
+    CatalogueMediaAssetModel,
+    CategoryModel,
+    PricingUnit,
+    ProductModel,
+)
 from app.modules.catalogue.repository import CatalogueRepository, SqlAlchemyCatalogueRepository
 from app.modules.catalogue.schemas import (
     CategoryCreateRequest,
@@ -26,6 +32,13 @@ from app.modules.catalogue.schemas import (
     ProductResponse,
     ProductUpdateRequest,
     TaxCategorySummaryResponse,
+)
+from app.modules.catalogue.storage import (
+    LocalMediaStorageProvider,
+    MediaStorageProvider,
+    generate_product_image_storage_key,
+    validate_and_sniff_image,
+    validate_storage_key,
 )
 from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.models import TaxCategoryModel
@@ -103,20 +116,19 @@ class CatalogueService:
         ] = SqlAlchemyCatalogueRepository,
         audit_repo_factory: Callable[[Any], AuditLogRepository] = SqlAlchemyAuditLogRepository,
         clock: Callable[[], datetime] = _utc_now,
+        media_storage: MediaStorageProvider | None = None,
+        max_image_upload_bytes: int = 5 * 1024 * 1024,
     ) -> None:
         self._uow_factory = uow_factory
         self._catalogue_repo_factory = catalogue_repo_factory
         self._audit_repo_factory = audit_repo_factory
         self._clock = clock
+        self._media_storage: MediaStorageProvider = media_storage or LocalMediaStorageProvider()
+        self._max_image_upload_bytes = max_image_upload_bytes
 
-    async def list_category_tree(self) -> list[CategoryTreeNodeResponse]:
-        """Return active categories arranged as a nested 2-level tree."""
-        async with self._uow_factory() as uow:
-            repo = self._catalogue_repo_factory(uow.session)
-            categories = await repo.list_active_categories()
-            # Materialize DTOs before UoW exit closes/rolls back the session and expires ORM rows.
-            category_dtos = [CategoryResponse.model_validate(cat) for cat in categories]
-
+    def _build_category_tree(
+        self, category_dtos: list[CategoryResponse]
+    ) -> list[CategoryTreeNodeResponse]:
         roots: list[CategoryTreeNodeResponse] = []
         children_by_parent: dict[UUID, list[CategoryResponse]] = {}
         for category in category_dtos:
@@ -133,6 +145,25 @@ class CatalogueService:
         for root in roots:
             root.children = children_by_parent.get(root.id, [])
         return roots
+
+    async def list_category_tree(self) -> list[CategoryTreeNodeResponse]:
+        """Return active categories arranged as a nested 2-level tree."""
+        async with self._uow_factory() as uow:
+            repo = self._catalogue_repo_factory(uow.session)
+            categories = await repo.list_categories(include_inactive=False)
+            # Materialize DTOs before UoW exit closes/rolls back the session and expires ORM rows.
+            category_dtos = [CategoryResponse.model_validate(cat) for cat in categories]
+
+        return self._build_category_tree(category_dtos)
+
+    async def list_admin_category_tree(self) -> list[CategoryTreeNodeResponse]:
+        """Return all categories (active and inactive) arranged as a nested 2-level tree."""
+        async with self._uow_factory() as uow:
+            repo = self._catalogue_repo_factory(uow.session)
+            categories = await repo.list_categories(include_inactive=True)
+            category_dtos = [CategoryResponse.model_validate(cat) for cat in categories]
+
+        return self._build_category_tree(category_dtos)
 
     async def create_category(
         self,
@@ -503,6 +534,7 @@ class CatalogueService:
                 "name": product.name,
                 "slug": product.slug,
                 "category_id": str(product.category_id),
+                "image_url": product.image_url,
                 "is_active": product.is_active,
             }
 
@@ -576,6 +608,7 @@ class CatalogueService:
                         "name": product.name,
                         "slug": product.slug,
                         "category_id": str(product.category_id),
+                        "image_url": product.image_url,
                         "is_active": product.is_active,
                     },
                     ip_address=normalize_ip_for_inet(ip_address),
@@ -605,6 +638,36 @@ class CatalogueService:
 
     async def list_public_products(self, query: ProductListQuery) -> ProductListResponse:
         """Search and filter active storefront products."""
+        return await self._list_products(
+            query,
+            include_inactive=False,
+            is_active=True,
+            tax_category_id=None,
+        )
+
+    async def list_admin_products(
+        self,
+        query: ProductListQuery,
+        *,
+        is_active: bool | None = None,
+        tax_category_id: UUID | None = None,
+    ) -> ProductListResponse:
+        """Search and filter all admin products (including hidden/inactive SKUs)."""
+        return await self._list_products(
+            query,
+            include_inactive=True,
+            is_active=is_active,
+            tax_category_id=tax_category_id,
+        )
+
+    async def _list_products(
+        self,
+        query: ProductListQuery,
+        *,
+        include_inactive: bool,
+        is_active: bool | None,
+        tax_category_id: UUID | None,
+    ) -> ProductListResponse:
         async with self._uow_factory() as uow:
             repo = self._catalogue_repo_factory(uow.session)
 
@@ -622,6 +685,9 @@ class CatalogueService:
                 sort=query.sort,
                 limit=query.limit,
                 offset=query.offset,
+                include_inactive=include_inactive,
+                is_active=is_active,
+                tax_category_id=tax_category_id,
             )
 
             return ProductListResponse(
@@ -630,3 +696,193 @@ class CatalogueService:
                 limit=query.limit,
                 offset=query.offset,
             )
+
+    async def upload_product_image(
+        self,
+        product_id: UUID,
+        *,
+        content: bytes,
+        filename: str | None,
+        declared_content_type: str | None,
+        actor_user_id: UUID,
+        actor_role: UserRole,
+        ip_address: str | None,
+        request_id: str | None,
+    ) -> ProductResponse:
+        """Validate, store, and bind a product image while cleaning up any replaced asset."""
+        validated = validate_and_sniff_image(
+            content,
+            filename=filename,
+            declared_content_type=declared_content_type,
+            max_bytes=self._max_image_upload_bytes,
+        )
+        now = self._clock()
+        storage_key = generate_product_image_storage_key(product_id, validated.extension)
+        stored = await self._media_storage.put_bytes(
+            storage_key=storage_key,
+            data=validated.content,
+            content_type=validated.content_type,
+        )
+        old_storage_key: str | None = None
+
+        try:
+            async with self._uow_factory() as uow:
+                repo = self._catalogue_repo_factory(uow.session)
+                audit_repo = self._audit_repo_factory(uow.session)
+
+                detail = await repo.get_product_detail(
+                    product_id, include_inactive=True, for_update=True
+                )
+                if detail is None:
+                    raise NotFoundError("Product not found.", code="PRODUCT_NOT_FOUND")
+                product, tax_category, inventory = detail
+
+                old_asset: CatalogueMediaAssetModel | None = None
+                if product.image_media_id is not None:
+                    old_asset = await repo.get_media_asset_by_id(product.image_media_id)
+                    if old_asset is not None:
+                        old_storage_key = old_asset.storage_key
+
+                before_state: dict[str, Any] = {
+                    "image_url": product.image_url,
+                    "image_media_id": (
+                        str(product.image_media_id) if product.image_media_id else None
+                    ),
+                }
+
+                asset = CatalogueMediaAssetModel(
+                    id=uuid4(),
+                    product_id=product.id,
+                    storage_provider=stored.provider,
+                    storage_key=stored.storage_key,
+                    original_filename=validated.original_filename,
+                    content_type=stored.content_type,
+                    size_bytes=stored.size_bytes,
+                    sha256_checksum=stored.sha256_checksum,
+                    public_url=stored.public_url,
+                    uploaded_by_user_id=actor_user_id,
+                    created_at=now,
+                )
+                await repo.add_media_asset(asset)
+
+                product.image_media_id = asset.id
+                product.image_url = stored.public_url
+                product.updated_at = now
+
+                if old_asset is not None:
+                    await repo.delete_media_asset(old_asset)
+
+                await audit_repo.add_entry(
+                    AuditLogModel(
+                        id=uuid4(),
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role.value,
+                        action="PRODUCT_IMAGE_UPLOADED",
+                        entity_type="product",
+                        entity_id=product.id,
+                        before_state=before_state,
+                        after_state={
+                            "image_url": product.image_url,
+                            "image_media_id": str(asset.id),
+                            "storage_key": asset.storage_key,
+                            "content_type": asset.content_type,
+                            "size_bytes": asset.size_bytes,
+                        },
+                        ip_address=normalize_ip_for_inet(ip_address),
+                        request_id=request_id[:64] if request_id else None,
+                        created_at=now,
+                    )
+                )
+                await uow.commit()
+                response = _to_product_response(product, tax_category, inventory)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self._media_storage.delete_object(stored.storage_key)
+            raise
+
+        if old_storage_key is not None and old_storage_key != stored.storage_key:
+            with contextlib.suppress(Exception):
+                await self._media_storage.delete_object(old_storage_key)
+
+        return response
+
+    async def delete_product_image(
+        self,
+        product_id: UUID,
+        *,
+        actor_user_id: UUID,
+        actor_role: UserRole,
+        ip_address: str | None,
+        request_id: str | None,
+    ) -> ProductResponse:
+        """Detach a product image and remove any managed media metadata and binary."""
+        now = self._clock()
+        old_storage_key: str | None = None
+
+        async with self._uow_factory() as uow:
+            repo = self._catalogue_repo_factory(uow.session)
+            audit_repo = self._audit_repo_factory(uow.session)
+
+            detail = await repo.get_product_detail(
+                product_id, include_inactive=True, for_update=True
+            )
+            if detail is None:
+                raise NotFoundError("Product not found.", code="PRODUCT_NOT_FOUND")
+            product, tax_category, inventory = detail
+
+            old_asset: CatalogueMediaAssetModel | None = None
+            if product.image_media_id is not None:
+                old_asset = await repo.get_media_asset_by_id(product.image_media_id)
+                if old_asset is not None:
+                    old_storage_key = old_asset.storage_key
+
+            before_state: dict[str, Any] = {
+                "image_url": product.image_url,
+                "image_media_id": (str(product.image_media_id) if product.image_media_id else None),
+            }
+
+            product.image_media_id = None
+            product.image_url = None
+            product.updated_at = now
+
+            if old_asset is not None:
+                await repo.delete_media_asset(old_asset)
+
+            await audit_repo.add_entry(
+                AuditLogModel(
+                    id=uuid4(),
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role.value,
+                    action="PRODUCT_IMAGE_DELETED",
+                    entity_type="product",
+                    entity_id=product.id,
+                    before_state=before_state,
+                    after_state={"image_url": None, "image_media_id": None},
+                    ip_address=normalize_ip_for_inet(ip_address),
+                    request_id=request_id[:64] if request_id else None,
+                    created_at=now,
+                )
+            )
+            await uow.commit()
+            response = _to_product_response(product, tax_category, inventory)
+
+        if old_storage_key is not None:
+            with contextlib.suppress(Exception):
+                await self._media_storage.delete_object(old_storage_key)
+
+        return response
+
+    async def get_public_media(self, storage_key: str) -> tuple[bytes, str]:
+        """Load public product media bytes verified against Postgres metadata."""
+        safe_key = validate_storage_key(storage_key)
+        async with self._uow_factory() as uow:
+            repo = self._catalogue_repo_factory(uow.session)
+            asset = await repo.get_media_asset_by_storage_key(safe_key)
+            if asset is None:
+                raise NotFoundError("Media asset not found.", code="MEDIA_NOT_FOUND")
+            content_type = asset.content_type
+
+        retrieved = await self._media_storage.get_bytes(safe_key)
+        if retrieved is None:
+            raise NotFoundError("Media object not found.", code="MEDIA_NOT_FOUND")
+        return retrieved.content, content_type

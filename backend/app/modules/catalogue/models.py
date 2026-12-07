@@ -4,6 +4,7 @@ from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -125,6 +126,17 @@ class ProductModel(Base):
         ARRAY(Text), nullable=False, default=list, server_default=text("'{}'")
     )
     image_url: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    image_media_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(
+            "catalogue_media_assets.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_products_image_media_id_catalogue_media_assets",
+        ),
+        nullable=True,
+        default=None,
+    )
     is_age_restricted: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
@@ -135,5 +147,44 @@ class ProductModel(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class CatalogueMediaAssetModel(Base):
+    """Persistent media metadata and storage key pointing to binary storage provider objects."""
+
+    __tablename__ = "catalogue_media_assets"
+    __table_args__ = (
+        CheckConstraint("size_bytes > 0", name="ck_catalogue_media_assets_size_bytes"),
+        Index("ix_catalogue_media_assets_product_id", "product_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    product_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("products.id", ondelete="CASCADE"),
+        nullable=True,
+        default=None,
+    )
+    storage_provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
+    content_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sha256_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    public_url: Mapped[str] = mapped_column(Text, nullable=False)
+    uploaded_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        default=None,
+    )
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

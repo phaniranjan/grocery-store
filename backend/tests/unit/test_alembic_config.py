@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0007_local_sim_intents"]
+    assert heads == ["0008_catalogue_media_assets"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -55,4 +55,5 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "CREATE TABLE delivery_attempts" in sql_output
     assert "uq_reconciliation_runs_period_window" in sql_output
     assert "CREATE TABLE local_simulated_payment_intents" in sql_output
+    assert "CREATE TABLE catalogue_media_assets" in sql_output
     assert "CREATE TRIGGER trg_audit_logs_immutable" in sql_output

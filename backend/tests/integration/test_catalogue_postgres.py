@@ -39,8 +39,9 @@ async def migrated_db() -> AsyncIterator[Settings]:
 @pytest.mark.integration
 async def test_categories_and_catalogue_postgres_search_hierarchy_and_constraints(
     migrated_db: Settings,
+    tmp_path: Path,
 ) -> None:
-    app = create_app(migrated_db)
+    app = create_app(migrated_db.model_copy(update={"media_local_root": str(tmp_path)}))
 
     async with (
         app.router.lifespan_context(app),
@@ -218,12 +219,42 @@ async def test_categories_and_catalogue_postgres_search_hierarchy_and_constraint
         assert deact.status_code == 200
         assert (await client.get(f"/api/v1/products/{p2_id}")).status_code == 404
 
+        admin_hidden = await client.get(
+            "/api/v1/admin/products",
+            params={"is_active": "false"},
+            headers=headers,
+        )
+        assert admin_hidden.status_code == 200
+        assert admin_hidden.json()["total"] == 1
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        up_resp = await client.post(
+            f"/api/v1/admin/products/{p1_id}/image",
+            files={"file": ("butter.png", png_bytes, "image/png")},
+            headers=headers,
+        )
+        assert up_resp.status_code == 200
+        uploaded_url = up_resp.json()["image_url"]
+        assert uploaded_url.startswith(f"/api/media/products/{p1_id}/")
+        media_key = uploaded_url.removeprefix("/api/media/")
+        assert (await client.get(f"/api/v1/media/{media_key}")).status_code == 200
+
         async with engine.connect() as conn:
             inv_count = await conn.scalar(text("SELECT COUNT(*) FROM inventory_items"))
+            media_count = await conn.scalar(text("SELECT COUNT(*) FROM catalogue_media_assets"))
             audit_count = await conn.scalar(text("SELECT COUNT(*) FROM audit_logs"))
             assert inv_count == 2
-            assert audit_count is not None and audit_count >= 5
+            assert media_count == 1
+            assert audit_count is not None and audit_count >= 6
             _ = UserModel
+
+        del_img_resp = await client.delete(
+            f"/api/v1/admin/products/{p1_id}/image",
+            headers=headers,
+        )
+        assert del_img_resp.status_code == 200
+        assert del_img_resp.json()["image_url"] is None
+        assert (await client.get(f"/api/v1/media/{media_key}")).status_code == 404
 
 
 @pytest.mark.integration
