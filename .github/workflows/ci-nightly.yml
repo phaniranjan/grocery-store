@@ -1,0 +1,301 @@
+name: L4 Full Regression (Nightly & Main)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      milestone_label:
+        description: "Optional release or milestone label for audit summary"
+        required: false
+        default: "manual-full-regression"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  l4-backend:
+    name: L4 Full Backend Quality, Tests & Migrations
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: grocery_store_test
+          POSTGRES_USER: grocery_user
+          POSTGRES_PASSWORD: grocery_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U grocery_user -d grocery_store_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff lint
+        run: ruff check .
+
+      - name: Run Ruff format check
+        run: ruff format --check .
+
+      - name: Run Mypy static type check
+        run: mypy app tests alembic
+
+      - name: Run full Pytest suite (unit + api + integration)
+        env:
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
+        run: pytest --junitxml=junit-backend.xml
+
+      - name: Verify Alembic upgrade and downgrade cycle
+        env:
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
+        run: |
+          alembic upgrade head
+          alembic current
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Upload backend JUnit report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: l4-backend-junit
+          path: backend/junit-backend.xml
+          retention-days: 14
+
+  l4-web:
+    name: L4 Web Quality, OpenAPI Drift & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend package
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Regenerate OpenAPI TypeScript client & check drift
+        run: |
+          bash scripts/generate-clients.sh
+          git diff --exit-code web/src/lib/api/generated/schema.d.ts
+
+      - name: Run ESLint
+        working-directory: web
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        working-directory: web
+        run: npm run typecheck
+
+      - name: Run full Vitest unit & BFF suite
+        working-directory: web
+        run: npm test
+
+      - name: Run Next.js production build
+        working-directory: web
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+          NEXT_PUBLIC_APP_ENV: local
+        run: npm run build
+
+      - name: Upload built Next.js artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: l4-web-next-build
+          path: web/.next
+          include-hidden-files: true
+          retention-days: 1
+
+  l4-playwright-e2e:
+    name: L4 Full Playwright E2E
+    needs: [l4-web]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: grocery_store_e2e
+          POSTGRES_USER: grocery_user
+          POSTGRES_PASSWORD: grocery_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U grocery_user -d grocery_store_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend package
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            e2e/package-lock.json
+
+      - name: Install web runtime dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Download built web .next artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: l4-web-next-build
+          path: web/.next
+
+      - name: Verify downloaded Next.js build
+        run: test -f web/.next/BUILD_ID
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('e2e/package-lock.json') }}
+
+      - name: Install Playwright and typecheck E2E suite
+        working-directory: e2e
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        run: |
+          npm ci
+          npm run typecheck
+          if [ "$PLAYWRIGHT_CACHE_HIT" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+
+      - name: Run Playwright E2E shard (${{ matrix.shard }}/2)
+        working-directory: e2e
+        env:
+          CI: "true"
+          E2E_PYTHON: python
+          E2E_BASE_URL: http://localhost:3000
+          E2E_API_BASE_URL: http://127.0.0.1:8000
+          E2E_STRIPE_BASE_URL: http://localhost:3001
+          E2E_STRIPE_BACKEND_BASE_URL: http://127.0.0.1:8001
+          E2E_STRIPE_API_BASE_URL: http://127.0.0.1:8002
+          E2E_DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_e2e
+          WEB_SESSION_SECRET: e2e-test-web-session-secret-at-least-32-chars!
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: npx playwright test --shard="$SHARD_INDEX/2"
+
+      - name: Upload Playwright report and traces
+        if: failure() || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: l4-playwright-shard-${{ matrix.shard }}-of-2
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+          retention-days: 14
+
+  l4-report:
+    name: L4 Regression Summary & Alert
+    needs: [l4-backend, l4-web, l4-playwright-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BACKEND_RESULT: ${{ needs.l4-backend.result }}
+      WEB_RESULT: ${{ needs.l4-web.result }}
+      E2E_RESULT: ${{ needs.l4-playwright-e2e.result }}
+      REPO_NAME: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      EVENT_NAME: ${{ github.event_name }}
+      MILESTONE_LABEL: ${{ github.event.inputs.milestone_label || github.event_name }}
+    steps:
+      - name: Summarize full regression results
+        run: |
+          set -euo pipefail
+          run_url="https://github.com/$REPO_NAME/actions/runs/$RUN_ID"
+
+          {
+            printf '## L4 Full Regression Summary (`%s`)\n' "$MILESTONE_LABEL"
+            printf '| Suite | Result |\n'
+            printf '| --- | --- |\n'
+            printf '| L4 Backend (pytest + alembic) | `%s` |\n' "$BACKEND_RESULT"
+            printf '| L4 Web + OpenAPI Drift + Build | `%s` |\n' "$WEB_RESULT"
+            printf '| L4 Playwright E2E (2 Shards) | `%s` |\n' "$E2E_RESULT"
+            printf '\nRun link: %s\n' "$run_url"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$BACKEND_RESULT" != "success" ] || [ "$WEB_RESULT" != "success" ] || [ "$E2E_RESULT" != "success" ]; then
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              title="[Nightly CI] L4 Full Regression Failed"
+              body="Scheduled L4 regression failed on run $run_url. Results: backend=$BACKEND_RESULT, web=$WEB_RESULT, e2e=$E2E_RESULT."
+              existing=$(gh issue list --repo "$REPO_NAME" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+              if [ -n "$existing" ]; then
+                gh issue comment "$existing" --repo "$REPO_NAME" --body "$body"
+              else
+                gh issue create --repo "$REPO_NAME" --title "$title" --body "$body"
+              fi
+            fi
+            echo "L4 regression failed."
+            exit 1
+          fi

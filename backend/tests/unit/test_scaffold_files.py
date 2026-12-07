@@ -160,22 +160,49 @@ def test_docker_compose_multi_instance_port_configurability_and_script_isolation
 
 
 @pytest.mark.unit
-def test_backend_ci_workflow_runs_quality_gates_and_postgres_16() -> None:
-    ci_path = REPO_ROOT / ".github" / "workflows" / "backend-ci.yml"
-    assert ci_path.is_file()
+def test_ci_workflows_define_risk_based_pr_gates_and_nightly_postgres_16() -> None:
+    pr_path = REPO_ROOT / ".github" / "workflows" / "ci-pr.yml"
+    nightly_path = REPO_ROOT / ".github" / "workflows" / "ci-nightly.yml"
+    assert pr_path.is_file()
+    assert nightly_path.is_file()
 
-    workflow = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
-    job = workflow["jobs"]["quality-and-tests"]
-    postgres_service = job["services"]["postgres"]
-    step_runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
+    pr_workflow = yaml.safe_load(pr_path.read_text(encoding="utf-8"))
+    pr_jobs = pr_workflow["jobs"]
+    assert "ci-l1-gate" in pr_jobs
+    assert "ci-l2-gate" in pr_jobs
+    assert "ci-l3-gate" in pr_jobs
 
-    assert postgres_service["image"] == "postgres:16-alpine"
-    assert "ruff check ." in step_runs
-    assert "ruff format --check ." in step_runs
-    assert "mypy app tests alembic" in step_runs
-    assert "pytest" in step_runs
-    assert "alembic upgrade head" in step_runs
-    assert "alembic downgrade base" in step_runs
+    l1_backend_runs = "\n".join(str(s.get("run", "")) for s in pr_jobs["l1-backend"]["steps"])
+    assert "ruff check ." in l1_backend_runs
+    assert "ruff format --check ." in l1_backend_runs
+    assert "mypy app tests alembic" in l1_backend_runs
+    assert 'pytest -m "unit or api"' in l1_backend_runs
+
+    l2_job = pr_jobs["l2-postgres-integration"]
+    assert l2_job["services"]["postgres"]["image"] == "postgres:16-alpine"
+    l2_runs = "\n".join(str(s.get("run", "")) for s in l2_job["steps"])
+    assert '"pytest", "-m", "integration"' in l2_runs
+    assert "alembic upgrade head" in l2_runs
+    assert "alembic downgrade base" in l2_runs
+
+    nightly_workflow = yaml.safe_load(nightly_path.read_text(encoding="utf-8"))
+    nightly_jobs = nightly_workflow["jobs"]
+    assert nightly_jobs["l4-backend"]["services"]["postgres"]["image"] == "postgres:16-alpine"
+    l4_runs = "\n".join(str(s.get("run", "")) for s in nightly_jobs["l4-backend"]["steps"])
+    assert "pytest" in l4_runs
+    assert "alembic upgrade head" in l4_runs
+    assert "alembic downgrade base" in l4_runs
+    assert "l4-report" in nightly_jobs
+
+    # Enforce no inline `${{ ... }}` expressions inside any workflow shell `run:` script.
+    for wf_name, wf in (("ci-pr.yml", pr_workflow), ("ci-nightly.yml", nightly_workflow)):
+        for job_id, job_cfg in wf["jobs"].items():
+            for idx, step in enumerate(job_cfg.get("steps", [])):
+                run_src = str(step.get("run", ""))
+                assert "${{" not in run_src, (
+                    f"{wf_name} {job_id} step #{idx} must pass expressions via env:, "
+                    "not inline in run:"
+                )
 
 
 @pytest.mark.unit
