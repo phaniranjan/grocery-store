@@ -180,6 +180,17 @@ async def get_current_user(
     return await auth_service.get_authenticated_user(user_id)
 
 
+async def get_optional_current_user(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_SCHEME)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+) -> AuthenticatedUserResponse | None:
+    """Validate Bearer JWT when provided, or return None for anonymous requests."""
+    if credentials is None or not credentials.credentials.strip():
+        return None
+    return await get_current_user(request, credentials, auth_service)
+
+
 def require_roles(
     *allowed_roles: UserRole,
 ) -> Callable[[AuthenticatedUserResponse], AuthenticatedUserResponse]:

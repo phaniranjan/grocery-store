@@ -285,19 +285,22 @@ stateDiagram-v2
 
 ---
 
-### Module 15: Promotions and Discounts (`promotions`)
-- **Responsibilities**: Manage promotional discount codes, validate eligibility rules (date range, minimum spend, usage limits per user and globally), and calculate deterministic discount allocations across mixed-VAT baskets.
+### Module 15: Promotions and Discounts (`promotions`) — Enhanced in Increment 3G.8
+- **Responsibilities**: Manage promotional discount codes, validate eligibility rules (date range, minimum spend, usage limits per user and globally), expose active customer-discoverable offers, inspect promotion redemption ledgers, and calculate deterministic discount allocations across mixed-VAT baskets.
 - **Entities**:
-  - `Promotion` (`id`, `code`, `discount_type` [`PERCENTAGE`, `FIXED_AMOUNT`], `discount_value`, `min_order_eur`, `max_discount_eur`, `max_total_uses`, `max_uses_per_customer`, `current_uses`, `starts_at`, `ends_at`, `is_active`)
+  - `Promotion` (`id`, `code`, `discount_type` [`PERCENTAGE`, `FIXED_AMOUNT`], `discount_value`, `min_order_eur`, `max_discount_eur`, `max_total_uses`, `max_uses_per_customer`, `current_uses`, `starts_at`, `ends_at`, `is_active`; derived `lifecycle_status` [`LIVE`, `SCHEDULED`, `EXPIRED`, `EXHAUSTED`, `INACTIVE`])
   - `PromotionRedemption` (`id`, `promotion_id`, `customer_id`, `order_id`, `discount_applied_eur`, `created_at`)
 - **Relationships**: `Promotion` 1:N `PromotionRedemption`; `Promotion` 1:N `Order`.
-- **APIs**: `POST /promotions/validate`, `GET/POST/PATCH /admin/promotions`.
+- **APIs**: `GET /promotions/active`, `POST /promotions/validate`, `GET/POST /admin/promotions`, `GET/PATCH /admin/promotions/{promotion_id}`, `GET /admin/promotions/{promotion_id}/redemptions`.
 - **Business Rules**:
   - Promo codes are case-insensitive (normalized uppercase).
   - Discounts apply to eligible merchandise subtotal **only** — never to DRS deposits or delivery fees.
   - In mixed-VAT baskets, discount is apportioned proportionally across merchandise `order_items` using the largest-remainder method so `SUM(discount_allocated) == discount_amount` to the exact cent.
+  - Admin updates cannot reduce `max_total_uses` below `current_uses` (`INVALID_PROMOTION_LIMIT`), though `max_total_uses == current_uses` is valid to cap an active campaign at its current redemption count.
+  - `GET /promotions/active` lists only currently `LIVE` codes (`is_active`, within `[starts_at, ends_at)`, global uses remaining), optionally enriched with authenticated customer redemption counts without exposing global usage metrics.
+  - Admin promotion CRUD and redemption ledger access are restricted strictly to `STORE_MANAGER` and `ADMIN` (`PICKER_STAFF` receives `403`).
 - **Dependencies**: `customers`, `orders`.
-- **Testing Requirements**: Unit tests for percentage cap, minimum spend, expiry, per-customer redemption limit, and largest-remainder proportional VAT apportionment.
+- **Testing Requirements**: Unit, API, and PostgreSQL integration tests for percentage cap, minimum spend, expiry, per-customer and global redemption limits, `max_total_uses >= current_uses` update guard, largest-remainder proportional VAT apportionment, active promotion discovery, and redemption ledger pagination.
 
 ---
 

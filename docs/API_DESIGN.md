@@ -96,9 +96,13 @@
 | `POST` | `/api/v1/cart/merge` | `CUSTOMER` | Merge guest local cart items upon login |
 | `POST` | `/api/v1/cart/promo` | `CUSTOMER` | Apply & validate promo code on cart |
 | `DELETE` | `/api/v1/cart/promo` | `CUSTOMER` | Remove promo code from cart |
-| `GET` | `/api/v1/admin/promotions` | `STORE_MANAGER`+ | List promotions |
+| `GET` | `/api/v1/promotions/active` | Public / Optional `CUSTOMER` | List live active promotions (with per-customer remaining uses when signed in) |
+| `POST` | `/api/v1/promotions/validate` | `CUSTOMER` | Validate promo code and preview largest-remainder cart allocation |
+| `GET` | `/api/v1/admin/promotions` | `STORE_MANAGER`+ | List promotions (`is_active`, `status`, `code`, `limit`, `offset`) |
 | `POST` | `/api/v1/admin/promotions` | `STORE_MANAGER`+ | Create promo code |
-| `PATCH` | `/api/v1/admin/promotions/{promo_id}` | `STORE_MANAGER`+ | Enable/disable or update promo end date |
+| `GET` | `/api/v1/admin/promotions/{promotion_id}` | `STORE_MANAGER`+ | Inspect single promotion and cumulative discount totals |
+| `PATCH` | `/api/v1/admin/promotions/{promotion_id}` | `STORE_MANAGER`+ | Enable/disable or update promo rules (`max_total_uses >= current_uses`) |
+| `GET` | `/api/v1/admin/promotions/{promotion_id}/redemptions` | `STORE_MANAGER`+ | Paginated redemption ledger joined with order & customer summary |
 
 ### 3.7 Fulfilment Slots (`slots`)
 | Method | Path | Auth | Purpose |

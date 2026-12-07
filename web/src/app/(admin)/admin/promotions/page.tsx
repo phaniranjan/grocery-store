@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
-import { AdminPlaceholderWorkspace } from "@/components/admin/admin-placeholder-workspace";
 import { AdminPortalShell } from "@/components/admin/admin-portal-shell";
+import { AdminPromotionsWorkspace } from "@/components/admin/promotions/admin-promotions-workspace";
 import { renderAdminSessionGate } from "@/components/admin/admin-session-gate";
 import { MANAGER_ROLES } from "@/lib/auth/roles";
 import { getAdminSessionUser } from "@/lib/auth/server-session";
@@ -23,16 +23,7 @@ export default async function AdminPromotionsPage() {
 
   return (
     <AdminPortalShell user={session.user}>
-      <AdminPlaceholderWorkspace
-        title="Promotions & Vouchers"
-        subtitle="Configure promotional campaigns, multi-buy offers, and discount codes."
-        requiredRolesLabel="Store Manager, System Admin"
-        plannedCapabilities={[
-          "Create percentage, fixed-amount, and multi-buy promotional rules",
-          "Manage active campaign schedules and redemption limits",
-          "Review voucher usage alongside checkout pricing",
-        ]}
-      />
+      <AdminPromotionsWorkspace user={session.user} />
     </AdminPortalShell>
   );
 }

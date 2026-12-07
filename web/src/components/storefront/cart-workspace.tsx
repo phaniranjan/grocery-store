@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatMilliQty, parseMilliQty } from "@/lib/cart/guest-cart";
 import type { CartItemResponse, SubstitutionPreference } from "@/lib/cart/types";
+import type { ActivePromotionSummaryResponse } from "@/lib/promotions/types";
 
 function CartItemRow({
   item,
@@ -280,6 +281,30 @@ export function CartWorkspace() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [promoCodeInput, setPromoCodeInput] = useState("");
   const [promoFeedbackError, setPromoFeedbackError] = useState<string | null>(null);
+  const [activePromos, setActivePromos] = useState<ActivePromotionSummaryResponse[]>([]);
+
+  const authStatusForPromos = cartCtx?.authStatus;
+  useEffect(() => {
+    let cancelled = false;
+    async function loadActiveOffers() {
+      try {
+        const resp = await fetch("/api/promotions/active", { credentials: "same-origin" });
+        if (!resp || !resp.ok) {
+          return;
+        }
+        const data = (await resp.json()) as { items?: ActivePromotionSummaryResponse[] };
+        if (!cancelled && Array.isArray(data?.items)) {
+          setActivePromos(data.items);
+        }
+      } catch {
+        // Best-effort offer discovery should not block cart rendering
+      }
+    }
+    void loadActiveOffers();
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatusForPromos]);
 
   if (!cartCtx || (cartCtx.isLoading && !cartCtx.cart)) {
     return (
@@ -326,6 +351,14 @@ export function CartWorkspace() {
       return;
     }
     setPromoCodeInput("");
+  }
+
+  async function handleApplyOfferCode(code: string) {
+    setPromoFeedbackError(null);
+    const result = await applyPromo(code);
+    if (!result.ok) {
+      setPromoFeedbackError(result.error ?? "Unable to apply promo code.");
+    }
   }
 
   async function handlePromoRemove() {
@@ -628,6 +661,64 @@ export function CartWorkspace() {
                     Sign in to apply a promo code and proceed to checkout.
                   </p>
                 )}
+
+                {activePromos.length > 0 ? (
+                  <div className="space-y-2 border-t border-stone-100 pt-2.5">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-stone-600">
+                      Available Offers
+                    </p>
+                    <ul className="space-y-2">
+                      {activePromos.map((offer) => {
+                        const offerSummary =
+                          offer.discount_type === "PERCENTAGE"
+                            ? `${Number(offer.discount_value)}% off${
+                                offer.max_discount_eur
+                                  ? ` (max €${Number(offer.max_discount_eur).toFixed(2)})`
+                                  : ""
+                              }`
+                            : `€${Number(offer.discount_value).toFixed(2)} off`;
+                        const alreadyApplied = cart.promo_code === offer.code;
+                        return (
+                          <li
+                            key={offer.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-stone-200 bg-stone-50/70 px-3 py-2 text-xs"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-bold text-stone-900">
+                                  {offer.code}
+                                </span>
+                                <span className="font-medium text-stone-700">{offerSummary}</span>
+                              </div>
+                              <p className="text-[11px] text-stone-500">
+                                Min {formatEur(offer.min_order_eur)}
+                                {offer.remaining_uses_for_customer !== null &&
+                                offer.remaining_uses_for_customer !== undefined
+                                  ? ` · ${offer.remaining_uses_for_customer} left`
+                                  : ""}
+                              </p>
+                            </div>
+                            {isAuthenticated ? (
+                              offer.eligible_for_customer ? (
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  disabled={isMutating || alreadyApplied}
+                                  onClick={() => void handleApplyOfferCode(offer.code)}
+                                  className="min-h-8 px-2.5 py-1 text-xs"
+                                >
+                                  {alreadyApplied ? "In Cart" : `Use ${offer.code}`}
+                                </Button>
+                              ) : (
+                                <Badge tone="neutral">Limit reached</Badge>
+                              )
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : null}
               </div>
 
               {cart.has_warnings ? (

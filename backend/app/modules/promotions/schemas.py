@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.money import quantize_eur, to_decimal
 from app.modules.promotions.calculator import ZERO_EUR, normalize_promo_code
-from app.modules.promotions.models import DiscountType
+from app.modules.promotions.models import DiscountType, PromotionLifecycleStatus
 
 _PROMO_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,39}$")
 
@@ -195,12 +195,70 @@ class PromotionResponse(BaseModel):
     starts_at: datetime
     ends_at: datetime
     is_active: bool
+    lifecycle_status: PromotionLifecycleStatus
 
 
 class AdminPromotionListResponse(BaseModel):
     """List envelope for admin promotion management."""
 
     items: list[PromotionResponse]
+    total: int
+    limit: int = 50
+    offset: int = 0
+
+
+class AdminPromotionDetailResponse(BaseModel):
+    """Single promotion summary including aggregate redemption metrics."""
+
+    promotion: PromotionResponse
+    redemption_count: int
+    total_discount_granted_eur: Decimal
+
+
+class AdminPromotionRedemptionItemResponse(BaseModel):
+    """One recorded promotion redemption linked to an order and customer."""
+
+    id: UUID
+    promotion_id: UUID
+    order_id: UUID
+    order_number: str
+    order_status: str
+    customer_id: UUID
+    customer_email: str
+    discount_applied_eur: Decimal
+    created_at: datetime
+
+
+class AdminPromotionRedemptionListResponse(BaseModel):
+    """Paginated redemption ledger for a single promotion."""
+
+    items: list[AdminPromotionRedemptionItemResponse]
+    total: int
+    limit: int
+    offset: int
+    total_discount_granted_eur: Decimal
+
+
+class ActivePromotionSummaryResponse(BaseModel):
+    """Customer-safe active promotion offer summary."""
+
+    id: UUID
+    code: str
+    discount_type: DiscountType
+    discount_value: Decimal
+    min_order_eur: Decimal
+    max_discount_eur: Decimal | None
+    ends_at: datetime
+    max_uses_per_customer: int
+    customer_redemptions_used: int | None = None
+    remaining_uses_for_customer: int | None = None
+    eligible_for_customer: bool = True
+
+
+class ActivePromotionsListResponse(BaseModel):
+    """List of currently live promotions discoverable by customers."""
+
+    items: list[ActivePromotionSummaryResponse]
     total: int
 
 

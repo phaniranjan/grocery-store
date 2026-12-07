@@ -112,9 +112,9 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     id: "promotions",
     label: "Promotions",
     href: "/admin/promotions",
-    description: "Multi-buy deals, vouchers, and promotional campaigns",
+    description: "Promotional campaigns, discount rules, vouchers, and redemption ledgers",
     allowedRoles: MANAGER_ROLES,
-    implemented: false,
+    implemented: true,
   },
   {
     id: "refunds",

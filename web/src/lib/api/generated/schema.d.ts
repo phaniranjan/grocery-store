@@ -441,7 +441,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Inspect single promotion and aggregate redemption summary */
+        get: operations["get_promotion_detail_api_v1_admin_promotions__promotion_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -449,6 +450,23 @@ export interface paths {
         head?: never;
         /** Update an existing promotional discount code */
         patch: operations["update_promotion_api_v1_admin_promotions__promotion_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/promotions/{promotion_id}/redemptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List paginated promotion redemptions for store administrators */
+        get: operations["list_promotion_redemptions_api_v1_admin_promotions__promotion_id__redemptions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/purchase-orders": {
@@ -1589,6 +1607,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/promotions/active": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List live active promotions visible to shoppers */
+        get: operations["list_active_promotions_api_v1_promotions_active_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/promotions/validate": {
         parameters: {
             query?: never;
@@ -1736,6 +1771,52 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * ActivePromotionSummaryResponse
+         * @description Customer-safe active promotion offer summary.
+         */
+        ActivePromotionSummaryResponse: {
+            /** Code */
+            code: string;
+            /** Customer Redemptions Used */
+            customer_redemptions_used?: number | null;
+            discount_type: components["schemas"]["DiscountType"];
+            /** Discount Value */
+            discount_value: string;
+            /**
+             * Eligible For Customer
+             * @default true
+             */
+            eligible_for_customer: boolean;
+            /**
+             * Ends At
+             * Format: date-time
+             */
+            ends_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Max Discount Eur */
+            max_discount_eur: string | null;
+            /** Max Uses Per Customer */
+            max_uses_per_customer: number;
+            /** Min Order Eur */
+            min_order_eur: string;
+            /** Remaining Uses For Customer */
+            remaining_uses_for_customer?: number | null;
+        };
+        /**
+         * ActivePromotionsListResponse
+         * @description List of currently live promotions discoverable by customers.
+         */
+        ActivePromotionsListResponse: {
+            /** Items */
+            items: components["schemas"]["ActivePromotionSummaryResponse"][];
+            /** Total */
+            total: number;
+        };
+        /**
          * AdminManualRefundRequest
          * @description Request payload for issuing a manual full or partial Stripe refund.
          */
@@ -1800,14 +1881,90 @@ export interface components {
             to_status: components["schemas"]["OrderStatus"];
         };
         /**
+         * AdminPromotionDetailResponse
+         * @description Single promotion summary including aggregate redemption metrics.
+         */
+        AdminPromotionDetailResponse: {
+            promotion: components["schemas"]["PromotionResponse"];
+            /** Redemption Count */
+            redemption_count: number;
+            /** Total Discount Granted Eur */
+            total_discount_granted_eur: string;
+        };
+        /**
          * AdminPromotionListResponse
          * @description List envelope for admin promotion management.
          */
         AdminPromotionListResponse: {
             /** Items */
             items: components["schemas"]["PromotionResponse"][];
+            /**
+             * Limit
+             * @default 50
+             */
+            limit: number;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number;
             /** Total */
             total: number;
+        };
+        /**
+         * AdminPromotionRedemptionItemResponse
+         * @description One recorded promotion redemption linked to an order and customer.
+         */
+        AdminPromotionRedemptionItemResponse: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Customer Email */
+            customer_email: string;
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Discount Applied Eur */
+            discount_applied_eur: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number: string;
+            /** Order Status */
+            order_status: string;
+            /**
+             * Promotion Id
+             * Format: uuid
+             */
+            promotion_id: string;
+        };
+        /**
+         * AdminPromotionRedemptionListResponse
+         * @description Paginated redemption ledger for a single promotion.
+         */
+        AdminPromotionRedemptionListResponse: {
+            /** Items */
+            items: components["schemas"]["AdminPromotionRedemptionItemResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+            /** Total Discount Granted Eur */
+            total_discount_granted_eur: string;
         };
         /**
          * AdminRefundLedgerItemResponse
@@ -4252,6 +4409,12 @@ export interface components {
             starts_at: string;
         };
         /**
+         * PromotionLifecycleStatus
+         * @description Computed operational lifecycle state for a promotional code.
+         * @enum {string}
+         */
+        PromotionLifecycleStatus: "LIVE" | "SCHEDULED" | "EXPIRED" | "EXHAUSTED" | "INACTIVE";
+        /**
          * PromotionResponse
          * @description Promotion configuration representation returned to store admins.
          */
@@ -4275,6 +4438,7 @@ export interface components {
             id: string;
             /** Is Active */
             is_active: boolean;
+            lifecycle_status: components["schemas"]["PromotionLifecycleStatus"];
             /** Max Discount Eur */
             max_discount_eur: string | null;
             /** Max Total Uses */
@@ -6774,7 +6938,10 @@ export interface operations {
         parameters: {
             query?: {
                 is_active?: boolean | null;
+                status?: components["schemas"]["PromotionLifecycleStatus"] | null;
                 code?: string | null;
+                limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -6835,6 +7002,37 @@ export interface operations {
             };
         };
     };
+    get_promotion_detail_api_v1_admin_promotions__promotion_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                promotion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPromotionDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_promotion_api_v1_admin_promotions__promotion_id__patch: {
         parameters: {
             query?: never;
@@ -6857,6 +7055,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PromotionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_promotion_redemptions_api_v1_admin_promotions__promotion_id__redemptions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                promotion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPromotionRedemptionListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -9470,6 +9702,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_active_promotions_api_v1_promotions_active_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivePromotionsListResponse"];
                 };
             };
         };

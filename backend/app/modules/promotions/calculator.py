@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from app.core.exceptions import ValidationDomainError
 from app.core.money import allocate_proportional_discount, quantize_eur, to_decimal
-from app.modules.promotions.models import DiscountType, PromotionModel
+from app.modules.promotions.models import DiscountType, PromotionLifecycleStatus, PromotionModel
 
 ZERO_EUR = Decimal("0.00")
 HUNDRED = Decimal("100")
@@ -46,6 +46,24 @@ class PromotionEligibilityEvaluation:
 def normalize_promo_code(code: str) -> str:
     """Normalize a promotional code consistently for case-insensitive matching."""
     return code.strip().upper()
+
+
+def compute_promotion_lifecycle_status(
+    promo: PromotionModel,
+    *,
+    now: datetime,
+) -> PromotionLifecycleStatus:
+    """Derive a promotion's operational status from active flag, caps, and schedule window."""
+    if not promo.is_active:
+        return PromotionLifecycleStatus.INACTIVE
+    if promo.max_total_uses is not None and promo.current_uses >= promo.max_total_uses:
+        return PromotionLifecycleStatus.EXHAUSTED
+    now_utc = _ensure_utc(now)
+    if now_utc < _ensure_utc(promo.starts_at):
+        return PromotionLifecycleStatus.SCHEDULED
+    if now_utc >= _ensure_utc(promo.ends_at):
+        return PromotionLifecycleStatus.EXPIRED
+    return PromotionLifecycleStatus.LIVE
 
 
 def calculate_promotion_discount(

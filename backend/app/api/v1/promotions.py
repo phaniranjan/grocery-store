@@ -4,11 +4,19 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, status
 
 from app.api.v1.catalogue import _extract_request_context
-from app.modules.auth.dependencies import get_current_user, require_store_manager
+from app.modules.auth.dependencies import (
+    get_current_user,
+    get_optional_current_user,
+    require_store_manager,
+)
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.promotions.dependencies import get_promotion_service
+from app.modules.promotions.models import PromotionLifecycleStatus
 from app.modules.promotions.schemas import (
+    ActivePromotionsListResponse,
+    AdminPromotionDetailResponse,
     AdminPromotionListResponse,
+    AdminPromotionRedemptionListResponse,
     PromotionCreateRequest,
     PromotionResponse,
     PromotionUpdateRequest,
@@ -31,9 +39,50 @@ async def list_promotions(
     _: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
     promotion_service: Annotated[PromotionService, Depends(get_promotion_service)],
     is_active: Annotated[bool | None, Query()] = None,
+    lifecycle_status: Annotated[PromotionLifecycleStatus | None, Query(alias="status")] = None,
     code: Annotated[str | None, Query(max_length=40)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AdminPromotionListResponse:
-    return await promotion_service.list_promotions(is_active=is_active, code_query=code)
+    return await promotion_service.list_promotions(
+        is_active=is_active,
+        lifecycle_status=lifecycle_status,
+        code_query=code,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@admin_router.get(
+    "/{promotion_id}",
+    response_model=AdminPromotionDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Inspect single promotion and aggregate redemption summary",
+)
+async def get_promotion_detail(
+    promotion_id: UUID,
+    _: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    promotion_service: Annotated[PromotionService, Depends(get_promotion_service)],
+) -> AdminPromotionDetailResponse:
+    return await promotion_service.get_admin_promotion_detail(promotion_id)
+
+
+@admin_router.get(
+    "/{promotion_id}/redemptions",
+    response_model=AdminPromotionRedemptionListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List paginated promotion redemptions for store administrators",
+)
+async def list_promotion_redemptions(
+    promotion_id: UUID,
+    _: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    promotion_service: Annotated[PromotionService, Depends(get_promotion_service)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AdminPromotionRedemptionListResponse:
+    return await promotion_service.list_admin_promotion_redemptions(
+        promotion_id, limit=limit, offset=offset
+    )
 
 
 @admin_router.post(
@@ -79,6 +128,21 @@ async def update_promotion(
         actor_role=current_user.role,
         ip_address=ip_address,
         request_id=request_id,
+    )
+
+
+@router.get(
+    "/active",
+    response_model=ActivePromotionsListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List live active promotions visible to shoppers",
+)
+async def list_active_promotions(
+    current_user: Annotated[AuthenticatedUserResponse | None, Depends(get_optional_current_user)],
+    promotion_service: Annotated[PromotionService, Depends(get_promotion_service)],
+) -> ActivePromotionsListResponse:
+    return await promotion_service.list_active_promotions_for_customer(
+        user_id=current_user.id if current_user is not None else None
     )
 
 

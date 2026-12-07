@@ -29,6 +29,16 @@ class DiscountType(StrEnum):
     FIXED_AMOUNT = "FIXED_AMOUNT"
 
 
+class PromotionLifecycleStatus(StrEnum):
+    """Computed operational lifecycle state for a promotional code."""
+
+    LIVE = "LIVE"
+    SCHEDULED = "SCHEDULED"
+    EXPIRED = "EXPIRED"
+    EXHAUSTED = "EXHAUSTED"
+    INACTIVE = "INACTIVE"
+
+
 class PromotionModel(Base):
     """Promotional discount code configuration mapped to the promotions table."""
 
