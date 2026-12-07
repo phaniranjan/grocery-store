@@ -120,9 +120,9 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     id: "reports",
     label: "Reports",
     href: "/admin/reports",
-    description: "Sales, VAT, DRS, and operational performance reports",
+    description: "Low-stock replenishment, daily sales, Irish VAT/DRS summaries, and reconciliation",
     allowedRoles: MANAGER_ROLES,
-    implemented: false,
+    implemented: true,
   },
   {
     id: "staff",

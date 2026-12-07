@@ -434,6 +434,40 @@ export interface paths {
         patch: operations["update_promotion_api_v1_admin_promotions__promotion_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/reports/daily-sales": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Daily settled order counts, gross sales, discounts, VAT, DRS, and refunds */
+        get: operations["get_daily_sales_report_api_v1_admin_reports_daily_sales_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/reports/low-stock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List products at or below low_stock_threshold (STORE_MANAGER+) */
+        get: operations["get_low_stock_report_api_v1_admin_reports_low_stock_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/reports/reconciliation": {
         parameters: {
             query?: never;
@@ -443,6 +477,23 @@ export interface paths {
         };
         /** List daily Stripe vs. ledger reconciliation runs and mismatches (STORE_MANAGER+) */
         get: operations["list_reconciliation_runs_api_v1_admin_reports_reconciliation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/reports/vat-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Irish VAT and DRS summary report (format=json|csv, STORE_MANAGER+) */
+        get: operations["get_vat_summary_report_api_v1_admin_reports_vat_summary_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2127,6 +2178,91 @@ export interface components {
             user_id: string;
         };
         /**
+         * DailySalesReportResponse
+         * @description Daily sales & refund performance summary for store managers.
+         */
+        DailySalesReportResponse: {
+            /**
+             * Date From
+             * Format: date
+             */
+            date_from: string;
+            /**
+             * Date To
+             * Format: date
+             */
+            date_to: string;
+            /** Rows */
+            rows: components["schemas"]["DailySalesRow"][];
+            /**
+             * Timezone
+             * @default UTC
+             */
+            timezone: string;
+            totals: components["schemas"]["DailySalesTotals"];
+        };
+        /**
+         * DailySalesRow
+         * @description Single UTC calendar day sales, discounts, VAT, DRS, and refunds aggregate.
+         */
+        DailySalesRow: {
+            /** Cancelled Order Count */
+            cancelled_order_count: number;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Delivery Fee Total */
+            delivery_fee_total: string;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Discount Total */
+            discount_total: string;
+            /** Gross Sales Incl Vat */
+            gross_sales_incl_vat: string;
+            /** Merchandise Gross Incl Vat */
+            merchandise_gross_incl_vat: string;
+            /** Net Sales Incl Vat */
+            net_sales_incl_vat: string;
+            /** Order Count */
+            order_count: number;
+            /** Refund Count */
+            refund_count: number;
+            /** Refunded Total */
+            refunded_total: string;
+            /** Vat Total */
+            vat_total: string;
+        };
+        /**
+         * DailySalesTotals
+         * @description Period totals across the selected daily-sales date window.
+         */
+        DailySalesTotals: {
+            /** Cancelled Order Count */
+            cancelled_order_count: number;
+            /** Delivery Fee Total */
+            delivery_fee_total: string;
+            /** Deposit Total */
+            deposit_total: string;
+            /** Discount Total */
+            discount_total: string;
+            /** Gross Sales Incl Vat */
+            gross_sales_incl_vat: string;
+            /** Merchandise Gross Incl Vat */
+            merchandise_gross_incl_vat: string;
+            /** Net Sales Incl Vat */
+            net_sales_incl_vat: string;
+            /** Order Count */
+            order_count: number;
+            /** Refund Count */
+            refund_count: number;
+            /** Refunded Total */
+            refunded_total: string;
+            /** Vat Total */
+            vat_total: string;
+        };
+        /**
          * DeliveryAttemptOutcome
          * @description Per-dispatch delivery attempt statuses mapped to delivery_attempts.outcome.
          * @enum {string}
@@ -2557,6 +2693,81 @@ export interface components {
         LogoutRequest: {
             /** Refresh Token */
             refresh_token?: string | null;
+        };
+        /**
+         * LowStockReportItem
+         * @description Single SKU at or below its configured low_stock_threshold.
+         */
+        LowStockReportItem: {
+            /** Available Qty */
+            available_qty: string;
+            /** Barcode */
+            barcode: string | null;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /** Category Name */
+            category_name: string;
+            /** In Stock */
+            in_stock: boolean;
+            /** Is Active */
+            is_active: boolean;
+            /** Low Stock Threshold */
+            low_stock_threshold: string;
+            /** On Hand Qty */
+            on_hand_qty: string;
+            pricing_unit: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name */
+            product_name: string;
+            /** Reserved Qty */
+            reserved_qty: string;
+            /** Shortfall Qty */
+            shortfall_qty: string;
+            /** Sku */
+            sku: string;
+            /** Unit Display Label */
+            unit_display_label: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * LowStockReportResponse
+         * @description Paginated low-stock replenishment report.
+         */
+        LowStockReportResponse: {
+            /** Items */
+            items: components["schemas"]["LowStockReportItem"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            summary: components["schemas"]["LowStockSummary"];
+            /** Total */
+            total: number;
+        };
+        /**
+         * LowStockSummary
+         * @description Store-wide low-stock and out-of-stock replenishment counts.
+         */
+        LowStockSummary: {
+            /** Active Low Stock Count */
+            active_low_stock_count: number;
+            /** Inactive Low Stock Count */
+            inactive_low_stock_count: number;
+            /** Out Of Stock Count */
+            out_of_stock_count: number;
+            /** Total Low Stock */
+            total_low_stock: number;
         };
         /**
          * OrderDetailResponse
@@ -3472,6 +3683,12 @@ export interface components {
             phone: string;
         };
         /**
+         * ReportOutputFormat
+         * @description Supported response output formats for downloadable reports.
+         * @enum {string}
+         */
+        ReportOutputFormat: "json" | "csv";
+        /**
          * SlotCreateRequest
          * @description Admin request payload to create an ad-hoc delivery or collection slot.
          */
@@ -3824,11 +4041,83 @@ export interface components {
             type: string;
         };
         /**
+         * VatBucketReportRow
+         * @description Irish VAT or DRS summary line aggregated across settled orders.
+         */
+        VatBucketReportRow: {
+            /** Bucket Code */
+            bucket_code: string;
+            /** Bucket Label */
+            bucket_label: string;
+            /** Gross Incl Vat */
+            gross_incl_vat: string;
+            /** Line Count */
+            line_count: number;
+            /** Net Excl Vat */
+            net_excl_vat: string;
+            /** Order Count */
+            order_count: number;
+            /** Vat Amount */
+            vat_amount: string;
+            /** Vat Rate */
+            vat_rate: string | null;
+        };
+        /**
          * VatRoundingMode
          * @description Configurable VAT extraction rounding strategy.
          * @enum {string}
          */
         VatRoundingMode: "LINE_LEVEL" | "BUCKET_LEVEL";
+        /**
+         * VatSummaryReportResponse
+         * @description Irish VAT and Re-turn DRS breakdown report for a UTC date window.
+         */
+        VatSummaryReportResponse: {
+            /** Buckets */
+            buckets: components["schemas"]["VatBucketReportRow"][];
+            /**
+             * Date From
+             * Format: date
+             */
+            date_from: string;
+            /**
+             * Date To
+             * Format: date
+             */
+            date_to: string;
+            /**
+             * Timezone
+             * @default UTC
+             */
+            timezone: string;
+            totals: components["schemas"]["VatSummaryTotals"];
+        };
+        /**
+         * VatSummaryTotals
+         * @description Period totals reconciling order items, delivery fee VAT, DRS, and refunds.
+         */
+        VatSummaryTotals: {
+            /** Cancelled Settled Order Count */
+            cancelled_settled_order_count: number;
+            /** Delivery Fee Incl Vat */
+            delivery_fee_incl_vat: string;
+            /** Drs Deposit Total */
+            drs_deposit_total: string;
+            /** Gross Orders Total */
+            gross_orders_total: string;
+            /** Merchandise Net Incl Vat */
+            merchandise_net_incl_vat: string;
+            /** Net Excl Vat Total */
+            net_excl_vat_total: string;
+            /** Net Settled After Refunds */
+            net_settled_after_refunds: string;
+            /** Refunded Total */
+            refunded_total: string;
+            /** Settled Order Count */
+            settled_order_count: number;
+            /** Vat Total */
+            vat_total: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -4855,6 +5144,75 @@ export interface operations {
             };
         };
     };
+    get_daily_sales_report_api_v1_admin_reports_daily_sales_get: {
+        parameters: {
+            query?: {
+                from?: string | null;
+                to?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DailySalesReportResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_low_stock_report_api_v1_admin_reports_low_stock_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                out_of_stock_only?: boolean;
+                include_inactive?: boolean;
+                limit?: number;
+                offset?: number;
+                format?: components["schemas"]["ReportOutputFormat"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LowStockReportResponse"];
+                    "text/csv": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_reconciliation_runs_api_v1_admin_reports_reconciliation_get: {
         parameters: {
             query?: {
@@ -4875,6 +5233,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReconciliationRunListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_vat_summary_report_api_v1_admin_reports_vat_summary_get: {
+        parameters: {
+            query?: {
+                from?: string | null;
+                to?: string | null;
+                format?: components["schemas"]["ReportOutputFormat"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VatSummaryReportResponse"];
+                    "text/csv": unknown;
                 };
             };
             /** @description Validation Error */
