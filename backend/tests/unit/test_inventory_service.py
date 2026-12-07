@@ -8,6 +8,7 @@ from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainEr
 from app.core.security import UserRole
 from app.modules.audit.models import AuditLogModel
 from app.modules.catalogue.models import PricingUnit, ProductModel
+from app.modules.inventory import service as inventory_service_module
 from app.modules.inventory.models import (
     InventoryItemModel,
     InventoryMovementModel,
@@ -570,6 +571,34 @@ async def test_inventory_search_filters_version_conflict_threshold_and_export() 
         "sku,counted_qty,low_stock_threshold,reason,note",
         "APPLES-KG,5.500,3.500,STOCK_TAKE,",
     ]
+
+
+@pytest.mark.unit
+async def test_export_inventory_csv_rejects_when_matching_total_exceeds_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 3, 18, 0, tzinfo=UTC)
+    state = _MemoryState(now=now)
+    for idx in range(3):
+        _seed_product(
+            state,
+            sku=f"SKU-{idx}",
+            name=f"Item {idx}",
+            pricing_unit=PricingUnit.UNIT,
+            on_hand=Decimal("5.000"),
+            reserved=Decimal("0.000"),
+        )
+    service = _build_service(state)
+    monkeypatch.setattr(inventory_service_module, "_MAX_EXPORT_ROWS", 2)
+
+    with pytest.raises(ValidationDomainError, match="Apply a search term or stock filter") as exc:
+        await service.export_inventory_csv()
+
+    assert exc.value.code == "INVENTORY_EXPORT_TOO_LARGE"
+    assert exc.value.details == [{"total": 3, "max_rows": 2}]
+
+    filtered = await service.export_inventory_csv(q="SKU-0")
+    assert len(filtered.splitlines()) == 2
 
 
 @pytest.mark.unit

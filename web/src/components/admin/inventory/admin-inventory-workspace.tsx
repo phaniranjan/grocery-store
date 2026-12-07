@@ -7,6 +7,7 @@ import { AdminPortalHeader } from "@/components/admin/admin-session-gate";
 import { AdjustStockModal } from "@/components/admin/inventory/adjust-stock-modal";
 import { BulkCsvImportModal } from "@/components/admin/inventory/bulk-csv-import-modal";
 import {
+  downloadInventoryCsvExport,
   InventoryStatusBadge,
   parseBffError,
 } from "@/components/admin/inventory/inventory-helpers";
@@ -51,6 +52,7 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
   const [adjustingItem, setAdjustingItem] = useState<InventoryItem | null>(null);
   const [historyItem, setHistoryItem] = useState<InventoryItem | null>(null);
   const [isBulkOpen, setIsBulkOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
 
   const handleSessionExpired = useCallback(() => {
     routerRef.current.replace("/admin/login?reason=session_expired");
@@ -151,6 +153,27 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
   }
   const exportQuery = exportParams.toString();
   const exportHref = `/api/admin/inventory/export${exportQuery ? `?${exportQuery}` : ""}`;
+
+  async function handleExportCsv() {
+    setLoadError(null);
+    setIsExporting(true);
+    try {
+      const outcome = await downloadInventoryCsvExport(exportHref);
+      if (!outcome.ok) {
+        if (outcome.sessionExpired) {
+          handleSessionExpired();
+          return;
+        }
+        setLoadError(
+          outcome.details.length > 0
+            ? `${outcome.message} (${outcome.details.join("; ")})`
+            : outcome.message,
+        );
+      }
+    } finally {
+      setIsExporting(false);
+    }
+  }
   const lowStockInView = items.filter((item) => item.low_stock).length;
   const outOfStockInView = items.filter((item) => !item.in_stock).length;
   const hasPrev = offset > 0;
@@ -208,13 +231,14 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
             </Link>
             {canManageInventory ? (
               <>
-                <a
-                  href={exportHref}
-                  download="inventory-stock-take.csv"
-                  className="inline-flex min-h-11 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={isExporting}
+                  onClick={() => void handleExportCsv()}
                 >
-                  Export Stock-Take CSV
-                </a>
+                  {isExporting ? "Exporting..." : "Export Stock-Take CSV"}
+                </Button>
                 <Button type="button" variant="primary" onClick={() => setIsBulkOpen(true)}>
                   Bulk CSV Stock-Take
                 </Button>

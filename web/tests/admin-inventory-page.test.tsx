@@ -371,7 +371,20 @@ describe("AdminInventoryPage and Workspace", () => {
           { status: 200 },
         ),
       )
-      // 2. Search submit
+      // 2. Export Stock-Take CSV returns 422 too large error cleanly in UI alert
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INVENTORY_EXPORT_TOO_LARGE",
+              message: "Apply a search term or stock filter before exporting.",
+              details: [{ total: 10001, max_rows: 10000 }],
+            },
+          }),
+          { status: 422, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      // 3. Search submit
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -383,7 +396,7 @@ describe("AdminInventoryPage and Workspace", () => {
           { status: 200 },
         ),
       )
-      // 3. Clear filters reload
+      // 4. Clear filters reload
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -500,16 +513,17 @@ describe("AdminInventoryPage and Workspace", () => {
 
     render(<AdminInventoryWorkspace user={ADMIN_USER} />);
     await screen.findByText("Whole Milk 1L");
-    expect(screen.getByRole("link", { name: /export stock-take csv/i })).toHaveAttribute(
-      "href",
-      "/api/admin/inventory/export",
+    await user.click(screen.getByRole("button", { name: /export stock-take csv/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Apply a search term or stock filter before exporting/i,
     );
+    expect(screen.getByRole("alert")).toHaveTextContent(/matching SKUs 10001 \(limit 10000\)/i);
 
     // Search and clear filters
     await user.type(screen.getByPlaceholderText(/search by sku/i), "MILK");
     await user.click(screen.getByRole("button", { name: /^search$/i }));
     await waitFor(() => {
-      expect(fetchMock.mock.calls[1]?.[0]).toContain("q=MILK");
+      expect(fetchMock.mock.calls[2]?.[0]).toContain("q=MILK");
     });
     await user.click(screen.getByRole("button", { name: /clear filters/i }));
     await screen.findByText("Irish Apples");
@@ -532,7 +546,7 @@ describe("AdminInventoryPage and Workspace", () => {
     await user.click(within(dialog).getByRole("button", { name: /save adjustment/i }));
     const conflictAlert = await within(dialog).findByRole("alert");
     expect(conflictAlert).toHaveTextContent(/version 1 vs 2/i);
-    const adjustBody = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body));
+    const adjustBody = JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body));
     expect(adjustBody.expected_version).toBe(1);
     await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
 

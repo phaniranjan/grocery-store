@@ -12,6 +12,7 @@ from app.modules.auth.dependencies import get_auth_service
 from app.modules.auth.models import UserModel
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.catalogue.models import PricingUnit, ProductModel
+from app.modules.inventory import service as inventory_service_module
 from app.modules.inventory.dependencies import get_inventory_service
 from app.modules.inventory.models import (
     InventoryItemModel,
@@ -429,3 +430,77 @@ async def test_inventory_rbac_matrix_adjust_movements_and_csv_import() -> None:
         )
         assert admin_adjust.status_code == 200
         assert admin_adjust.json()["item"]["on_hand_qty"] == "14.000"
+
+
+@pytest.mark.api
+async def test_inventory_export_rejects_oversized_result_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    state = _MemoryState(now=now)
+    app, settings = _create_test_app(state)
+    mgr = UserModel(
+        id=uuid4(),
+        email="mgr-export@grocerystore.ie",
+        password_hash="h",
+        role=UserRole.STORE_MANAGER.value,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    state.users[mgr.id] = mgr
+    token = create_access_token(
+        subject=str(mgr.id), role=UserRole.STORE_MANAGER, settings=settings, now=now
+    )
+    for idx in range(3):
+        prod = ProductModel(
+            id=uuid4(),
+            category_id=uuid4(),
+            tax_category_id=uuid4(),
+            sku=f"EXP-{idx}",
+            barcode=None,
+            name=f"Export Item {idx}",
+            slug=f"export-item-{idx}",
+            brand="Glen",
+            description=None,
+            pricing_unit=PricingUnit.UNIT.value,
+            unit_display_label="1 pack",
+            estimated_weight_grams=None,
+            unit_price_incl_vat=Decimal("1.99"),
+            compare_at_price=None,
+            deposit_amount_eur=Decimal("0.00"),
+            allergens=[],
+            dietary_tags=[],
+            image_url=None,
+            is_age_restricted=False,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
+        state.products[prod.id] = prod
+        state.inventory[prod.id] = InventoryItemModel(
+            product_id=prod.id,
+            on_hand_qty=Decimal("5.000"),
+            reserved_qty=Decimal("0.000"),
+            low_stock_threshold=Decimal("2.000"),
+            version=1,
+            updated_at=now,
+        )
+
+    monkeypatch.setattr(inventory_service_module, "_MAX_EXPORT_ROWS", 2)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(
+            "/api/v1/admin/inventory/export",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "INVENTORY_EXPORT_TOO_LARGE"
+        assert resp.json()["error"]["details"] == [{"total": 3, "max_rows": 2}]
+
+        filtered = await client.get(
+            "/api/v1/admin/inventory/export?q=EXP-1",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert filtered.status_code == 200
+        assert "EXP-1,5.000,2.000,STOCK_TAKE," in filtered.text

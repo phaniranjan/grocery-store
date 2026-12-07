@@ -316,13 +316,20 @@ class InventoryService:
 
         async with self._uow_factory() as uow:
             repo = self._inventory_repo_factory(uow.session)
-            rows, _ = await repo.list_inventory_items(
+            rows, total = await repo.list_inventory_items(
                 q=q,
                 low_stock_only=low_stock_only,
                 out_of_stock_only=out_of_stock_only,
                 limit=_MAX_EXPORT_ROWS,
                 offset=0,
             )
+            if total > _MAX_EXPORT_ROWS:
+                raise ValidationDomainError(
+                    f"Export matches {total} SKUs, which exceeds the {_MAX_EXPORT_ROWS:,}-row "
+                    "export limit. Apply a search term or stock filter before exporting.",
+                    code="INVENTORY_EXPORT_TOO_LARGE",
+                    details=[{"total": total, "max_rows": _MAX_EXPORT_ROWS}],
+                )
             for inv, prod in rows:
                 writer.writerow(
                     [

@@ -88,7 +88,7 @@ test.describe("Admin inventory management and stock operations", () => {
       await expect(
         page.getByRole("heading", { name: /inventory availability \(read-only\)/i }),
       ).toBeVisible();
-      await expect(page.getByRole("link", { name: /export stock-take csv/i })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /export stock-take csv/i })).toHaveCount(0);
       await expect(page.getByRole("button", { name: /bulk csv stock-take/i })).toHaveCount(0);
 
       await page.getByPlaceholder(/search by sku/i).fill(zeroSku);
@@ -215,6 +215,12 @@ test.describe("Admin inventory management and stock operations", () => {
       await historyDialog.getByRole("button", { name: /done/i }).click();
 
       // 5. Stock-Take CSV Export & Atomic Bulk CSV Import
+      const [csvDownload] = await Promise.all([
+        page.waitForEvent("download"),
+        page.getByRole("button", { name: /export stock-take csv/i }).click(),
+      ]);
+      expect(csvDownload.suggestedFilename()).toBe("inventory-stock-take.csv");
+
       const exportResp = await page.request.get(
         `/api/admin/inventory/export?q=${encodeURIComponent(`E2E-INV-`)}`,
       );
@@ -302,7 +308,7 @@ test.describe("Admin inventory management and stock operations", () => {
 
       await page.goto("/admin/inventory");
       await expect(page.getByRole("button", { name: /bulk csv stock-take/i })).toBeVisible();
-      await expect(page.getByRole("link", { name: /export stock-take csv/i })).toBeVisible();
+      await expect(page.getByRole("button", { name: /export stock-take csv/i })).toBeVisible();
     } finally {
       try {
         const snap = inspectInventoryDbState(unitSku);

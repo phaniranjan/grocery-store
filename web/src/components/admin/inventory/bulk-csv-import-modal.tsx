@@ -2,7 +2,10 @@
 
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { parseBffError } from "@/components/admin/inventory/inventory-helpers";
+import {
+  downloadInventoryCsvExport,
+  parseBffError,
+} from "@/components/admin/inventory/inventory-helpers";
 import type { BulkInventoryImportResponse } from "@/lib/inventory/types";
 
 const MAX_CSV_BYTES = 2 * 1024 * 1024;
@@ -25,6 +28,7 @@ export function BulkCsvImportModal({
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorDetails, setErrorDetails] = useState<string[]>([]);
 
@@ -48,6 +52,28 @@ export function BulkCsvImportModal({
     link.download = "stock-take-template.csv";
     link.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function handleDownloadCurrentStockCsv() {
+    if (!exportHref) {
+      return;
+    }
+    setErrorMessage(null);
+    setErrorDetails([]);
+    setIsExporting(true);
+    try {
+      const outcome = await downloadInventoryCsvExport(exportHref);
+      if (!outcome.ok) {
+        if (outcome.sessionExpired) {
+          onSessionExpired();
+          return;
+        }
+        setErrorMessage(outcome.message);
+        setErrorDetails(outcome.details);
+      }
+    } finally {
+      setIsExporting(false);
+    }
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -161,13 +187,14 @@ export function BulkCsvImportModal({
               Download CSV Template
             </Button>
             {exportHref ? (
-              <a
-                href={exportHref}
-                download="inventory-stock-take.csv"
-                className="inline-flex min-h-11 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={isSubmitting || isExporting}
+                onClick={() => void handleDownloadCurrentStockCsv()}
               >
-                Download Current Stock CSV
-              </a>
+                {isExporting ? "Exporting..." : "Download Current Stock CSV"}
+              </Button>
             ) : null}
           </div>
         </div>

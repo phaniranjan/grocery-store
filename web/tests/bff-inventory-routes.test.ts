@@ -526,6 +526,37 @@ describe("BFF inventory handlers", () => {
     expect(exportedUrl).toContain("q=MILK");
     expect(exportedUrl).toContain("low_stock_only=true");
 
+    // Oversized export 422 JSON error envelope is preserved cleanly by the BFF
+    const oversizedFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "INVENTORY_EXPORT_TOO_LARGE",
+            message: "Export matches 10001 SKUs, which exceeds the 10,000-row export limit.",
+            details: [{ total: 10001, max_rows: 10000 }],
+          },
+        }),
+        { status: 422, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const oversizedResp = await handleInventoryExportGet(
+      new Request("http://localhost:3000/api/admin/inventory/export"),
+      managerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: oversizedFetch,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(oversizedResp.status).toBe(422);
+    const oversizedJson = (await oversizedResp.json()) as {
+      error: { code: string; details: Array<{ total: number; max_rows: number }> };
+    };
+    expect(oversizedJson.error.code).toBe("INVENTORY_EXPORT_TOO_LARGE");
+    expect(oversizedJson.error.details).toEqual([{ total: 10001, max_rows: 10000 }]);
+
     // Trusted proxy client IP headers forwarded on adjust and bulk-import
     const adjustFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
       new Response(

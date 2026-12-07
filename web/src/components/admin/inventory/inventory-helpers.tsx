@@ -114,6 +114,9 @@ export async function parseBffError(
       ) {
         parts.push(`version ${detail.expected_version} vs ${detail.current_version}`);
       }
+      if (typeof detail.total === "number" && typeof detail.max_rows === "number") {
+        parts.push(`matching SKUs ${detail.total} (limit ${detail.max_rows})`);
+      }
       if (parts.length === 0 && typeof detail.msg === "string") {
         const loc = Array.isArray(detail.loc)
           ? detail.loc.filter((seg) => seg !== "body").join(".")
@@ -128,5 +131,58 @@ export async function parseBffError(
     };
   } catch {
     return { message: fallbackMessage, details: [] };
+  }
+}
+
+export async function downloadInventoryCsvExport(
+  exportHref: string,
+): Promise<
+  | { ok: true }
+  | { ok: false; sessionExpired: boolean; message: string; details: string[] }
+> {
+  try {
+    const response = await fetch(exportHref, {
+      method: "GET",
+      credentials: "same-origin",
+    });
+
+    if (response.status === 401) {
+      return {
+        ok: false,
+        sessionExpired: true,
+        message: "Session expired.",
+        details: [],
+      };
+    }
+
+    if (!response.ok) {
+      const parsed = await parseBffError(
+        response,
+        "Unable to export stock-take CSV. Please narrow your filters and try again.",
+      );
+      return {
+        ok: false,
+        sessionExpired: false,
+        message: parsed.message,
+        details: parsed.details,
+      };
+    }
+
+    const csvText = await response.text();
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "inventory-stock-take.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      sessionExpired: false,
+      message: "Network error while exporting stock-take CSV. Please try again.",
+      details: [],
+    };
   }
 }
