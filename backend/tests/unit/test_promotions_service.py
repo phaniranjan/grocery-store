@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainError
-from app.core.money import quantize_eur
+from app.core.money import ZERO_EUR, quantize_eur
 from app.core.security import UserRole
 from app.modules.audit.models import AuditLogModel
 from app.modules.cart.models import CartItemModel, CartModel
@@ -23,8 +23,16 @@ from app.modules.pricing_vat.models import (
     TaxCategoryModel,
     VatRoundingMode,
 )
-from app.modules.promotions.calculator import calculate_promotion_discount
-from app.modules.promotions.models import DiscountType, PromotionModel
+from app.modules.promotions.calculator import (
+    calculate_promotion_discount,
+    compute_promotion_lifecycle_status,
+)
+from app.modules.promotions.models import (
+    DiscountType,
+    PromotionLifecycleStatus,
+    PromotionModel,
+)
+from app.modules.promotions.repository import AdminPromotionRedemptionRow
 from app.modules.promotions.schemas import (
     PromotionCreateRequest,
     PromotionUpdateRequest,
@@ -63,6 +71,7 @@ class _MemoryState:
         self.now = now
         self.promos_by_id: dict[UUID, PromotionModel] = {}
         self.redemptions: dict[tuple[UUID, UUID], int] = {}
+        self.redemption_rows: list[AdminPromotionRedemptionRow] = []
         self.profiles_by_user: dict[UUID, CustomerProfileModel] = {}
         self.categories: dict[UUID, CategoryModel] = {}
         self.tax_categories: dict[UUID, TaxCategoryModel] = {}
@@ -126,6 +135,48 @@ class _MemoryPromoRepo:
         customer_id: UUID,
     ) -> int:
         return self._state.redemptions.get((promotion_id, customer_id), 0)
+
+    async def list_active_promotions(self, *, now: datetime) -> list[PromotionModel]:
+        rows = [
+            p
+            for p in self._state.promos_by_id.values()
+            if p.is_active
+            and p.starts_at <= now < p.ends_at
+            and (p.max_total_uses is None or p.current_uses < p.max_total_uses)
+        ]
+        return sorted(rows, key=lambda p: (p.ends_at, p.code))
+
+    async def list_customer_redemption_counts(
+        self,
+        *,
+        customer_id: UUID,
+        promotion_ids: Sequence[UUID],
+    ) -> dict[UUID, int]:
+        return {
+            pid: self._state.redemptions.get((pid, customer_id), 0)
+            for pid in promotion_ids
+            if self._state.redemptions.get((pid, customer_id), 0) > 0
+        }
+
+    async def get_promotion_redemption_summary(self, promotion_id: UUID) -> tuple[int, Decimal]:
+        rows = [r for r in self._state.redemption_rows if r.promotion_id == promotion_id]
+        total = quantize_eur(sum((r.discount_applied_eur for r in rows), ZERO_EUR))
+        return len(rows), total
+
+    async def list_promotion_redemptions(
+        self,
+        promotion_id: UUID,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[AdminPromotionRedemptionRow], int, Decimal]:
+        rows = sorted(
+            [r for r in self._state.redemption_rows if r.promotion_id == promotion_id],
+            key=lambda r: r.created_at,
+            reverse=True,
+        )
+        total_discount = quantize_eur(sum((r.discount_applied_eur for r in rows), ZERO_EUR))
+        return rows[offset : offset + limit], len(rows), total_discount
 
     async def get_customer_profile_by_user_id(
         self,
@@ -702,3 +753,172 @@ async def test_cart_promo_apply_remove_and_drs_min_order_exclusion() -> None:
     cleared = await cart_service.clear_cart(user_id)
     assert cleared.promo_code is None
     assert cleared.discount_amount == Decimal("0.00")
+
+
+@pytest.mark.unit
+async def test_promotion_lifecycle_statuses_limit_guard_active_offers_and_redemption_ledger() -> (
+    None
+):
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    user_id, _, _ = _seed_catalogue(state)
+    customer_id = state.profiles_by_user[user_id].id
+    service = PromotionService(
+        uow_factory=_FakeUoW,  # type: ignore[arg-type]
+        repo_factory=lambda _s: _MemoryPromoRepo(state),
+        cart_repo_factory=lambda _s: _MemoryCartRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    live = PromotionModel(
+        id=uuid4(),
+        code="LIVE10",
+        discount_type=DiscountType.PERCENTAGE.value,
+        discount_value=Decimal("10.00"),
+        min_order_eur=Decimal("20.00"),
+        max_discount_eur=Decimal("10.00"),
+        max_total_uses=5,
+        max_uses_per_customer=2,
+        current_uses=3,
+        starts_at=now - timedelta(hours=2),
+        ends_at=now + timedelta(days=2),
+        is_active=True,
+    )
+    scheduled = PromotionModel(
+        id=uuid4(),
+        code="SOON5",
+        discount_type=DiscountType.FIXED_AMOUNT.value,
+        discount_value=Decimal("5.00"),
+        min_order_eur=Decimal("0.00"),
+        max_discount_eur=None,
+        max_total_uses=None,
+        max_uses_per_customer=1,
+        current_uses=0,
+        starts_at=now + timedelta(hours=2),
+        ends_at=now + timedelta(days=2),
+        is_active=True,
+    )
+    expired = PromotionModel(
+        id=uuid4(),
+        code="OLD5",
+        discount_type=DiscountType.FIXED_AMOUNT.value,
+        discount_value=Decimal("5.00"),
+        min_order_eur=Decimal("0.00"),
+        max_discount_eur=None,
+        max_total_uses=None,
+        max_uses_per_customer=1,
+        current_uses=0,
+        starts_at=now - timedelta(days=5),
+        ends_at=now - timedelta(hours=1),
+        is_active=True,
+    )
+    exhausted = PromotionModel(
+        id=uuid4(),
+        code="FULL5",
+        discount_type=DiscountType.FIXED_AMOUNT.value,
+        discount_value=Decimal("5.00"),
+        min_order_eur=Decimal("0.00"),
+        max_discount_eur=None,
+        max_total_uses=2,
+        max_uses_per_customer=1,
+        current_uses=2,
+        starts_at=now - timedelta(days=1),
+        ends_at=now + timedelta(days=1),
+        is_active=True,
+    )
+    paused = PromotionModel(
+        id=uuid4(),
+        code="PAUSED5",
+        discount_type=DiscountType.FIXED_AMOUNT.value,
+        discount_value=Decimal("5.00"),
+        min_order_eur=Decimal("0.00"),
+        max_discount_eur=None,
+        max_total_uses=None,
+        max_uses_per_customer=1,
+        current_uses=0,
+        starts_at=now - timedelta(days=1),
+        ends_at=now + timedelta(days=1),
+        is_active=False,
+    )
+    for p in (live, scheduled, expired, exhausted, paused):
+        state.promos_by_id[p.id] = p
+
+    assert compute_promotion_lifecycle_status(live, now=now) == PromotionLifecycleStatus.LIVE
+    assert (
+        compute_promotion_lifecycle_status(scheduled, now=now) == PromotionLifecycleStatus.SCHEDULED
+    )
+    assert compute_promotion_lifecycle_status(expired, now=now) == PromotionLifecycleStatus.EXPIRED
+    assert (
+        compute_promotion_lifecycle_status(exhausted, now=now) == PromotionLifecycleStatus.EXHAUSTED
+    )
+    assert compute_promotion_lifecycle_status(paused, now=now) == PromotionLifecycleStatus.INACTIVE
+
+    # List filter by lifecycle_status
+    live_only = await service.list_promotions(lifecycle_status=PromotionLifecycleStatus.LIVE)
+    assert [i.code for i in live_only.items] == ["LIVE10"]
+
+    # Reject max_total_uses below current_uses (3), but allow exact cap (= 3)
+    with pytest.raises(ValidationDomainError) as bad_limit:
+        await service.update_promotion(
+            live.id,
+            PromotionUpdateRequest(max_total_uses=2),
+            actor_user_id=uuid4(),
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id=None,
+        )
+    assert bad_limit.value.code == "INVALID_PROMOTION_LIMIT"
+
+    capped = await service.update_promotion(
+        live.id,
+        PromotionUpdateRequest(max_total_uses=3),
+        actor_user_id=uuid4(),
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+    assert capped.lifecycle_status == PromotionLifecycleStatus.EXHAUSTED
+
+    # Re-open limit to 5 and verify active customer discovery + redemption ledger
+    await service.update_promotion(
+        live.id,
+        PromotionUpdateRequest(max_total_uses=5),
+        actor_user_id=uuid4(),
+        actor_role=UserRole.STORE_MANAGER,
+        ip_address=None,
+        request_id=None,
+    )
+    state.redemptions[(live.id, customer_id)] = 1
+    state.redemption_rows.append(
+        AdminPromotionRedemptionRow(
+            id=uuid4(),
+            promotion_id=live.id,
+            order_id=uuid4(),
+            order_number="ORD-20261207-AAA111",
+            order_status="CONFIRMED",
+            customer_id=customer_id,
+            customer_email="customer@example.ie",
+            discount_applied_eur=Decimal("4.50"),
+            created_at=now - timedelta(minutes=10),
+        )
+    )
+
+    anon_active = await service.list_active_promotions_for_customer(user_id=None)
+    assert [i.code for i in anon_active.items] == ["LIVE10"]
+    assert anon_active.items[0].customer_redemptions_used is None
+    assert anon_active.items[0].remaining_uses_for_customer is None
+
+    cust_active = await service.list_active_promotions_for_customer(user_id=user_id)
+    assert [i.code for i in cust_active.items] == ["LIVE10"]
+    assert cust_active.items[0].customer_redemptions_used == 1
+    assert cust_active.items[0].remaining_uses_for_customer == 1
+    assert cust_active.items[0].eligible_for_customer is True
+
+    detail = await service.get_admin_promotion_detail(live.id)
+    assert detail.redemption_count == 1
+    assert detail.total_discount_granted_eur == Decimal("4.50")
+
+    ledger = await service.list_admin_promotion_redemptions(live.id, limit=10, offset=0)
+    assert ledger.total == 1
+    assert ledger.items[0].order_number == "ORD-20261207-AAA111"
+    assert ledger.items[0].customer_email == "customer@example.ie"

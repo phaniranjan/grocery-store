@@ -280,3 +280,47 @@ async def test_promotions_lifecycle_largest_remainder_and_redemption_limits_in_p
         )
         assert reapply_blocked.status_code == 422
         assert reapply_blocked.json()["error"]["code"] == "PROMO_CUSTOMER_LIMIT_REACHED"
+
+        # Verify 3G.8 active offers discovery (anon vs authenticated customer limit) and admin
+        # detail + redemption ledger SQL joins in PostgreSQL
+        anon_active = await client.get("/api/v1/promotions/active")
+        assert anon_active.status_code == 200
+        assert anon_active.json()["total"] == 1
+        assert anon_active.json()["items"][0]["customer_redemptions_used"] is None
+
+        cust_active = await client.get("/api/v1/promotions/active", headers=cust_headers)
+        assert cust_active.status_code == 200
+        active_item = cust_active.json()["items"][0]
+        assert active_item["code"] == "IRELAND1"
+        assert active_item["customer_redemptions_used"] == 1
+        assert active_item["remaining_uses_for_customer"] == 0
+        assert active_item["eligible_for_customer"] is False
+
+        detail_resp = await client.get(f"/api/v1/admin/promotions/{promo_id}", headers=mgr_headers)
+        assert detail_resp.status_code == 200
+        assert detail_resp.json()["promotion"]["lifecycle_status"] == "LIVE"
+        assert detail_resp.json()["redemption_count"] == 1
+        assert detail_resp.json()["total_discount_granted_eur"] == "1.00"
+
+        redemptions_resp = await client.get(
+            f"/api/v1/admin/promotions/{promo_id}/redemptions", headers=mgr_headers
+        )
+        assert redemptions_resp.status_code == 200
+        assert redemptions_resp.json()["total"] == 1
+        assert redemptions_resp.json()["items"][0]["order_number"] == "ORD-PROMO-1"
+        assert redemptions_resp.json()["items"][0]["customer_email"] == "promo-shopper@example.ie"
+        assert redemptions_resp.json()["items"][0]["discount_applied_eur"] == "1.00"
+
+        # Increment current_uses to 1 and confirm max_total_uses cannot be set below current_uses
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE promotions SET current_uses = 2 WHERE id = :pid"),
+                {"pid": promo_id},
+            )
+        bad_limit_resp = await client.patch(
+            f"/api/v1/admin/promotions/{promo_id}",
+            json={"max_total_uses": 1},
+            headers=mgr_headers,
+        )
+        assert bad_limit_resp.status_code == 422
+        assert bad_limit_resp.json()["error"]["code"] == "INVALID_PROMOTION_LIMIT"

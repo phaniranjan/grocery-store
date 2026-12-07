@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
+from app.core.money import ZERO_EUR, quantize_eur
 from app.core.security import UserRole, create_access_token
 from app.main import create_app
 from app.modules.audit.models import AuditLogModel
@@ -27,6 +28,7 @@ from app.modules.pricing_vat.models import (
 )
 from app.modules.promotions.dependencies import get_promotion_service
 from app.modules.promotions.models import PromotionModel
+from app.modules.promotions.repository import AdminPromotionRedemptionRow
 from app.modules.promotions.service import PromotionService
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -61,6 +63,7 @@ class _MemoryState:
         self.profiles: dict[UUID, CustomerProfileModel] = {}
         self.promos_by_id: dict[UUID, PromotionModel] = {}
         self.redemptions: dict[tuple[UUID, UUID], int] = {}
+        self.redemption_rows: list[AdminPromotionRedemptionRow] = []
         self.categories: dict[UUID, CategoryModel] = {}
         self.tax_categories: dict[UUID, TaxCategoryModel] = {}
         self.products: dict[UUID, ProductModel] = {}
@@ -113,6 +116,47 @@ class _MemoryPromoRepo:
 
     async def count_customer_redemptions(self, promotion_id: UUID, customer_id: UUID) -> int:
         return self._state.redemptions.get((promotion_id, customer_id), 0)
+
+    async def list_active_promotions(self, *, now: datetime) -> list[PromotionModel]:
+        rows = [
+            p
+            for p in self._state.promos_by_id.values()
+            if p.is_active
+            and p.starts_at <= now < p.ends_at
+            and (p.max_total_uses is None or p.current_uses < p.max_total_uses)
+        ]
+        return sorted(rows, key=lambda p: (p.ends_at, p.code))
+
+    async def list_customer_redemption_counts(
+        self,
+        *,
+        customer_id: UUID,
+        promotion_ids: Sequence[UUID],
+    ) -> dict[UUID, int]:
+        return {
+            pid: self._state.redemptions.get((pid, customer_id), 0)
+            for pid in promotion_ids
+            if self._state.redemptions.get((pid, customer_id), 0) > 0
+        }
+
+    async def get_promotion_redemption_summary(self, promotion_id: UUID) -> tuple[int, Decimal]:
+        rows = [r for r in self._state.redemption_rows if r.promotion_id == promotion_id]
+        return len(rows), quantize_eur(sum((r.discount_applied_eur for r in rows), ZERO_EUR))
+
+    async def list_promotion_redemptions(
+        self,
+        promotion_id: UUID,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[AdminPromotionRedemptionRow], int, Decimal]:
+        rows = sorted(
+            [r for r in self._state.redemption_rows if r.promotion_id == promotion_id],
+            key=lambda r: r.created_at,
+            reverse=True,
+        )
+        total_discount = quantize_eur(sum((r.discount_applied_eur for r in rows), ZERO_EUR))
+        return rows[offset : offset + limit], len(rows), total_discount
 
     async def get_customer_profile_by_user_id(self, user_id: UUID) -> CustomerProfileModel | None:
         return self._state.profiles.get(user_id)
@@ -534,3 +578,100 @@ async def test_customer_promo_validate_and_cart_promo_endpoints() -> None:
         assert cleared["promo_code"] is None
         assert cleared["discount_amount"] == "0.00"
         assert cleared["estimated_total_incl_vat"] == "30.50"
+
+
+@pytest.mark.api
+async def test_promotions_3g8_detail_redemptions_and_customer_active_endpoints() -> None:
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    state = _MemoryState(now)
+    manager, staff, customer, _product_ids = _seed_users_and_catalogue(state)
+    app, settings = _create_test_app(state)
+
+    mgr_headers = _auth_headers(settings, manager)
+    staff_headers = _auth_headers(settings, staff)
+    cust_headers = _auth_headers(settings, customer)
+
+    promo_id = uuid4()
+    state.promos_by_id[promo_id] = PromotionModel(
+        id=promo_id,
+        code="SPRING15",
+        discount_type="PERCENTAGE",
+        discount_value=Decimal("15.00"),
+        min_order_eur=Decimal("20.00"),
+        max_discount_eur=Decimal("10.00"),
+        max_total_uses=5,
+        max_uses_per_customer=1,
+        current_uses=2,
+        starts_at=now - timedelta(hours=1),
+        ends_at=now + timedelta(days=3),
+        is_active=True,
+    )
+    customer_profile_id = state.profiles[customer.id].id
+    state.redemptions[(promo_id, customer_profile_id)] = 1
+    state.redemption_rows.append(
+        AdminPromotionRedemptionRow(
+            id=uuid4(),
+            promotion_id=promo_id,
+            order_id=uuid4(),
+            order_number="ORD-SPRING-1",
+            order_status="DELIVERED",
+            customer_id=customer_profile_id,
+            customer_email=customer.email,
+            discount_applied_eur=Decimal("6.00"),
+            created_at=now - timedelta(minutes=20),
+        )
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        # Anonymous & authenticated active offers
+        anon_active = await client.get("/api/v1/promotions/active")
+        assert anon_active.status_code == 200
+        assert anon_active.json()["total"] == 1
+        assert anon_active.json()["items"][0]["code"] == "SPRING15"
+        assert anon_active.json()["items"][0]["customer_redemptions_used"] is None
+
+        cust_active = await client.get("/api/v1/promotions/active", headers=cust_headers)
+        assert cust_active.status_code == 200
+        item = cust_active.json()["items"][0]
+        assert item["customer_redemptions_used"] == 1
+        assert item["remaining_uses_for_customer"] == 0
+        assert item["eligible_for_customer"] is False
+
+        # RBAC on detail & redemptions endpoints
+        assert (await client.get(f"/api/v1/admin/promotions/{promo_id}")).status_code == 401
+        assert (
+            await client.get(f"/api/v1/admin/promotions/{promo_id}", headers=cust_headers)
+        ).status_code == 403
+        assert (
+            await client.get(f"/api/v1/admin/promotions/{promo_id}", headers=staff_headers)
+        ).status_code == 403
+        assert (
+            await client.get(
+                f"/api/v1/admin/promotions/{promo_id}/redemptions", headers=staff_headers
+            )
+        ).status_code == 403
+
+        detail_resp = await client.get(f"/api/v1/admin/promotions/{promo_id}", headers=mgr_headers)
+        assert detail_resp.status_code == 200
+        assert detail_resp.json()["promotion"]["lifecycle_status"] == "LIVE"
+        assert detail_resp.json()["redemption_count"] == 1
+        assert detail_resp.json()["total_discount_granted_eur"] == "6.00"
+
+        redemptions_resp = await client.get(
+            f"/api/v1/admin/promotions/{promo_id}/redemptions", headers=mgr_headers
+        )
+        assert redemptions_resp.status_code == 200
+        assert redemptions_resp.json()["total"] == 1
+        assert redemptions_resp.json()["items"][0]["order_number"] == "ORD-SPRING-1"
+
+        # Invalid max_total_uses < current_uses rejected cleanly
+        bad_patch = await client.patch(
+            f"/api/v1/admin/promotions/{promo_id}",
+            json={"max_total_uses": 1},
+            headers=mgr_headers,
+        )
+        assert bad_patch.status_code == 422
+        assert bad_patch.json()["error"]["code"] == "INVALID_PROMOTION_LIMIT"
