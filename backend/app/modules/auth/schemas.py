@@ -3,10 +3,11 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 
 from app.core.security import UserRole
 from app.modules.customers.models import SubstitutionPreference
+from app.modules.customers.phone import normalize_and_validate_phone
 
 _EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
@@ -30,7 +31,8 @@ NormalizedEmail = Annotated[
     Field(max_length=320, json_schema_extra={"format": "email"}),
     AfterValidator(_normalize_email),
 ]
-NonEmptyName = Annotated[str, AfterValidator(_normalize_non_empty_text)]
+NonEmptyName = Annotated[str, BeforeValidator(_normalize_non_empty_text)]
+NormalizedPhone = Annotated[str, BeforeValidator(normalize_and_validate_phone)]
 
 
 class RegisterRequest(BaseModel):
@@ -40,7 +42,7 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=10, max_length=128)
     first_name: NonEmptyName = Field(min_length=1, max_length=100)
     last_name: NonEmptyName = Field(min_length=1, max_length=100)
-    phone: NonEmptyName = Field(min_length=5, max_length=32)
+    phone: NormalizedPhone
     marketing_opt_in: bool = False
     default_substitution_pref: SubstitutionPreference = SubstitutionPreference.ALLOW_SIMILAR
 

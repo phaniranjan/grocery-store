@@ -781,4 +781,101 @@ describe("Increment 3B Phase 2 — idempotent confirm, local payment simulation,
       );
     });
   });
+
+  it("does not re-fetch checkout preview while typing notes and refreshes cart on 422 PAYMENT_REJECTED", async () => {
+    let previewCalls = 0;
+    let confirmCalls = 0;
+    let cartCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        cartCalls += 1;
+        if (confirmCalls > 0) {
+          return makeJsonResponse({
+            ...ACTIVE_CART,
+            items: [],
+            total_quantity: "0",
+            subtotal_incl_vat: "0.00",
+            subtotal_after_promo_incl_vat: "0.00",
+            total_deposit_amount: "0.00",
+          });
+        }
+        return makeJsonResponse(ACTIVE_CART);
+      }
+      if (url.endsWith("/api/checkout/config")) {
+        return makeJsonResponse({
+          payment_mode: "LOCAL_SIMULATED",
+          stripe_publishable_key: null,
+          local_simulation_enabled: true,
+        });
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([]);
+      }
+      if (url.includes("/api/slots?")) {
+        return makeJsonResponse(COLLECTION_SLOTS);
+      }
+      if (url.endsWith("/api/checkout/preview") && init?.method === "POST") {
+        previewCalls += 1;
+        return makeJsonResponse(COLLECTION_PREVIEW);
+      }
+      if (url.endsWith("/api/checkout/confirm") && init?.method === "POST") {
+        confirmCalls += 1;
+        return makeJsonResponse(
+          {
+            error: {
+              code: "PAYMENT_REJECTED",
+              message: "Payment provider rejected order confirmation.",
+            },
+          },
+          422,
+        );
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CheckoutWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("radio", { name: /store collection/i }));
+    fireEvent.click(await screen.findByRole("radio", { name: /7 left/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /place order/i })).toBeEnabled();
+    });
+    const baselinePreviews = previewCalls;
+    const baselineCartCalls = cartCalls;
+
+    const notesInput = screen.getByLabelText(/order notes for picker/i);
+    fireEvent.change(notesInput, { target: { value: "Ring bell" } });
+    fireEvent.change(notesInput, { target: { value: "Ring bell twice" } });
+    expect(previewCalls).toBe(baselinePreviews);
+
+    fireEvent.click(screen.getByRole("button", { name: /place order/i }));
+    await waitFor(() => {
+      expect(confirmCalls).toBe(1);
+      expect(cartCalls).toBeGreaterThan(baselineCartCalls);
+    });
+    expect(
+      await screen.findByText("Payment provider rejected order confirmation."),
+    ).toBeVisible();
+  });
 });

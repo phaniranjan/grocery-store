@@ -237,6 +237,111 @@ describe("customer auth BFF handlers", () => {
       error: { code: "LOGOUT_FAILED" },
     });
   });
+
+  it("normalizes Irish phone on registration, forwards validation details, and rejects invalid substitution/phone", async () => {
+    const badSubResp = await handleCustomerRegisterPost(
+      new Request("http://localhost:3000/api/customer/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" },
+        body: JSON.stringify({
+          email: "shopper@example.ie",
+          password: "Password123!",
+          first_name: "Aoife",
+          last_name: "Byrne",
+          phone: "087 123 4567",
+          default_substitution_pref: "INVALID_OPTION",
+        }),
+      }),
+      { isProduction: false },
+    );
+    expect(badSubResp.status).toBe(422);
+    expect((await badSubResp.json()) as { error: { code: string } }).toMatchObject({
+      error: { code: "INVALID_SUBSTITUTION_PREF" },
+    });
+
+    const badPhoneResp = await handleCustomerRegisterPost(
+      new Request("http://localhost:3000/api/customer/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" },
+        body: JSON.stringify({
+          email: "shopper@example.ie",
+          password: "Password123!",
+          first_name: "Aoife",
+          last_name: "Byrne",
+          phone: "abcde",
+        }),
+      }),
+      { isProduction: false },
+    );
+    expect(badPhoneResp.status).toBe(422);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse(
+          {
+            error: {
+              code: "VALIDATION_ERROR",
+              message: "password: String should have at least 10 characters",
+              details: [{ field: "password", message: "String should have at least 10 characters" }],
+            },
+          },
+          422,
+        ),
+      );
+
+    const backend422Resp = await handleCustomerRegisterPost(
+      new Request("http://localhost:3000/api/customer/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" },
+        body: JSON.stringify({
+          email: "shopper@example.ie",
+          password: "Password123!",
+          first_name: "Aoife",
+          last_name: "Byrne",
+          phone: "087 123 4567",
+        }),
+      }),
+      { apiBaseUrl: "http://api.test", fetch: fetchMock, isProduction: false },
+    );
+    expect(backend422Resp.status).toBe(422);
+    const forwardedReq = fetchMock.mock.calls[0]?.[0] as Request;
+    const forwardedBody = (await forwardedReq.clone().json()) as { phone: string };
+    expect(forwardedBody.phone).toBe("+353871234567");
+    expect((await backend422Resp.json()) as { error: { details: unknown } }).toMatchObject({
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "password: String should have at least 10 characters",
+        details: [{ field: "password", message: "String should have at least 10 characters" }],
+      },
+    });
+  });
+
+  it("preserves INACTIVE_ACCOUNT message on customer login 401", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      makeJsonResponse(
+        {
+          error: {
+            code: "INACTIVE_ACCOUNT",
+            message: "Customer account is disabled.",
+          },
+        },
+        401,
+      ),
+    );
+    const resp = await handleCustomerLoginPost(
+      new Request("http://localhost:3000/api/customer/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" },
+        body: JSON.stringify({ email: "disabled@example.ie", password: "Password123!" }),
+      }),
+      { apiBaseUrl: "http://api.test", fetch: fetchMock, isProduction: false },
+    );
+    expect(resp.status).toBe(401);
+    expect((await resp.json()) as { error: { code: string; message: string } }).toMatchObject({
+      error: { code: "INACTIVE_ACCOUNT", message: "Customer account is disabled." },
+    });
+  });
 });
 
 describe("customer cart BFF handlers", () => {

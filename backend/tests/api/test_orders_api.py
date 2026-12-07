@@ -703,3 +703,89 @@ async def test_payment_session_endpoint_authorization_and_secret_isolation() -> 
         assert unusable.status_code == 409
         assert unusable.json()["error"]["code"] == "PAYMENT_SESSION_UNUSABLE"
         assert confirm.client_secret not in unusable.text
+
+
+@pytest.mark.api
+async def test_simulate_payment_rejects_expired_reservation_and_releases_holds() -> None:
+    from app.modules.checkout.dependencies import get_checkout_service, get_payment_gateway
+    from app.modules.checkout.gateway import LocalSimulatedPaymentGateway
+    from app.modules.checkout.service import CheckoutService
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    cust_user_id, _addr, _deliv, coll_slot_id, prod_a_id, _prod_b = _seed_checkout_world(state)
+    users = {
+        cust_user_id: UserModel(
+            id=cust_user_id,
+            email="shopper@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+        )
+    }
+    sim_settings = Settings(
+        app_env="local",
+        enable_local_payment_simulation=True,
+        stripe_secret_key="",
+        stripe_webhook_secret="",
+    )
+    sim_app = create_app(sim_settings)
+    sim_gw = LocalSimulatedPaymentGateway(
+        app_env="local",
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    sim_app.dependency_overrides[get_payment_gateway] = lambda: sim_gw
+    sim_app.dependency_overrides[get_checkout_service] = lambda: CheckoutService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=sim_gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    sim_app.dependency_overrides[get_orders_service] = lambda: OrdersService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        payment_gateway=sim_gw,
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    sim_app.dependency_overrides[get_payment_lifecycle_service] = lambda: PaymentLifecycleService(
+        uow_factory=lambda: _OrdersSnapshotUoW(state),
+        gateway=sim_gw,
+        webhook_secret="",
+        repo_factory=lambda _s: _MemoryOrdersRepo(state),
+        now_fn=lambda: state.now,
+    )
+    sim_app.dependency_overrides[get_auth_service] = lambda: _FakeAuthService(users)
+    sim_token = create_access_token(
+        subject=str(cust_user_id), role=UserRole.CUSTOMER, settings=sim_settings
+    )
+    sim_hdr = {"Authorization": f"Bearer {sim_token}"}
+
+    async with AsyncClient(transport=ASGITransport(app=sim_app), base_url="http://test") as client:
+        conf = await client.post(
+            "/api/v1/checkout/confirm",
+            json={"fulfilment_type": "COLLECTION", "slot_id": str(coll_slot_id)},
+            headers={**sim_hdr, "Idempotency-Key": "sim-expired-1"},
+        )
+        assert conf.status_code == 201
+        conf_data = conf.json()
+        order_id = UUID(conf_data["order_id"])
+        pi_id = conf_data["payment_intent_id"]
+        assert state.inventory[prod_a_id].reserved_qty > Decimal("0.000")
+
+        # Advance clock past the 15-minute stock reservation TTL before worker sweeps
+        state.now = now + timedelta(minutes=20)
+        resp = await client.post(
+            f"/api/v1/orders/{order_id}/simulate-payment",
+            json={"outcome": "succeeded"},
+            headers=sim_hdr,
+        )
+
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "RESERVATION_EXPIRED"
+    assert state.simulated_payment_intents[pi_id].status == "canceled"
+    assert state.orders[order_id].status == OrderStatus.CANCELLED.value
+    assert state.slots[coll_slot_id].reserved_count == 0
+    assert state.inventory[prod_a_id].reserved_qty == Decimal("0.000")

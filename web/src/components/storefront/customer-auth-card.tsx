@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import type { SubstitutionPreference } from "@/lib/cart/types";
+import { normalizeAndValidatePhone } from "@/lib/customers/phone";
 
 function hasUnsafeNextChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -64,6 +65,21 @@ export function CustomerAuthCard() {
     }
 
     setErrorMessage(null);
+
+    let normalizedPhone = "";
+    if (mode === "register") {
+      if (password.length < 10) {
+        setErrorMessage("Password must be at least 10 characters long.");
+        return;
+      }
+      const phoneCheck = normalizeAndValidatePhone(phone);
+      if (!phoneCheck.ok) {
+        setErrorMessage(phoneCheck.message);
+        return;
+      }
+      normalizedPhone = phoneCheck.normalized;
+    }
+
     setIsSubmitting(true);
 
     try {
@@ -75,7 +91,7 @@ export function CustomerAuthCard() {
               password,
               first_name: firstName.trim(),
               last_name: lastName.trim(),
-              phone: phone.trim(),
+              phone: normalizedPhone,
               default_substitution_pref: defaultSubPref,
               marketing_opt_in: marketingOptIn,
             });
@@ -155,6 +171,7 @@ export function CustomerAuthCard() {
                   id="cust-first-name"
                   type="text"
                   required
+                  maxLength={100}
                   value={firstName}
                   onChange={(event) => setFirstName(event.target.value)}
                   className="mt-1 h-10 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900"
@@ -168,6 +185,7 @@ export function CustomerAuthCard() {
                   id="cust-last-name"
                   type="text"
                   required
+                  maxLength={100}
                   value={lastName}
                   onChange={(event) => setLastName(event.target.value)}
                   className="mt-1 h-10 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900"
@@ -199,11 +217,18 @@ export function CustomerAuthCard() {
               id="cust-password"
               type="password"
               required
+              minLength={mode === "register" ? 10 : 1}
+              maxLength={128}
               autoComplete={mode === "login" ? "current-password" : "new-password"}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               className="mt-1 h-10 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900"
             />
+            {mode === "register" ? (
+              <p className="mt-1 text-[11px] text-stone-500">
+                Minimum 10 characters.
+              </p>
+            ) : null}
           </div>
 
           {mode === "register" ? (
@@ -216,11 +241,15 @@ export function CustomerAuthCard() {
                   id="cust-phone"
                   type="tel"
                   required
-                  placeholder="+353871234567"
+                  maxLength={32}
+                  placeholder="+353 87 123 4567"
                   value={phone}
                   onChange={(event) => setPhone(event.target.value)}
                   className="mt-1 h-10 w-full rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900"
                 />
+                <p className="mt-1 text-[11px] text-stone-500">
+                  Irish (e.g. 087 123 4567 or +353871234567) or international E.164 number.
+                </p>
               </div>
 
               <div>

@@ -29,16 +29,27 @@ import type { CreateCustomerAddressRequest, CustomerAddressResponse } from "@/li
 import type { OrderDetailResponse, OrderPaymentSessionResponse } from "@/lib/orders/types";
 import type { FulfilmentQuoteResponse, PublicSlotListResponse, SlotResponse } from "@/lib/slots/types";
 
-async function readBffErrorMessage(response: Response, fallback: string): Promise<string> {
+async function readBffError(
+  response: Response,
+  fallback: string,
+): Promise<{ code: string | null; message: string }> {
   try {
-    const payload = (await response.json()) as { error?: { message?: string } };
+    const payload = (await response.json()) as { error?: { code?: string; message?: string } };
     if (payload.error?.message) {
-      return payload.error.message;
+      return {
+        code: typeof payload.error.code === "string" ? payload.error.code : null,
+        message: payload.error.message,
+      };
     }
   } catch {
     // Keep fallback error
   }
-  return fallback;
+  return { code: null, message: fallback };
+}
+
+async function readBffErrorMessage(response: Response, fallback: string): Promise<string> {
+  const parsed = await readBffError(response, fallback);
+  return parsed.message;
 }
 
 export function CheckoutWorkspace() {
@@ -69,6 +80,8 @@ export function CheckoutWorkspace() {
   const [selectedSlotId, setSelectedSlotId] = useState<string>("");
 
   const [customerNotes, setCustomerNotes] = useState("");
+  const customerNotesRef = useRef(customerNotes);
+  customerNotesRef.current = customerNotes;
   const [preview, setPreview] = useState<CheckoutPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -274,6 +287,7 @@ export function CheckoutWorkspace() {
         setSlotsError(errorMsg);
         setSlots([]);
         setQuote(null);
+        setSelectedSlotId("");
         return;
       }
 
@@ -292,6 +306,9 @@ export function CheckoutWorkspace() {
     } catch {
       if (requestId === slotsRequestSeqRef.current) {
         setSlotsError("Network error while loading delivery slots.");
+        setSlots([]);
+        setQuote(null);
+        setSelectedSlotId("");
       }
     } finally {
       if (requestId === slotsRequestSeqRef.current) {
@@ -346,7 +363,9 @@ export function CheckoutWorkspace() {
           slot_id: selectedSlotId,
           ...(fulfilmentType === "DELIVERY" ? { address_id: selectedAddressId } : {}),
           ...(cart.promo_code ? { promo_code: cart.promo_code } : {}),
-          ...(customerNotes.trim() ? { customer_notes: customerNotes.trim() } : {}),
+          ...(customerNotesRef.current.trim()
+            ? { customer_notes: customerNotesRef.current.trim() }
+            : {}),
         }),
       });
       if (requestId !== previewRequestSeqRef.current) {
@@ -357,7 +376,7 @@ export function CheckoutWorkspace() {
         return;
       }
       if (!resp.ok) {
-        const errorMsg = await readBffErrorMessage(
+        const parsedError = await readBffError(
           resp,
           "Unable to verify checkout totals right now.",
         );
@@ -365,7 +384,10 @@ export function CheckoutWorkspace() {
           return;
         }
         setPreview(null);
-        setPreviewError(errorMsg);
+        setPreviewError(parsedError.message);
+        if (parsedError.code === "SLOT_FULL" || parsedError.code === "SLOT_CUTOFF_PASSED") {
+          void loadSlotsAndQuote();
+        }
         return;
       }
       const nextPreview = (await resp.json()) as CheckoutPreviewResponse;
@@ -383,7 +405,14 @@ export function CheckoutWorkspace() {
         setPreviewLoading(false);
       }
     }
-  }, [canFetchPreview, cart, customerNotes, fulfilmentType, selectedAddressId, selectedSlotId]);
+  }, [
+    canFetchPreview,
+    cart,
+    fulfilmentType,
+    loadSlotsAndQuote,
+    selectedAddressId,
+    selectedSlotId,
+  ]);
 
   useEffect(() => {
     void loadAuthoritativePreview();
@@ -489,7 +518,12 @@ export function CheckoutWorkspace() {
         return;
       }
       if (!resp.ok) {
-        setConfirmError(await readBffErrorMessage(resp, "Unable to place order right now."));
+        const parsedError = await readBffError(resp, "Unable to place order right now.");
+        setConfirmError(parsedError.message);
+        if (parsedError.code === "PAYMENT_REJECTED") {
+          confirmAttemptRef.current = null;
+          await cartCtx?.refreshCart();
+        }
         return;
       }
 
@@ -718,6 +752,14 @@ export function CheckoutWorkspace() {
               ? "Add groceries to your basket before choosing a delivery or collection slot."
               : "Please review item price updates, stock notices, or pending cart sync items in your cart."}
           </p>
+          {confirmError ? (
+            <p
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800"
+            >
+              {confirmError}
+            </p>
+          ) : null}
           <div className="flex flex-wrap justify-center gap-3 pt-2">
             <Link
               href="/cart"
@@ -738,7 +780,7 @@ export function CheckoutWorkspace() {
   }
 
   const isServiceable =
-    fulfilmentType === "COLLECTION" || (quote?.serviceable ?? true);
+    fulfilmentType === "COLLECTION" || (!slotsError && (quote?.serviceable ?? true));
   const hasRequiredAddress = fulfilmentType === "COLLECTION" || Boolean(selectedAddressId);
   const hasCurrentPreview = Boolean(
     preview &&

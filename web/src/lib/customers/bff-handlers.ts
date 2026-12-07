@@ -15,6 +15,7 @@ import type {
   UpdateCustomerAddressRequest,
   UpdateCustomerProfileRequest,
 } from "@/lib/customers/types";
+import { normalizeAndValidatePhone } from "@/lib/customers/phone";
 
 function isValidSubstitutionPref(value: unknown): value is SubstitutionPreference {
   return value === "ALLOW_SIMILAR" || value === "REFUND";
@@ -109,10 +110,14 @@ export async function handleCustomerProfilePatch(
 
   if ("phone" in record) {
     const val = readTrimmedString(record.phone, 32);
-    if (val === null || val.length < 3) {
-      return jsonBffError(422, "INVALID_PROFILE_UPDATE", "Phone number must be at least 3 characters.");
+    if (val === null) {
+      return jsonBffError(422, "INVALID_PROFILE_UPDATE", "Phone number is required.");
     }
-    body.phone = val;
+    const phoneCheck = normalizeAndValidatePhone(val);
+    if (!phoneCheck.ok) {
+      return jsonBffError(422, "INVALID_PROFILE_UPDATE", phoneCheck.message);
+    }
+    body.phone = phoneCheck.normalized;
     hasField = true;
   }
 

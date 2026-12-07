@@ -163,3 +163,43 @@ def test_audit_log_model_truncates_request_id_and_normalizes_invalid_ip() -> Non
     )
     assert ipv4_entry.ip_address == "203.0.113.5"
     assert ipv4_entry.request_id == "req-ok"
+
+
+@pytest.mark.api
+async def test_request_validation_error_maps_to_standard_error_envelope_with_field_message(
+    test_settings: Settings,
+) -> None:
+    from app.modules.auth.schemas import RegisterRequest
+
+    app: FastAPI = create_app(settings=test_settings)
+
+    @app.post("/_test/register-schema")
+    async def _validate_register(payload: RegisterRequest) -> dict[str, str]:
+        return {"email": payload.email}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/_test/register-schema",
+            json={
+                "email": "alice@example.ie",
+                "password": "short",
+                "first_name": "Alice",
+                "last_name": "Murphy",
+                "phone": "abcde",
+            },
+            headers={"X-Request-ID": "req-reg-422"},
+        )
+
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "req-reg-422"
+    body = response.json()
+    assert "error" in body
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert body["error"]["request_id"] == "req-reg-422"
+    assert body["error"]["message"] != "Request validation failed."
+    msg_lower = body["error"]["message"].lower()
+    assert "password" in msg_lower or "10 characters" in msg_lower
+    assert isinstance(body["error"]["details"], list)
+    assert len(body["error"]["details"]) >= 2

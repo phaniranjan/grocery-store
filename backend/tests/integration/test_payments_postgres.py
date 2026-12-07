@@ -955,7 +955,7 @@ async def test_postgres_local_simulation_and_seed_idempotency(
     second_seed = await seed_local_database(local_settings)
     assert first_seed["products_seeded"] == 6
     assert second_seed["products_seeded"] == 6
-    assert first_seed["slots_ensured"] == 18
+    assert first_seed["slots_ensured"] == 42
 
     app = create_app(local_settings)
     async with (

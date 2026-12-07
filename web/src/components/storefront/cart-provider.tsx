@@ -175,6 +175,10 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
           setCart(cartData);
           return;
         }
+      } else {
+        setErrorMessage(
+          await parseErrorMessage(meResp, "Unable to verify your account session right now."),
+        );
       }
 
       setAuthStatus("guest");
@@ -267,8 +271,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
         const nextEntry: GuestCartEntry = {
           product_id: product.id,
           quantity: formatMilliQty(nextMilli),
-          substitution_pref:
-            substitutionPref ?? existingEntry?.substitution_pref ?? "ALLOW_SIMILAR",
+          substitution_pref: substitutionPref ?? existingEntry?.substitution_pref ?? null,
           unit_price_snapshot_eur: product.unit_price_incl_vat,
           deposit_snapshot_eur: product.deposit_amount_eur,
           tax_rate_snapshot: product.tax_category.rate,
@@ -427,6 +430,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
 
       const nextEntries = readGuestCartEntries().filter((item) => item.product_id !== productId);
       writeGuestCartEntries(nextEntries);
+      setPendingGuestCount(nextEntries.length);
       setCart(await hydrateGuestCartFromApi(nextEntries));
       return { ok: true };
     } catch {
@@ -584,9 +588,12 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
       await markSessionExpired();
       return { ok: false, error: "Your session has expired. Please sign in again." };
     }
-    if (cartResp.ok) {
-      setCart((await cartResp.json()) as CartResponse);
+    if (!cartResp.ok) {
+      const msg = await parseErrorMessage(cartResp, "Unable to load your saved cart right now.");
+      setErrorMessage(msg);
+      return { ok: false, error: msg };
     }
+    setCart((await cartResp.json()) as CartResponse);
     return { ok: true };
   }, [markSessionExpired]);
 
@@ -678,6 +685,7 @@ export function StorefrontCartProvider({ children }: { children: ReactNode }) {
 
   const logoutCustomer = useCallback(async (): Promise<CartActionResult> => {
     setIsMutating(true);
+    setErrorMessage(null);
     try {
       const resp = await fetch("/api/customer/auth/logout", { method: "POST" });
       if (!resp.ok) {

@@ -20,7 +20,7 @@ export type CustomerRegisterRequest = components["schemas"]["RegisterRequest"];
 export interface GuestCartEntry {
   product_id: string;
   quantity: string;
-  substitution_pref: SubstitutionPreference;
+  substitution_pref?: SubstitutionPreference | null;
   unit_price_snapshot_eur: string;
   deposit_snapshot_eur: string;
   tax_rate_snapshot: string;

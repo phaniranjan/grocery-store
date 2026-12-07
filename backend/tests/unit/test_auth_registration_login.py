@@ -248,6 +248,55 @@ def test_register_request_normalizes_email_and_enforces_password_min_length() ->
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_phone", "expected_phone"),
+    [
+        ("087 123 4567", "+353871234567"),
+        ("(085)-234-5678", "+353852345678"),
+        ("01 234 5678", "+35312345678"),
+        ("00353 87 123 4567", "+353871234567"),
+        ("+353 86 987 6543", "+353869876543"),
+        ("+44 7700 900077", "+447700900077"),
+    ],
+)
+def test_register_and_profile_phone_validation_normalizes_irish_and_international(
+    raw_phone: str, expected_phone: str
+) -> None:
+    from app.modules.customers.schemas import UpdateCustomerProfileRequest
+
+    reg = RegisterRequest(
+        email="alice@example.ie",
+        password="StrongPassword123!",
+        first_name="Alice",
+        last_name="Murphy",
+        phone=raw_phone,
+    )
+    upd = UpdateCustomerProfileRequest(phone=raw_phone)
+    assert reg.phone == expected_phone
+    assert upd.phone == expected_phone
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad_phone",
+    ["abcde", "123", "   123   ", "+353123", "+3530871234567", "+0123456789", "00012345"],
+)
+def test_register_and_profile_reject_invalid_phone_numbers(bad_phone: str) -> None:
+    from app.modules.customers.schemas import UpdateCustomerProfileRequest
+
+    with pytest.raises(ValidationError):
+        RegisterRequest(
+            email="alice@example.ie",
+            password="StrongPassword123!",
+            first_name="Alice",
+            last_name="Murphy",
+            phone=bad_phone,
+        )
+    with pytest.raises(ValidationError):
+        UpdateCustomerProfileRequest(phone=bad_phone)
+
+
+@pytest.mark.unit
 async def test_register_creates_user_profile_hashed_password_and_tokens_atomically() -> None:
     now = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
     store = InMemoryAuthStore()

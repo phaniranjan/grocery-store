@@ -741,4 +741,48 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
       expect(screen.getByRole("button", { name: /sign in & sync cart/i })).toBeInTheDocument();
     });
   });
+
+  it("validates registration password length and Irish phone format in UI without calling backend", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({ authenticated: false, user: null, profile: null });
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CustomerAuthCard />
+      </StorefrontCartProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /create account/i }));
+    fireEvent.change(screen.getByLabelText("First name"), { target: { value: "Aoife" } });
+    fireEvent.change(screen.getByLabelText("Last name"), { target: { value: "Byrne" } });
+    fireEvent.change(screen.getByLabelText("Email address"), {
+      target: { value: "aoife@example.ie" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "short" } });
+    fireEvent.change(screen.getByLabelText(/mobile phone/i), { target: { value: "abcde" } });
+    fireEvent.submit(screen.getByRole("button", { name: /create account & sync cart/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/at least 10 characters/i);
+    });
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      "/api/customer/auth/register",
+      expect.anything(),
+    );
+
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "StrongPassword123!" },
+    });
+    fireEvent.submit(screen.getByRole("button", { name: /create account & sync cart/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/irish.*or international/i);
+    });
+  });
 });

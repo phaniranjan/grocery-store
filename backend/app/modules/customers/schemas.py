@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.modules.customers.eircode import normalize_and_validate_eircode
 from app.modules.customers.models import SubstitutionPreference
+from app.modules.customers.phone import normalize_and_validate_phone
 
 
 def _strip_required_text(value: str) -> str:
@@ -44,16 +45,25 @@ class UpdateCustomerProfileRequest(BaseModel):
 
     first_name: str | None = Field(default=None, min_length=1, max_length=100)
     last_name: str | None = Field(default=None, min_length=1, max_length=100)
-    phone: str | None = Field(default=None, min_length=3, max_length=32)
+    phone: str | None = Field(default=None, min_length=5, max_length=32)
     default_substitution_pref: SubstitutionPreference | None = None
     marketing_opt_in: bool | None = None
 
-    @field_validator("first_name", "last_name", "phone")
+    @field_validator("first_name", "last_name", mode="before")
     @classmethod
-    def _validate_non_blank_strings(cls, value: str | None) -> str | None:
+    def _validate_non_blank_strings(cls, value: object) -> str | None:
         if value is None:
             return None
+        if not isinstance(value, str):
+            raise ValueError("Value must be a string.")
         return _strip_required_text(value)
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def _validate_phone(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return normalize_and_validate_phone(value)
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> "UpdateCustomerProfileRequest":

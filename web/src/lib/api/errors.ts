@@ -49,6 +49,29 @@ function isFastApiValidationBody(value: unknown): value is FastApiValidationBody
   return isRecord(value) && Array.isArray(value.detail);
 }
 
+function formatFastApiDetailSummary(detail: unknown[]): string {
+  const parts: string[] = [];
+  for (const item of detail) {
+    if (!isRecord(item) || typeof item.msg !== "string") {
+      continue;
+    }
+    const cleanMsg = item.msg.replace(/^Value error,\s*/i, "").trim();
+    const rawLoc = Array.isArray(item.loc)
+      ? item.loc.map((seg) => String(seg)).filter((seg) => !["body", "query", "path"].includes(seg))
+      : [];
+    const fieldName = rawLoc.length > 0 ? rawLoc[rawLoc.length - 1]!.replace(/_/g, " ") : "";
+    if (fieldName && !cleanMsg.toLowerCase().includes(fieldName.toLowerCase())) {
+      parts.push(`${fieldName}: ${cleanMsg}`);
+    } else {
+      parts.push(cleanMsg);
+    }
+    if (parts.length >= 3) {
+      break;
+    }
+  }
+  return parts.length > 0 ? parts.join("; ") : "Request validation failed.";
+}
+
 export function toApiClientError(params: {
   status?: number;
   errorBody?: unknown;
@@ -84,7 +107,7 @@ export function toApiClientError(params: {
     return new ApiClientError({
       status,
       code: "VALIDATION_ERROR",
-      message: "Request validation failed.",
+      message: formatFastApiDetailSummary(params.errorBody.detail),
       details: params.errorBody.detail,
       requestId: headerRequestId,
       cause: params.cause,

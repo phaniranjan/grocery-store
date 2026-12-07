@@ -741,4 +741,99 @@ describe("Storefront cart UI flows", () => {
     expect(screen.queryByAltText("Irish Honeycrisp Apples")).not.toBeInTheDocument();
     expect(screen.getByTestId("product-image-fallback")).toBeInTheDocument();
   });
+
+  it("syncs header cart count on guest removal and omits default substitution override during merge", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({ authenticated: false, user: null, profile: null });
+      }
+      if (url.includes(`/api/catalogue/products/${APPLES_ID}`)) {
+        return makeJsonResponse(APPLES_PRODUCT);
+      }
+      if (url.endsWith("/api/customer/auth/register") && init?.method === "POST") {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: "88888888-8888-4888-8888-888888888888",
+            email: "newshopper@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: {
+            id: "77777777-7777-4777-8777-777777777777",
+            user_id: "88888888-8888-4888-8888-888888888888",
+            email: "newshopper@example.ie",
+            first_name: "Niamh",
+            last_name: "Kelly",
+            phone: "+353871234567",
+            default_substitution_pref: "REFUND",
+            marketing_opt_in: false,
+            anonymized_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+            updated_at: "2026-12-01T10:00:00Z",
+          },
+        });
+      }
+      if (url.endsWith("/api/cart/merge") && init?.method === "POST") {
+        return makeJsonResponse({
+          cart: {
+            id: "11111111-1111-4111-8111-111111111111",
+            customer_id: "77777777-7777-4777-8777-777777777777",
+            promo_code: null,
+            promo_discount_incl_vat: "0.00",
+            items: [],
+            subtotal_excl_vat: "2.40",
+            vat_total: "0.00",
+            deposit_total: "0.00",
+            subtotal_incl_vat: "2.40",
+            estimated_total_incl_vat: "2.40",
+            vat_breakdown: [],
+            price_changed_count: 0,
+            has_blocking_warnings: false,
+            updated_at: "2026-12-01T10:00:00Z",
+          },
+          notices: [],
+        });
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <SiteHeader variant="storefront" />
+        <AddToCartControl product={APPLES_PRODUCT} variant="card" />
+        <CartWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add 1 kg to cart/i })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add 1 kg to cart/i }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("1 items in cart")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^remove$/i })).toBeInTheDocument();
+    });
+
+    // Remove while guest -> badge drops immediately to 0
+    fireEvent.click(screen.getByRole("button", { name: /^remove$/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("0 items in cart")).toBeInTheDocument();
+    });
+
+    // Re-add and verify stored GuestCartEntry does not force ALLOW_SIMILAR override
+    fireEvent.click(screen.getByRole("button", { name: /add 1 kg to cart/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("1 items in cart")).toBeInTheDocument();
+    });
+    const stored = JSON.parse(
+      window.localStorage.getItem("grocery_guest_cart_v1") ?? "[]",
+    ) as Array<Record<string, unknown>>;
+    expect(stored[0]?.substitution_pref ?? null).toBeNull();
+  });
 });
