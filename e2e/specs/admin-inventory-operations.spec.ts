@@ -158,7 +158,7 @@ test.describe("Admin inventory management and stock operations", () => {
       await kgCountedInput.clear();
       await kgCountedInput.fill("6.250");
       await kgDialog.getByLabel(/also update low-stock threshold/i).check();
-      const kgThresholdInput = kgDialog.getByLabel(/low-stock threshold/i);
+      const kgThresholdInput = kgDialog.getByLabel(/^low-stock threshold$/i);
       await kgThresholdInput.clear();
       await kgThresholdInput.fill("4.000");
       await kgDialog.getByLabel(/audit note/i).fill("Deli recount");
@@ -274,9 +274,9 @@ test.describe("Admin inventory management and stock operations", () => {
       });
       await csvDialog.getByRole("button", { name: /import csv/i }).click();
 
-      await expect(page.getByRole("status")).toContainText(
-        /3 SKUs processed, 2 adjusted, 1 skipped/i,
-      );
+      await expect(
+        page.getByRole("status").filter({ hasText: /imported stock-take batch/i }),
+      ).toContainText(/3 SKUs processed, 2 adjusted, 1 skipped/i);
       await expect(page.getByText(/Last Batch #.*2 adjusted · 1 skipped/i)).toBeVisible();
       await expect(unitRow).toContainText("26.000");
       await expect(kgRow).toContainText("5.000");
