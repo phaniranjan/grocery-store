@@ -22,11 +22,11 @@ test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
   }) => {
     // 1. Customer places Delivery Order #1 (with ALLOW_SIMILAR item for substitution test)
     await waitForAuthenticatedCatalogueLoad(page, "/catalogue");
+    await addProductFromCatalogue(page, SEED_PRODUCTS.eggs.name, 2);
     await addProductFromDetailPage(page, SEED_PRODUCTS.gingerBeer.name, {
       quantity: "3",
       substitutionPref: "ALLOW_SIMILAR",
     });
-    await addProductFromCatalogue(page, SEED_PRODUCTS.eggs.name, 2);
 
     await page.goto("/checkout");
     await expect(
@@ -180,14 +180,15 @@ test.describe("3G.6: Admin Orders & Fulfilment Operations (UI + BFF)", () => {
     await page.getByRole("banner").getByRole("button", { name: /sign out/i }).click();
     await expect(page).toHaveURL(/\/admin\/login\?reason=signed_out$/);
     await loginAdminPortalViaUi(page, SEED_MANAGER_CREDENTIALS);
+    await expect(page).toHaveURL(/\/admin$/);
     await page.goto("/admin/fulfilment?tab=slots");
     await expect(page.getByRole("button", { name: /^Generate Slots$/i })).toBeVisible();
 
     // Block then immediately Unblock seed slot so later tests still have open capacity
-    const firstBlockBtn = page.getByRole("button", { name: /^Block$/i }).first();
-    await firstBlockBtn.click();
+    const firstSlotRow = page.locator("tbody tr").first();
+    await firstSlotRow.getByRole("button", { name: /^Block$/i }).click();
     await expect(page.getByRole("status")).toContainText(/blocked slot/i);
-    await page.getByRole("button", { name: /^Unblock$/i }).first().click();
+    await firstSlotRow.getByRole("button", { name: /^Unblock$/i }).click();
     await expect(page.getByRole("status")).toContainText(/unblocked slot/i);
 
     // Cancel Order #3 via Manager UI on /admin/orders
