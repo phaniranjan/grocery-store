@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import type { UserRole } from "@/lib/auth/roles";
 import {
   buildSessionCookieOptions,
   getSessionCookieName,
@@ -30,6 +31,7 @@ export interface StoredSession {
   rt: string;
   exp: number;
   rexp?: number;
+  role?: UserRole;
 }
 
 export interface SessionKeyring {
@@ -179,6 +181,12 @@ export function unsealSessionCookie(
       return null;
     }
 
+    const validRoles = new Set(["CUSTOMER", "PICKER_STAFF", "STORE_MANAGER", "ADMIN"]);
+    const role =
+      typeof parsed.role === "string" && validRoles.has(parsed.role)
+        ? (parsed.role as UserRole)
+        : undefined;
+
     return {
       at: parsed.at,
       rt: parsed.rt,
@@ -186,6 +194,7 @@ export function unsealSessionCookie(
       ...(typeof parsed.rexp === "number" && Number.isFinite(parsed.rexp)
         ? { rexp: parsed.rexp }
         : {}),
+      ...(role ? { role } : {}),
     };
   } catch {
     return null;

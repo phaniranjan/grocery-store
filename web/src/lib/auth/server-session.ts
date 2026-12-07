@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { createApiClient, unwrapApiResult } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
-import { isAdminRole, type AuthenticatedUser } from "@/lib/auth/roles";
+import { isStaffPortalRole, type AuthenticatedUser, type UserRole } from "@/lib/auth/roles";
 import {
   getSessionCookieName,
   isAccessTokenExpired,
@@ -12,11 +12,13 @@ import { getServerApiBaseUrl } from "@/lib/env";
 export type AdminSessionResult =
   | { status: "authenticated"; user: AuthenticatedUser }
   | { status: "needs_refresh" }
-  | { status: "forbidden"; user: AuthenticatedUser }
+  | { status: "forbidden"; user: AuthenticatedUser; reason?: "not_staff" | "insufficient_role" }
   | { status: "unauthenticated" }
   | { status: "error"; message: string };
 
-export async function getAdminSessionUser(): Promise<AdminSessionResult> {
+export async function getAdminSessionUser(options?: {
+  allowedRoles?: ReadonlySet<UserRole>;
+}): Promise<AdminSessionResult> {
   const cookieStore = await cookies();
   const rawCookie = cookieStore.get(getSessionCookieName())?.value;
   const session = unsealSessionCookie(rawCookie);
@@ -42,8 +44,12 @@ export async function getAdminSessionUser(): Promise<AdminSessionResult> {
       }),
     );
 
-    if (!isAdminRole(me.role)) {
-      return { status: "forbidden", user: me };
+    if (!isStaffPortalRole(me.role)) {
+      return { status: "forbidden", user: me, reason: "not_staff" };
+    }
+
+    if (options?.allowedRoles && !options.allowedRoles.has(me.role)) {
+      return { status: "forbidden", user: me, reason: "insufficient_role" };
     }
 
     return { status: "authenticated", user: me };

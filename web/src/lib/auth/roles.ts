@@ -3,8 +3,173 @@ import type { components } from "@/lib/api/generated/schema";
 export type UserRole = components["schemas"]["UserRole"];
 export type AuthenticatedUser = components["schemas"]["AuthenticatedUserResponse"];
 
-const ADMIN_ROLES: ReadonlySet<UserRole> = new Set(["STORE_MANAGER", "ADMIN"]);
+export const STAFF_PORTAL_ROLES: ReadonlySet<UserRole> = new Set([
+  "PICKER_STAFF",
+  "STORE_MANAGER",
+  "ADMIN",
+]);
+export const PICKER_ROLES: ReadonlySet<UserRole> = new Set([
+  "PICKER_STAFF",
+  "STORE_MANAGER",
+  "ADMIN",
+]);
+export const MANAGER_ROLES: ReadonlySet<UserRole> = new Set([
+  "STORE_MANAGER",
+  "ADMIN",
+]);
+export const ADMIN_ONLY_ROLES: ReadonlySet<UserRole> = new Set(["ADMIN"]);
+
+export function isStaffPortalRole(role: UserRole): boolean {
+  return STAFF_PORTAL_ROLES.has(role);
+}
+
+export function isManagerRole(role: UserRole): boolean {
+  return MANAGER_ROLES.has(role);
+}
+
+export function isSystemAdminRole(role: UserRole): boolean {
+  return ADMIN_ONLY_ROLES.has(role);
+}
 
 export function isAdminRole(role: UserRole): boolean {
-  return ADMIN_ROLES.has(role);
+  return isStaffPortalRole(role);
 }
+
+export function formatRoleLabel(role: UserRole): string {
+  switch (role) {
+    case "PICKER_STAFF":
+      return "Picker Staff";
+    case "STORE_MANAGER":
+      return "Store Manager";
+    case "ADMIN":
+      return "System Admin";
+    case "CUSTOMER":
+      return "Customer";
+  }
+}
+
+export interface AdminNavItem {
+  id: string;
+  label: string;
+  href: string;
+  description: string;
+  allowedRoles: ReadonlySet<UserRole>;
+  implemented: boolean;
+  readOnlyForPicker?: boolean;
+}
+
+export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
+  {
+    id: "dashboard",
+    label: "Dashboard",
+    href: "/admin",
+    description: "Role overview and operational modules",
+    allowedRoles: STAFF_PORTAL_ROLES,
+    implemented: true,
+  },
+  {
+    id: "orders",
+    label: "Orders",
+    href: "/admin/orders",
+    description: "Pick queue, order lookup, and status updates",
+    allowedRoles: STAFF_PORTAL_ROLES,
+    implemented: false,
+  },
+  {
+    id: "catalogue",
+    label: "Catalogue",
+    href: "/admin/catalogue",
+    description: "Department, product, VAT, and DRS catalogue setup",
+    allowedRoles: MANAGER_ROLES,
+    implemented: false,
+  },
+  {
+    id: "inventory",
+    label: "Inventory",
+    href: "/admin/inventory",
+    description: "Live stock balances, adjustments, and stock-take imports",
+    allowedRoles: STAFF_PORTAL_ROLES,
+    implemented: true,
+    readOnlyForPicker: true,
+  },
+  {
+    id: "fulfilment",
+    label: "Fulfilment",
+    href: "/admin/fulfilment",
+    description: "Delivery and collection slot templates and dispatch operations",
+    allowedRoles: STAFF_PORTAL_ROLES,
+    implemented: false,
+  },
+  {
+    id: "promotions",
+    label: "Promotions",
+    href: "/admin/promotions",
+    description: "Multi-buy deals, vouchers, and promotional campaigns",
+    allowedRoles: MANAGER_ROLES,
+    implemented: false,
+  },
+  {
+    id: "refunds",
+    label: "Refunds",
+    href: "/admin/refunds",
+    description: "Customer refund approvals and payment reconciliation",
+    allowedRoles: MANAGER_ROLES,
+    implemented: false,
+  },
+  {
+    id: "reports",
+    label: "Reports",
+    href: "/admin/reports",
+    description: "Sales, VAT, DRS, and operational performance reports",
+    allowedRoles: MANAGER_ROLES,
+    implemented: false,
+  },
+  {
+    id: "staff",
+    label: "Staff Management",
+    href: "/admin/staff",
+    description: "Staff accounts, role assignments, and access governance",
+    allowedRoles: ADMIN_ONLY_ROLES,
+    implemented: false,
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    href: "/admin/settings",
+    description: "Store configuration, operational rules, and audit settings",
+    allowedRoles: ADMIN_ONLY_ROLES,
+    implemented: false,
+  },
+];
+
+export function getPermittedAdminNavItems(role: UserRole): readonly AdminNavItem[] {
+  return ADMIN_NAV_ITEMS.filter((item) => item.allowedRoles.has(role));
+}
+
+export function resolveSafeAdminNextPath(
+  rawNext: string | null | undefined,
+  fallback = "/admin",
+): string {
+  if (!rawNext) {
+    return fallback;
+  }
+  const trimmed = rawNext.trim();
+  if (!trimmed.startsWith("/admin")) {
+    return fallback;
+  }
+  if (trimmed.startsWith("//") || trimmed.includes("\\")) {
+    return fallback;
+  }
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return fallback;
+  }
+  const pathWithoutQuery = trimmed.split(/[?#]/, 1)[0] ?? "";
+  if (pathWithoutQuery !== "/admin" && !pathWithoutQuery.startsWith("/admin/")) {
+    return fallback;
+  }
+  if (pathWithoutQuery === "/admin/login" || pathWithoutQuery.startsWith("/admin/login/")) {
+    return fallback;
+  }
+  return trimmed;
+}
+

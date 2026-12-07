@@ -36,8 +36,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 LOCAL_SEED_CREDENTIALS = {
     "customer_email": "customer@local.grocerystore.ie",
     "customer_password": "CustomerLocal123!",
+    "picker_email": "picker@local.grocerystore.ie",
+    "picker_password": "PickerLocal123!",
     "manager_email": "manager@local.grocerystore.ie",
     "manager_password": "ManagerLocal123!",
+    "admin_email": "admin@local.grocerystore.ie",
+    "admin_password": "AdminLocal123!",
 }
 
 
@@ -352,12 +356,22 @@ async def seed_local_database(
             )
             await session.execute(settings_stmt)
 
-            # 2. Sample Store Manager and Customer with saved Dublin address
+            # 2. Sample Picker Staff, Store Manager, Admin, and Customer with saved Dublin address
             for email, password, role in (
+                (
+                    LOCAL_SEED_CREDENTIALS["picker_email"],
+                    LOCAL_SEED_CREDENTIALS["picker_password"],
+                    UserRole.PICKER_STAFF.value,
+                ),
                 (
                     LOCAL_SEED_CREDENTIALS["manager_email"],
                     LOCAL_SEED_CREDENTIALS["manager_password"],
                     UserRole.STORE_MANAGER.value,
+                ),
+                (
+                    LOCAL_SEED_CREDENTIALS["admin_email"],
+                    LOCAL_SEED_CREDENTIALS["admin_password"],
+                    UserRole.ADMIN.value,
                 ),
                 (
                     LOCAL_SEED_CREDENTIALS["customer_email"],

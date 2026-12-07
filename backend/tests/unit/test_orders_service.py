@@ -1328,3 +1328,69 @@ async def test_cancel_confirmed_order_after_partial_refund_refunds_only_remainin
     with pytest.raises(ConflictError) as pending_exc:
         await svc.cancel_customer_order(user_id, order_pending_id, CustomerOrderCancelRequest())
     assert pending_exc.value.code == "PENDING_REFUND_IN_PROGRESS"
+
+
+@pytest.mark.unit
+async def test_picker_staff_cannot_store_cancel_order_via_status_transition() -> None:
+    from app.core.exceptions import PermissionDeniedError
+
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    _user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    picker_id = uuid4()
+    svc, gw = _build_service(state)
+
+    with pytest.raises(PermissionDeniedError) as exc_info:
+        await svc.transition_order_status(
+            order_id,
+            AdminOrderStatusTransitionRequest(to_status=OrderStatus.CANCELLED, reason="Attempt"),
+            actor_user_id=picker_id,
+            actor_role="PICKER_STAFF",
+        )
+    assert exc_info.value.code == "INSUFFICIENT_PERMISSIONS"
+    assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+    assert len(gw.refunds_created) == 0
+
+    with pytest.raises(NotFoundError):
+        await svc.cancel_customer_order(
+            picker_id,
+            order_id,
+            CustomerOrderCancelRequest(reason="Attempt via customer cancel"),
+        )
+    assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+
+    async with svc._uow_factory() as uow:
+        repo = svc._repo_factory(uow.session)
+        with pytest.raises(PermissionDeniedError) as tx_exc:
+            await svc._cancel_order_in_tx(
+                repo,
+                order=state.orders[order_id],
+                slot=state.slots[deliv_slot_id],
+                now=now,
+                actor_user_id=picker_id,
+                actor_role="PICKER_STAFF",
+                refund_reason="STORE_CANCEL",
+                audit_action="ORDER_STORE_CANCELLED",
+                history_reason="Direct internal attempt",
+                ip_address=None,
+                request_id=None,
+            )
+        assert tx_exc.value.code == "INSUFFICIENT_PERMISSIONS"
+        assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+
+    cancelled = await svc.transition_order_status(
+        order_id,
+        AdminOrderStatusTransitionRequest(to_status=OrderStatus.CANCELLED, reason="Manager cancel"),
+        actor_user_id=uuid4(),
+        actor_role="ADMIN",
+    )
+    assert cancelled.status == OrderStatus.CANCELLED
+    assert len(gw.refunds_created) == 1

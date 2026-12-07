@@ -4,13 +4,28 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-import { expect, type APIRequestContext, type APIResponse } from "@playwright/test";
+import {
+  expect,
+  type APIRequestContext,
+  type APIResponse,
+  type Page,
+} from "@playwright/test";
 import { resolveBackendPython, resolveDatabaseUrl } from "./env";
 import { E2E_API_ORIGIN } from "./test-data";
+
+export const SEED_PICKER_CREDENTIALS = {
+  email: "picker@local.grocerystore.ie",
+  password: "PickerLocal123!",
+} as const;
 
 export const SEED_MANAGER_CREDENTIALS = {
   email: "manager@local.grocerystore.ie",
   password: "ManagerLocal123!",
+} as const;
+
+export const SEED_ADMIN_CREDENTIALS = {
+  email: "admin@local.grocerystore.ie",
+  password: "AdminLocal123!",
 } as const;
 
 export interface CapturedSesEmail {
@@ -25,16 +40,47 @@ export interface MockSesServerHandle {
   close: () => Promise<void>;
 }
 
-export async function loginStoreManagerToken(
+export async function loginStaffToken(
   request: APIRequestContext,
+  credentials: { email: string; password: string },
   apiBaseUrl: string = E2E_API_ORIGIN,
 ): Promise<string> {
   const resp = await request.post(`${apiBaseUrl}/api/v1/auth/login`, {
-    data: SEED_MANAGER_CREDENTIALS,
+    data: credentials,
   });
   expect(resp.status(), await resp.text()).toBe(200);
   const body = (await resp.json()) as { access_token: string };
   return body.access_token;
+}
+
+export async function loginPickerStaffToken(
+  request: APIRequestContext,
+  apiBaseUrl: string = E2E_API_ORIGIN,
+): Promise<string> {
+  return loginStaffToken(request, SEED_PICKER_CREDENTIALS, apiBaseUrl);
+}
+
+export async function loginStoreManagerToken(
+  request: APIRequestContext,
+  apiBaseUrl: string = E2E_API_ORIGIN,
+): Promise<string> {
+  return loginStaffToken(request, SEED_MANAGER_CREDENTIALS, apiBaseUrl);
+}
+
+export async function loginAdminToken(
+  request: APIRequestContext,
+  apiBaseUrl: string = E2E_API_ORIGIN,
+): Promise<string> {
+  return loginStaffToken(request, SEED_ADMIN_CREDENTIALS, apiBaseUrl);
+}
+
+export async function loginAdminPortalViaUi(
+  page: Page,
+  credentials: { email: string; password: string },
+): Promise<void> {
+  await page.getByLabel(/work email/i).fill(credentials.email);
+  await page.getByLabel(/password/i).fill(credentials.password);
+  await page.getByRole("button", { name: /sign in to admin portal/i }).click();
 }
 
 export async function adminApiRequest(

@@ -3,6 +3,7 @@ import { ApiClientError, toApiClientError } from "@/lib/api/errors";
 import type { components } from "@/lib/api/generated/schema";
 import { withAdminSession, type BffHandlerDeps } from "@/lib/auth/bff-handlers";
 import { validateSameOriginRequest } from "@/lib/auth/csrf";
+import { MANAGER_ROLES, PICKER_ROLES } from "@/lib/auth/roles";
 import type { InventoryAdjustmentRequest, InventoryMovementReason } from "@/lib/inventory/types";
 
 const UUID_PATTERN =
@@ -68,10 +69,13 @@ export async function handleInventoryListGet(
   const limit = Math.min(100, Math.max(1, parseNonNegativeInt(url.searchParams.get("limit"), 20)));
   const offset = parseNonNegativeInt(url.searchParams.get("offset"), 0);
 
-  return withAdminSession(cookieValue, deps, async ({ client, accessToken }) => {
-    try {
-      const data = await unwrapApiResult(
-        client.GET("/api/v1/admin/inventory", {
+  return withAdminSession(
+    cookieValue,
+    { ...deps, allowedRoles: PICKER_ROLES },
+    async ({ client, accessToken }) => {
+      try {
+        const data = await unwrapApiResult(
+          client.GET("/api/v1/admin/inventory", {
           headers: { Authorization: `Bearer ${accessToken}` },
           params: {
             query: {
@@ -118,10 +122,13 @@ export async function handleInventoryAdjustPost(
     return jsonBffError(400, "INVALID_REQUEST", "Invalid JSON adjustment payload.");
   }
 
-  return withAdminSession(cookieValue, deps, async ({ client, accessToken }) => {
-    try {
-      const data = await unwrapApiResult(
-        client.POST("/api/v1/admin/inventory/{product_id}/adjust", {
+  return withAdminSession(
+    cookieValue,
+    { ...deps, allowedRoles: MANAGER_ROLES },
+    async ({ client, accessToken }) => {
+      try {
+        const data = await unwrapApiResult(
+          client.POST("/api/v1/admin/inventory/{product_id}/adjust", {
           headers: { Authorization: `Bearer ${accessToken}` },
           params: { path: { product_id: productId } },
           body,
@@ -159,10 +166,13 @@ export async function handleInventoryMovementsGet(
   const limit = Math.min(100, Math.max(1, parseNonNegativeInt(url.searchParams.get("limit"), 20)));
   const offset = parseNonNegativeInt(url.searchParams.get("offset"), 0);
 
-  return withAdminSession(cookieValue, deps, async ({ client, accessToken }) => {
-    try {
-      const data = await unwrapApiResult(
-        client.GET("/api/v1/admin/inventory/{product_id}/movements", {
+  return withAdminSession(
+    cookieValue,
+    { ...deps, allowedRoles: MANAGER_ROLES },
+    async ({ client, accessToken }) => {
+      try {
+        const data = await unwrapApiResult(
+          client.GET("/api/v1/admin/inventory/{product_id}/movements", {
           headers: { Authorization: `Bearer ${accessToken}` },
           params: {
             path: { product_id: productId },
@@ -224,7 +234,10 @@ export async function handleInventoryBulkImportPost(
       : "stock-take.csv";
   const fileType = uploadedFile.type || "text/csv";
 
-  return withAdminSession(cookieValue, deps, async ({ accessToken, apiBaseUrl, fetchImpl }) => {
+  return withAdminSession(
+    cookieValue,
+    { ...deps, allowedRoles: MANAGER_ROLES },
+    async ({ accessToken, apiBaseUrl, fetchImpl }) => {
     const outgoing = new FormData();
     outgoing.append("file", new Blob([fileBytes], { type: fileType }), fileName);
 

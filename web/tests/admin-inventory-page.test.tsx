@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import AdminInventoryPage from "@/app/(admin)/admin/inventory/page";
 import { AdminInventoryWorkspace } from "@/components/admin/inventory/admin-inventory-workspace";
-import type { AuthenticatedUser } from "@/lib/auth/roles";
+import type { AuthenticatedUser, UserRole } from "@/lib/auth/roles";
 import type { InventoryItem } from "@/lib/inventory/types";
 
 const redirectMock = vi.fn((target: string) => {
@@ -21,11 +21,13 @@ const getAdminSessionUserMock = vi.fn();
 
 vi.mock("next/navigation", () => ({
   redirect: (target: string) => redirectMock(target),
+  usePathname: () => "/admin/inventory",
   useRouter: () => mockRouter,
 }));
 
 vi.mock("@/lib/auth/server-session", () => ({
-  getAdminSessionUser: () => getAdminSessionUserMock(),
+  getAdminSessionUser: (options?: { allowedRoles?: ReadonlySet<UserRole> }) =>
+    getAdminSessionUserMock(options),
 }));
 
 const ADMIN_USER: AuthenticatedUser = {
@@ -81,17 +83,52 @@ describe("AdminInventoryPage and Workspace", () => {
     vi.restoreAllMocks();
   });
 
-  it("redirects unauthenticated visitors and blocks non-manager roles", async () => {
+  it("redirects unauthenticated visitors with next param, blocks CUSTOMER, and allows PICKER_STAFF read-only", async () => {
     getAdminSessionUserMock.mockResolvedValueOnce({ status: "unauthenticated" });
-    await expect(AdminInventoryPage()).rejects.toThrow("NEXT_REDIRECT:/admin/login");
+    await expect(AdminInventoryPage()).rejects.toThrow(
+      "NEXT_REDIRECT:/admin/login?next=%2Fadmin%2Finventory",
+    );
 
     getAdminSessionUserMock.mockResolvedValueOnce({
       status: "forbidden",
-      user: { ...ADMIN_USER, role: "PICKER_STAFF" },
+      reason: "not_staff",
+      user: { ...ADMIN_USER, role: "CUSTOMER" },
     });
-    const ui = await AdminInventoryPage();
-    render(ui);
+    const deniedUi = await AdminInventoryPage();
+    const { unmount } = render(deniedUi);
     expect(screen.getByRole("heading", { name: /access denied/i })).toBeInTheDocument();
+    unmount();
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [MILK_ITEM],
+          total: 1,
+          limit: 20,
+          offset: 0,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const pickerUser: AuthenticatedUser = {
+      ...ADMIN_USER,
+      email: "picker@grocerystore.ie",
+      role: "PICKER_STAFF",
+    };
+    getAdminSessionUserMock.mockResolvedValueOnce({
+      status: "authenticated",
+      user: pickerUser,
+    });
+    const pickerUi = await AdminInventoryPage();
+    render(pickerUi);
+
+    expect(getAdminSessionUserMock.mock.calls[2]?.[0]?.allowedRoles?.has("PICKER_STAFF")).toBe(true);
+    expect(await screen.findByText("Whole Milk 1L")).toBeInTheDocument();
+    expect(screen.getByText(/read-only view/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^adjust$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^history$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /bulk csv stock-take/i })).not.toBeInTheDocument();
   });
 
   it("lists stock balances, filters low stock, adjusts stock, views movements, and imports CSV", async () => {

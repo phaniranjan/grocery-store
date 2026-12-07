@@ -5,10 +5,12 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { resolveSafeAdminNextPath } from "@/lib/auth/roles";
 
-export function AdminSessionRecovery() {
+export function AdminSessionRecovery({ nextPath }: { nextPath?: string }) {
   const router = useRouter();
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const safeNextPath = resolveSafeAdminNextPath(nextPath);
 
   const attemptRefresh = useCallback(async () => {
     setErrorMessage(null);
@@ -24,7 +26,11 @@ export function AdminSessionRecovery() {
       }
 
       if (response.status === 401 || response.status === 403) {
-        router.replace("/admin/login?reason=session_expired");
+        const target =
+          safeNextPath !== "/admin"
+            ? `/admin/login?reason=session_expired&next=${encodeURIComponent(safeNextPath)}`
+            : "/admin/login?reason=session_expired";
+        router.replace(target);
         return;
       }
 
@@ -36,7 +42,7 @@ export function AdminSessionRecovery() {
         "Network error while refreshing your admin session. Please retry.",
       );
     }
-  }, [router]);
+  }, [router, safeNextPath]);
 
   useEffect(() => {
     void attemptRefresh();

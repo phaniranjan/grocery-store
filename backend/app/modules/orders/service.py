@@ -13,9 +13,11 @@ from app.core.exceptions import (
     InsufficientStockError,
     InvalidOrderStateTransitionError,
     NotFoundError,
+    PermissionDeniedError,
     ValidationDomainError,
 )
 from app.core.money import ZERO_EUR, calculate_line_drs_deposit, quantize_eur, to_stripe_cents
+from app.core.security import UserRole
 from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel
 from app.modules.catalogue.models import PricingUnit
@@ -265,6 +267,14 @@ class OrdersService:
         request_id: str | None = None,
     ) -> OrderDetailResponse:
         """Advance CONFIRMED -> PICKING, PICKING -> PACKED, or CONFIRMED|PICKING -> CANCELLED."""
+        if payload.to_status == OrderStatus.CANCELLED and actor_role not in {
+            UserRole.STORE_MANAGER.value,
+            UserRole.ADMIN.value,
+        }:
+            raise PermissionDeniedError(
+                "Store Manager or Admin role is required to cancel an order.",
+                code="INSUFFICIENT_PERMISSIONS",
+            )
         now = self._now_fn()
         pending_refund: _PendingRefundTask | None = None
 
@@ -803,6 +813,14 @@ class OrdersService:
         ip_address: str | None,
         request_id: str | None,
     ) -> _PendingRefundTask | None:
+        if refund_reason != "CUSTOMER_SELF_CANCEL" and actor_role not in {
+            UserRole.STORE_MANAGER.value,
+            UserRole.ADMIN.value,
+        }:
+            raise PermissionDeniedError(
+                "Store Manager or Admin role is required to cancel an order.",
+                code="INSUFFICIENT_PERMISSIONS",
+            )
         previous_status = order.status
         if slot is not None and slot.reserved_count > 0:
             slot.reserved_count -= 1
