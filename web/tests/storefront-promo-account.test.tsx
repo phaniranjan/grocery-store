@@ -784,5 +784,8 @@ describe("Increment 3A — cart promo codes, checkout entry, header links, and a
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent(/irish.*or international/i);
     });
+    expect(
+      screen.getByRole("button", { name: /create account & sync cart/i }).closest("form"),
+    ).toHaveAttribute("novalidate");
   });
 });
