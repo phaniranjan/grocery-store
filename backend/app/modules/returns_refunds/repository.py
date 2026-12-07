@@ -155,7 +155,7 @@ class SqlAlchemyReturnsRefundsRepository(SqlAlchemyOrdersRepository):
                 RefundRequestItemModel.refund_request_id == RefundRequestModel.id,
             )
             .where(RefundRequestModel.order_id == order_id)
-            .order_by(RefundRequestModel.created_at.asc(), RefundRequestItemModel.id.asc())
+            .order_by(RefundRequestModel.id.asc(), RefundRequestItemModel.id.asc())
         )
         if for_update:
             stmt = stmt.with_for_update(of=RefundRequestModel).execution_options(

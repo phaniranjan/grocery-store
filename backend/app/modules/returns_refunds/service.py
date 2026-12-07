@@ -500,8 +500,8 @@ class ReturnsRefundsService:
             profile = await repo.get_customer_profile_by_user_id(user_id)
             if profile is None:
                 raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
-            req = await repo.get_refund_request_by_id(request_id, for_update=True)
-            if req is None or req.customer_id != profile.id:
+            _, req = await self._lock_order_then_refund_request(repo, request_id)
+            if req.customer_id != profile.id:
                 raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
             if req.status != RefundRequestStatus.REQUESTED.value:
                 raise InvalidOrderStateTransitionError(
@@ -623,9 +623,7 @@ class ReturnsRefundsService:
         now = self._now_fn()
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
-            req = await repo.get_refund_request_by_id(request_id, for_update=True)
-            if req is None:
-                raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
+            _, req = await self._lock_order_then_refund_request(repo, request_id)
             validate_refund_request_transition(req.status, RefundRequestStatus.UNDER_REVIEW)
 
             prev = req.status
@@ -675,12 +673,9 @@ class ReturnsRefundsService:
         now = self._now_fn()
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
-            req = await repo.get_refund_request_by_id(request_id, for_update=True)
-            if req is None:
-                raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
+            order, req = await self._lock_order_then_refund_request(repo, request_id)
             validate_refund_request_transition(req.status, RefundRequestStatus.REJECTED)
 
-            order = await repo.get_order_by_id(req.order_id)
             prev = req.status
             req.status = RefundRequestStatus.REJECTED.value
             req.rejected_by_user_id = actor_user_id
@@ -835,12 +830,11 @@ class ReturnsRefundsService:
                     raise IdempotencyInProgressError()
 
             if task is None:
-                req = await repo.get_refund_request_by_id(request_id, for_update=True)
-                if req is None:
+                try:
+                    order, req = await self._lock_order_then_refund_request(repo, request_id)
+                except NotFoundError:
                     await uow.rollback()
-                    raise NotFoundError(
-                        "Refund request not found.", code="REFUND_REQUEST_NOT_FOUND"
-                    )
+                    raise
                 if req.status == RefundRequestStatus.REFUNDED.value:
                     resp = await self._hydrate_refund_request(repo, req)
                     await self._complete_idempotency(
@@ -861,10 +855,9 @@ class ReturnsRefundsService:
                         code="INVALID_REFUND_REQUEST_STATE",
                     )
 
-                order = await repo.get_order_by_id(req.order_id, for_update=True)
-                payment = await repo.get_payment_by_order_id(req.order_id, for_update=True)
-                refunds = await repo.list_refunds_for_order(req.order_id, for_update=True)
-                if order is None or payment is None:
+                payment = await repo.get_payment_by_order_id(order.id, for_update=True)
+                refunds = await repo.list_refunds_for_order(order.id, for_update=True)
+                if payment is None:
                     await uow.rollback()
                     raise ConflictError("Order payment not found.", code="INVALID_PAYMENT_STATE")
 
@@ -1039,6 +1032,23 @@ class ReturnsRefundsService:
             idem.response_status = status_code
             idem.response_body = body
 
+    async def _lock_order_then_refund_request(
+        self,
+        repo: ReturnsRefundsRepository,
+        request_id: UUID,
+    ) -> tuple[OrderModel, RefundRequestModel]:
+        """Acquire orders FOR UPDATE before locking refund_requests to avoid AB-BA deadlocks."""
+        req_meta = await repo.get_refund_request_by_id(request_id, for_update=False)
+        if req_meta is None:
+            raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
+        order = await repo.get_order_by_id(req_meta.order_id, for_update=True)
+        if order is None:
+            raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
+        req = await repo.get_refund_request_by_id(request_id, for_update=True)
+        if req is None:
+            raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
+        return order, req
+
     async def _inspect_inflight_refund_request(
         self,
         repo: ReturnsRefundsRepository,
@@ -1048,14 +1058,11 @@ class ReturnsRefundsService:
         refund_id: UUID,
         now: datetime,
     ) -> RefundRequestResponse | _PendingApprovedRefundTask:
-        req = await repo.get_refund_request_by_id(request_id, for_update=True)
-        if req is None:
-            raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
-        order = await repo.get_order_by_id(req.order_id, for_update=True)
-        payment = await repo.get_payment_by_order_id(req.order_id, for_update=True)
-        refunds = await repo.list_refunds_for_order(req.order_id, for_update=True)
+        order, req = await self._lock_order_then_refund_request(repo, request_id)
+        payment = await repo.get_payment_by_order_id(order.id, for_update=True)
+        refunds = await repo.list_refunds_for_order(order.id, for_update=True)
         target = next((r for r in refunds if r.id == refund_id), None)
-        if target is None or payment is None or order is None:
+        if target is None or payment is None:
             raise IdempotencyInProgressError()
 
         if target.status == RefundStatus.SUCCEEDED.value:
@@ -1220,10 +1227,11 @@ class ReturnsRefundsService:
                 await uow.rollback()
                 raise IdempotencyInProgressError()
 
-            req = await repo.get_refund_request_by_id(request_id, for_update=True)
-            if req is None:
+            try:
+                order, req = await self._lock_order_then_refund_request(repo, request_id)
+            except NotFoundError:
                 await uow.rollback()
-                raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
+                raise
             if req.status not in (
                 RefundRequestStatus.REQUESTED.value,
                 RefundRequestStatus.UNDER_REVIEW.value,
@@ -1247,10 +1255,6 @@ class ReturnsRefundsService:
                         code="RETURN_REQUIRED_BEFORE_REFUND",
                     )
 
-            order = await repo.get_order_by_id(req.order_id, for_update=True)
-            if order is None:
-                await uow.rollback()
-                raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
             validate_order_eligible_for_post_fulfilment(order.status)
 
             payment = await repo.get_payment_by_order_id(order.id, for_update=True)
@@ -1448,8 +1452,8 @@ class ReturnsRefundsService:
             idem = await repo.get_idempotency_for_update(
                 user_id=actor_user_id, endpoint=endpoint, key=key
             )
-            req = await repo.get_refund_request_by_id(task.refund_request_id, for_update=True)
             order = await repo.get_order_by_id(task.order_id, for_update=True)
+            req = await repo.get_refund_request_by_id(task.refund_request_id, for_update=True)
             payment = await repo.get_payment_by_order_id(task.order_id, for_update=True)
             refunds = await repo.list_refunds_for_order(task.order_id, for_update=True)
 

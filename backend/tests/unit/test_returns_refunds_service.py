@@ -1027,3 +1027,138 @@ async def test_cumulative_item_level_refund_cap_across_claims_and_approvals() ->
         actor_role=UserRole.STORE_MANAGER.value,
     )
     assert approved_req3.status == RefundRequestStatus.REFUNDED
+
+
+@pytest.mark.unit
+async def test_concurrent_item_level_claims_and_approvals_preserve_item_cap() -> None:
+    now = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)
+    state = _ReturnsMemoryState(now)
+    order_id, cust_user_id, _, order_items = _seed_delivered_order(
+        state, amount_captured=Decimal("20.00")
+    )
+    item_a, item_b = order_items[0], order_items[1]
+    item_a.unit_price_incl_vat = Decimal("5.00")
+    item_a.line_total = Decimal("10.00")
+    item_b.unit_price_incl_vat = Decimal("5.00")
+    item_b.line_total = Decimal("10.00")
+
+    gateway = _RefundTestGateway()
+    svc = ReturnsRefundsService(
+        uow_factory=lambda: _ReturnsSnapshotUoW(state),
+        payment_gateway=gateway,
+        repo_factory=lambda _s: _MemoryReturnsRefundsRepo(state),
+        now_fn=lambda: now,
+    )
+    manager_id = uuid4()
+
+    # 1. Concurrent customer claims competing for item_a's 10.00 EUR cap (6.00 + 6.00 > 10.00)
+    c1, c2 = await asyncio.gather(
+        svc.create_customer_refund_request(
+            user_id=cust_user_id,
+            order_id=order_id,
+            payload=RefundRequestCreateRequest(
+                reason_code=RefundReasonCode.DAMAGED_OR_SPOILED,
+                reason="Concurrent item A claim 1",
+                items=[
+                    RefundRequestItemInput(
+                        order_item_id=item_a.id,
+                        requested_qty=Decimal("1"),
+                        requested_amount=Decimal("6.00"),
+                    )
+                ],
+            ),
+        ),
+        svc.create_customer_refund_request(
+            user_id=cust_user_id,
+            order_id=order_id,
+            payload=RefundRequestCreateRequest(
+                reason_code=RefundReasonCode.QUALITY_ISSUE,
+                reason="Concurrent item A claim 2",
+                items=[
+                    RefundRequestItemInput(
+                        order_item_id=item_a.id,
+                        requested_qty=Decimal("1"),
+                        requested_amount=Decimal("6.00"),
+                    )
+                ],
+            ),
+        ),
+        return_exceptions=True,
+    )
+    c_wins = [r for r in (c1, c2) if not isinstance(r, BaseException)]
+    c_losses = [r for r in (c1, c2) if isinstance(r, BaseException)]
+    assert len(c_wins) == 1
+    assert len(c_losses) == 1
+    assert isinstance(c_losses[0], ValidationDomainError)
+    assert c_losses[0].code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+    req_first = c_wins[0]
+    assert not isinstance(req_first, BaseException)
+
+    # Move req_first to UNDER_REVIEW and confirm cap still blocks over-claim
+    reviewed = await svc.review_refund_request(
+        request_id=req_first.id,
+        payload=RefundRequestReviewRequest(resolution_note="Reviewing item A"),
+        actor_user_id=manager_id,
+        actor_role=UserRole.STORE_MANAGER.value,
+    )
+    assert reviewed.status == RefundRequestStatus.UNDER_REVIEW
+    with pytest.raises(ValidationDomainError) as under_rev_over:
+        await svc.create_customer_refund_request(
+            user_id=cust_user_id,
+            order_id=order_id,
+            payload=RefundRequestCreateRequest(
+                reason_code=RefundReasonCode.OTHER,
+                reason="Overlaps UNDER_REVIEW request",
+                items=[
+                    RefundRequestItemInput(
+                        order_item_id=item_a.id,
+                        requested_qty=Decimal("1"),
+                        requested_amount=Decimal("4.50"),
+                    )
+                ],
+            ),
+        )
+    assert under_rev_over.value.code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+    # Valid second claim for remaining 4.00 EUR on item_a succeeds
+    req_second = await svc.create_customer_refund_request(
+        user_id=cust_user_id,
+        order_id=order_id,
+        payload=RefundRequestCreateRequest(
+            reason_code=RefundReasonCode.OTHER,
+            reason="Remaining 4.00 on item A",
+            items=[
+                RefundRequestItemInput(
+                    order_item_id=item_a.id,
+                    requested_qty=Decimal("1"),
+                    requested_amount=Decimal("4.00"),
+                )
+            ],
+        ),
+    )
+
+    # 2. Concurrent approvals on item_a: req_first (8.00) vs req_second (4.00) exceed 10.00 cap.
+    a1, a2 = await asyncio.gather(
+        svc.approve_refund_request(
+            request_id=req_first.id,
+            payload=RefundRequestApproveRequest(approved_amount=Decimal("8.00")),
+            idempotency_key="conc-item-app-1",
+            actor_user_id=manager_id,
+            actor_role=UserRole.STORE_MANAGER.value,
+        ),
+        svc.approve_refund_request(
+            request_id=req_second.id,
+            payload=RefundRequestApproveRequest(),
+            idempotency_key="conc-item-app-2",
+            actor_user_id=manager_id,
+            actor_role=UserRole.STORE_MANAGER.value,
+        ),
+        return_exceptions=True,
+    )
+    a_wins = [r for r in (a1, a2) if not isinstance(r, BaseException)]
+    a_losses = [r for r in (a1, a2) if isinstance(r, BaseException)]
+    assert len(a_wins) == 1
+    assert len(a_losses) == 1
+    assert isinstance(a_losses[0], ValidationDomainError)
+    assert a_losses[0].code == "EXCEEDS_ITEM_REFUNDABLE_CAP"

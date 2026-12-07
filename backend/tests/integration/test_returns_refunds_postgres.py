@@ -29,6 +29,7 @@ from app.modules.returns_refunds.schemas import (
     RefundRequestApproveRequest,
     RefundRequestCreateRequest,
     RefundRequestItemInput,
+    RefundRequestReviewRequest,
     ReturnCreateRequest,
     ReturnDecisionRequest,
     ReturnInspectItemInput,
@@ -400,8 +401,9 @@ async def test_postgres_return_inspection_db_triggers_and_item_refund_cap(
             now_fn=lambda: now,
         )
 
-        # 1. Cumulative per-item refund cap holds in PostgreSQL even when payment cap is 50.00 EUR
-        await svc.create_customer_refund_request(
+        # 1. Cumulative per-item refund cap holds in PostgreSQL across REQUESTED, UNDER_REVIEW,
+        #    concurrent creates, and concurrent approvals even when payment cap is 50.00 EUR.
+        req_first = await svc.create_customer_refund_request(
             user_id=ids["cust_user_id"],
             order_id=order_id,
             payload=RefundRequestCreateRequest(
@@ -416,13 +418,19 @@ async def test_postgres_return_inspection_db_triggers_and_item_refund_cap(
                 ],
             ),
         )
+        await svc.review_refund_request(
+            request_id=req_first.id,
+            payload=RefundRequestReviewRequest(resolution_note="Reviewing first line claim"),
+            actor_user_id=ids["picker_user_id"],
+            actor_role=UserRole.STORE_MANAGER.value,
+        )
         with pytest.raises(ValidationDomainError) as item_cap_exc:
             await svc.create_customer_refund_request(
                 user_id=ids["cust_user_id"],
                 order_id=order_id,
                 payload=RefundRequestCreateRequest(
                     reason_code=RefundReasonCode.QUALITY_ISSUE,
-                    reason="Second over-claiming same line",
+                    reason="Second over-claiming UNDER_REVIEW line",
                     items=[
                         RefundRequestItemInput(
                             order_item_id=item_id,
@@ -433,6 +441,75 @@ async def test_postgres_return_inspection_db_triggers_and_item_refund_cap(
                 ),
             )
         assert item_cap_exc.value.code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+        remaining_for_item = (line_total - first_claim).quantize(Decimal("0.01"))
+        c1, c2 = await asyncio.gather(
+            svc.create_customer_refund_request(
+                user_id=ids["cust_user_id"],
+                order_id=order_id,
+                payload=RefundRequestCreateRequest(
+                    reason_code=RefundReasonCode.QUALITY_ISSUE,
+                    reason="Concurrent remaining item claim 1",
+                    items=[
+                        RefundRequestItemInput(
+                            order_item_id=item_id,
+                            requested_qty=Decimal("1"),
+                            requested_amount=remaining_for_item,
+                        )
+                    ],
+                ),
+            ),
+            svc.create_customer_refund_request(
+                user_id=ids["cust_user_id"],
+                order_id=order_id,
+                payload=RefundRequestCreateRequest(
+                    reason_code=RefundReasonCode.QUALITY_ISSUE,
+                    reason="Concurrent remaining item claim 2",
+                    items=[
+                        RefundRequestItemInput(
+                            order_item_id=item_id,
+                            requested_qty=Decimal("1"),
+                            requested_amount=remaining_for_item,
+                        )
+                    ],
+                ),
+            ),
+            return_exceptions=True,
+        )
+        create_wins = [r for r in (c1, c2) if not isinstance(r, BaseException)]
+        create_losses = [r for r in (c1, c2) if isinstance(r, BaseException)]
+        assert len(create_wins) == 1
+        assert len(create_losses) == 1
+        assert isinstance(create_losses[0], ValidationDomainError)
+        assert create_losses[0].code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
+
+        req_second = create_wins[0]
+        assert not isinstance(req_second, BaseException)
+        gw.slow_delay_seconds = 0.08
+        app1, app2 = await asyncio.gather(
+            svc.approve_refund_request(
+                request_id=req_first.id,
+                payload=RefundRequestApproveRequest(approved_amount=first_claim + Decimal("1.00")),
+                idempotency_key="pg-item-conc-app-1",
+                actor_user_id=ids["picker_user_id"],
+                actor_role=UserRole.STORE_MANAGER.value,
+            ),
+            svc.approve_refund_request(
+                request_id=req_second.id,
+                payload=RefundRequestApproveRequest(),
+                idempotency_key="pg-item-conc-app-2",
+                actor_user_id=ids["picker_user_id"],
+                actor_role=UserRole.STORE_MANAGER.value,
+            ),
+            return_exceptions=True,
+        )
+        gw.slow_delay_seconds = 0.0
+        app_wins = [r for r in (app1, app2) if not isinstance(r, BaseException)]
+        app_losses = [r for r in (app1, app2) if isinstance(r, BaseException)]
+        assert len(app_wins) == 1
+        assert len(app_losses) == 1
+        assert isinstance(app_losses[0], ValidationDomainError)
+        assert app_losses[0].code == "EXCEEDS_ITEM_REFUNDABLE_CAP"
 
         # 2. DB constraint triggers reject marking return INSPECTED without exact qty conservation,
         #    and reject non-zero inspection dispositions while return status is non-INSPECTED.
