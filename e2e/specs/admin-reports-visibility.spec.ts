@@ -165,8 +165,8 @@ test.describe("3G.4: Admin operational reporting & visibility", () => {
 
       // 6. Irish VAT & DRS tab: Standard 23% + DRS Deposit buckets & CSV export
       await page.getByRole("tab", { name: "Irish VAT & DRS" }).click();
-      await expect(page.getByText("Merchandise — Standard 23%")).toBeVisible();
-      await expect(page.getByText("Irish DRS Deposit (0% VAT)")).toBeVisible();
+      await expect(page.getByText("Products · STANDARD_23")).toBeVisible();
+      await expect(page.getByText("Re-turn DRS Deposits (0% VAT)")).toBeVisible();
 
       const [vatCsvDownload] = await Promise.all([
         page.waitForEvent("download"),
