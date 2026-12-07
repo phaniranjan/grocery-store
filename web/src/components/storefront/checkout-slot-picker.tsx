@@ -61,8 +61,15 @@ export function CheckoutSlotPicker({
 
   if (grouped.length === 0) {
     return (
-      <div className="rounded-xl border border-stone-200 bg-stone-50 px-4 py-5 text-xs text-stone-600">
-        No open {modeLabel} slots are available in the upcoming 7-day window.
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-stone-200 bg-stone-50 px-4 py-5 text-xs text-stone-600">
+        <span>No open {modeLabel} slots are available in the upcoming 7-day window.</span>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="rounded-md border border-stone-300 bg-white px-3 py-1.5 font-semibold text-stone-900 hover:bg-stone-100"
+        >
+          Refresh Slots
+        </button>
       </div>
     );
   }

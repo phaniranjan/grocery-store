@@ -67,6 +67,19 @@ export function CustomerAuthCard() {
     setErrorMessage(null);
 
     let normalizedPhone = "";
+    const trimmedEmail = email.trim();
+    if (mode === "register" && (!firstName.trim() || !lastName.trim())) {
+      setErrorMessage("First name and last name are required.");
+      return;
+    }
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMessage("Enter a valid email address.");
+      return;
+    }
+    if (mode === "login" && !password) {
+      setErrorMessage("Password is required.");
+      return;
+    }
     if (mode === "register") {
       if (password.length < 10) {
         setErrorMessage("Password must be at least 10 characters long.");
@@ -160,7 +173,7 @@ export function CustomerAuthCard() {
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {mode === "register" ? (
             <div className="grid gap-3 sm:grid-cols-2">
               <div>

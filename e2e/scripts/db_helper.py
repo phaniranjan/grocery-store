@@ -583,6 +583,111 @@ async def _run(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                 "audit_logs": parsed_mismatch_audits,
             }
 
+        if action == "expire_order_reservations":
+            order_id = UUID(str(payload["order_id"]))
+            seconds_ago = int(payload.get("seconds_ago", 300))
+            updated = await conn.fetch(
+                """
+                UPDATE stock_reservations
+                SET expires_at = NOW() - make_interval(secs => $2)
+                WHERE order_id = $1::uuid AND status = 'ACTIVE'
+                RETURNING id, status, expires_at
+                """,
+                order_id,
+                seconds_ago,
+            )
+            return {
+                "updated_count": len(updated),
+                "reservation_ids": [r["id"] for r in updated],
+            }
+
+        if action == "block_open_slots":
+            slot_type = str(payload["slot_type"])
+            updated = await conn.fetch(
+                """
+                UPDATE fulfilment_slots
+                SET is_blocked = TRUE
+                WHERE slot_type = $1 AND is_blocked = FALSE
+                RETURNING id
+                """,
+                slot_type,
+            )
+            return {
+                "blocked_slot_ids": [r["id"] for r in updated],
+            }
+
+        if action == "restore_unblocked_slots":
+            slot_ids = [UUID(str(sid)) for sid in payload.get("slot_ids", [])]
+            if not slot_ids:
+                return {"restored_count": 0}
+            updated = await conn.fetch(
+                """
+                UPDATE fulfilment_slots
+                SET is_blocked = FALSE
+                WHERE id = ANY($1::uuid[])
+                RETURNING id
+                """,
+                slot_ids,
+            )
+            return {"restored_count": len(updated)}
+
+        if action == "set_user_active_state":
+            row = await conn.fetchrow(
+                """
+                UPDATE users
+                SET is_active = $2
+                WHERE lower(email) = lower($1)
+                RETURNING id, email, is_active
+                """,
+                str(payload["email"]),
+                bool(payload["is_active"]),
+            )
+            if row is None:
+                raise ValueError(f"Unknown user email: {payload['email']}")
+            return dict(row)
+
+        if action == "expire_slot_cutoff":
+            slot_id = UUID(str(payload["slot_id"]))
+            seconds_ago = int(payload.get("seconds_ago", 300))
+            prev = await conn.fetchrow(
+                "SELECT id, cutoff_at FROM fulfilment_slots WHERE id = $1::uuid",
+                slot_id,
+            )
+            if prev is None:
+                raise ValueError(f"Unknown slot_id: {payload['slot_id']}")
+            updated = await conn.fetchrow(
+                """
+                UPDATE fulfilment_slots
+                SET cutoff_at = NOW() - make_interval(secs => $2)
+                WHERE id = $1::uuid
+                RETURNING id, cutoff_at
+                """,
+                slot_id,
+                seconds_ago,
+            )
+            return {
+                "slot_id": prev["id"],
+                "previous_cutoff_at": prev["cutoff_at"],
+                "new_cutoff_at": updated["cutoff_at"] if updated else None,
+            }
+
+        if action == "restore_slot_cutoff":
+            slot_id = UUID(str(payload["slot_id"]))
+            previous_cutoff = datetime.fromisoformat(str(payload["cutoff_at"]))
+            updated = await conn.fetchrow(
+                """
+                UPDATE fulfilment_slots
+                SET cutoff_at = $2
+                WHERE id = $1::uuid
+                RETURNING id, cutoff_at
+                """,
+                slot_id,
+                previous_cutoff,
+            )
+            if updated is None:
+                raise ValueError(f"Unknown slot_id: {payload['slot_id']}")
+            return {"slot_id": updated["id"], "cutoff_at": updated["cutoff_at"]}
+
         raise ValueError(f"Unsupported action: {action}")
     finally:
         await conn.close()

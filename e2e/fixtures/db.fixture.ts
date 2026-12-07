@@ -307,3 +307,52 @@ export function enqueueReconcileStripeJob(params: {
 export function inspectReconciliationDbState(): DbReconciliationSnapshot {
   return runDbHelper<DbReconciliationSnapshot>("inspect_reconciliation_runs", {});
 }
+
+export function expireOrderReservationsDbState(
+  orderId: string,
+  secondsAgo = 300,
+): { updated_count: number; reservation_ids: string[] } {
+  return runDbHelper("expire_order_reservations", {
+    order_id: orderId,
+    seconds_ago: secondsAgo,
+  });
+}
+
+export function blockOpenSlotsDbState(
+  slotType: "DELIVERY" | "COLLECTION",
+): { blocked_slot_ids: string[] } {
+  return runDbHelper("block_open_slots", { slot_type: slotType });
+}
+
+export function restoreUnblockedSlotsDbState(
+  slotIds: string[],
+): { restored_count: number } {
+  return runDbHelper("restore_unblocked_slots", { slot_ids: slotIds });
+}
+
+export function setCustomerActiveDbState(
+  email: string,
+  isActive: boolean,
+): { id: string; email: string; is_active: boolean } {
+  return runDbHelper("set_user_active_state", { email, is_active: isActive });
+}
+
+export function expireSlotCutoffDbState(
+  slotId: string,
+  secondsAgo = 300,
+): { slot_id: string; previous_cutoff_at: string; new_cutoff_at: string } {
+  return runDbHelper("expire_slot_cutoff", {
+    slot_id: slotId,
+    seconds_ago: secondsAgo,
+  });
+}
+
+export function restoreSlotCutoffDbState(
+  slotId: string,
+  cutoffAt: string,
+): { slot_id: string; cutoff_at: string } {
+  return runDbHelper("restore_slot_cutoff", {
+    slot_id: slotId,
+    cutoff_at: cutoffAt,
+  });
+}

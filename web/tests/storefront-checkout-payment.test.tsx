@@ -878,4 +878,97 @@ describe("Increment 3B Phase 2 — idempotent confirm, local payment simulation,
       await screen.findByText("Payment provider rejected order confirmation."),
     ).toBeVisible();
   });
+
+  it("disables simulated payment completion and renders catalogue recovery link on 409 RESERVATION_EXPIRED", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(ACTIVE_CART);
+      }
+      if (url.endsWith("/api/checkout/config")) {
+        return makeJsonResponse({
+          payment_mode: "LOCAL_SIMULATED",
+          stripe_publishable_key: null,
+          local_simulation_enabled: true,
+        });
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([]);
+      }
+      if (url.includes("/api/slots?")) {
+        return makeJsonResponse(COLLECTION_SLOTS);
+      }
+      if (url.endsWith("/api/checkout/preview") && init?.method === "POST") {
+        return makeJsonResponse(COLLECTION_PREVIEW);
+      }
+      if (url.endsWith("/api/checkout/confirm") && init?.method === "POST") {
+        return makeJsonResponse(
+          {
+            order_id: ORDER_ID,
+            order_number: "GS-2026-EXP01",
+            status: "PENDING_PAYMENT",
+            payment_status: "REQUIRES_PAYMENT",
+            total_amount: "24.60",
+            payment_intent_id: "pi_sim_exp01",
+            client_secret: null,
+            reservation_expires_at: "2026-12-06T12:15:00Z",
+          },
+          201,
+        );
+      }
+      if (url.endsWith(`/api/orders/${ORDER_ID}/simulate-payment`) && init?.method === "POST") {
+        return makeJsonResponse(
+          {
+            error: {
+              code: "RESERVATION_EXPIRED",
+              message:
+                "Order reservation expired before payment completed; stock and slot holds have been released.",
+            },
+          },
+          409,
+        );
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CheckoutWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("radio", { name: /store collection/i }));
+    fireEvent.click(await screen.findByRole("radio", { name: /7 left/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /place order/i })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /place order/i }));
+
+    const payBtn = await screen.findByRole("button", { name: /complete simulated payment/i });
+    fireEvent.click(payBtn);
+
+    expect(
+      await screen.findByText(/order reservation expired before payment completed/i),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(payBtn).toBeDisabled();
+    });
+    const recoveryLink = screen.getByRole("link", { name: /browse catalogue/i });
+    expect(recoveryLink).toHaveAttribute("href", "/catalogue");
+  });
 });

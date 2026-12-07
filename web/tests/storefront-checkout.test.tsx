@@ -743,4 +743,76 @@ describe("Increment 3B Phase 1 — fulfilment, address, slot selection, and auth
     });
     expect(previewCallCount).toBe(2);
   });
+
+  it("shows refresh control when zero open slots exist and recovers after 503 slot service outage", async () => {
+    let slotCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/customer/auth/me")) {
+        return makeJsonResponse({
+          authenticated: true,
+          user: {
+            id: CUSTOMER_ID,
+            email: "aoife@example.ie",
+            role: "CUSTOMER",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-01T10:00:00Z",
+          },
+          profile: PROFILE,
+        });
+      }
+      if (url.endsWith("/api/cart")) {
+        return makeJsonResponse(BASE_CART);
+      }
+      if (url.endsWith("/api/checkout/config")) {
+        return makeJsonResponse({
+          payment_mode: "LOCAL_SIMULATED",
+          stripe_publishable_key: null,
+          local_simulation_enabled: true,
+        });
+      }
+      if (url.endsWith("/api/customer/addresses")) {
+        return makeJsonResponse([]);
+      }
+      if (url.includes("/api/slots?")) {
+        slotCalls += 1;
+        if (slotCalls === 1) {
+          return makeJsonResponse({ items: [], quote: null });
+        }
+        if (slotCalls === 2) {
+          return makeJsonResponse(
+            {
+              error: {
+                code: "SLOTS_UNAVAILABLE",
+                message: "Slot service is temporarily unavailable.",
+              },
+            },
+            503,
+          );
+        }
+        return makeJsonResponse(COLLECTION_SLOTS);
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <StorefrontCartProvider>
+        <CheckoutWorkspace />
+      </StorefrontCartProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("radio", { name: /store collection/i }));
+
+    expect(await screen.findByText(/no open collection slots are available/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /refresh slots/i }));
+    expect(await screen.findByText("Slot service is temporarily unavailable.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /place order/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
+    expect(await screen.findByRole("radio", { name: /7 left/i })).toBeVisible();
+  });
 });

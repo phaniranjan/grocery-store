@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useOptionalStorefrontCart } from "@/components/storefront/cart-provider";
 import { formatEur } from "@/components/storefront/catalogue-helpers";
@@ -27,16 +28,20 @@ export interface OrderPaymentPanelProps {
   onOrderConverged: (order: OrderDetailResponse) => void;
 }
 
-async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+async function readErrorInfo(
+  response: Response,
+  fallback: string,
+): Promise<{ code: string | null; message: string }> {
   try {
-    const payload = (await response.json()) as { error?: { message?: string } };
-    if (payload.error?.message) {
-      return payload.error.message;
-    }
+    const payload = (await response.json()) as { error?: { code?: string; message?: string } };
+    return {
+      code: payload.error?.code ?? null,
+      message: payload.error?.message || fallback,
+    };
   } catch {
     // Keep fallback error
   }
-  return fallback;
+  return { code: null, message: fallback };
 }
 
 export function OrderPaymentPanel({
@@ -58,6 +63,7 @@ export function OrderPaymentPanel({
   const [stripeReady, setStripeReady] = useState(false);
   const [stripeLoadError, setStripeLoadError] = useState<string | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [reservationExpired, setReservationExpired] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
   const isStripeMode = paymentConfig?.payment_mode === "STRIPE";
@@ -128,9 +134,11 @@ export function OrderPaymentPanel({
         return;
       }
       if (!resp.ok) {
-        setPaymentError(
-          await readErrorMessage(resp, "Unable to verify payment status right now."),
-        );
+        const info = await readErrorInfo(resp, "Unable to verify payment status right now.");
+        if (info.code === "RESERVATION_EXPIRED" || info.code === "RESERVATION_NOT_ACTIVE") {
+          setReservationExpired(true);
+        }
+        setPaymentError(info.message);
         return;
       }
       onOrderConverged((await resp.json()) as OrderDetailResponse);
@@ -185,9 +193,14 @@ export function OrderPaymentPanel({
         return;
       }
       if (!resp.ok) {
-        setPaymentError(
-          await readErrorMessage(resp, "Unable to run local payment simulation right now."),
+        const info = await readErrorInfo(
+          resp,
+          "Unable to run local payment simulation right now.",
         );
+        if (info.code === "RESERVATION_EXPIRED" || info.code === "RESERVATION_NOT_ACTIVE") {
+          setReservationExpired(true);
+        }
+        setPaymentError(info.message);
         return;
       }
       onOrderConverged((await resp.json()) as OrderDetailResponse);
@@ -240,7 +253,7 @@ export function OrderPaymentPanel({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={!stripeReady || isProcessing}
+                disabled={!stripeReady || isProcessing || reservationExpired}
                 className="min-h-11"
               >
                 {isProcessing ? "Authorizing Payment..." : `Pay ${formatEur(totalAmount)}`}
@@ -288,7 +301,7 @@ export function OrderPaymentPanel({
             <Button
               type="button"
               variant="primary"
-              disabled={isProcessing}
+              disabled={isProcessing || reservationExpired}
               onClick={() => void handleLocalSimulation("succeeded")}
             >
               {isProcessing ? "Processing..." : "Complete Simulated Payment"}
@@ -296,7 +309,7 @@ export function OrderPaymentPanel({
             <Button
               type="button"
               variant="secondary"
-              disabled={isProcessing}
+              disabled={isProcessing || reservationExpired}
               onClick={() => void handleLocalSimulation("canceled")}
             >
               Cancel Simulated Payment
@@ -326,12 +339,28 @@ export function OrderPaymentPanel({
       )}
 
       {paymentError ? (
-        <p
+        <div
           role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800"
+          className="space-y-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-medium text-red-800"
         >
-          {paymentError}
-        </p>
+          <p>{paymentError}</p>
+          {reservationExpired ? (
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Link
+                href="/catalogue"
+                className="inline-flex min-h-9 items-center justify-center rounded-md bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-700"
+              >
+                Browse Catalogue to Reorder
+              </Link>
+              <Link
+                href={`/orders/${orderId}`}
+                className="inline-flex min-h-9 items-center justify-center rounded-md border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-900 hover:bg-red-100"
+              >
+                View Order Status
+              </Link>
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </Card>
   );
