@@ -156,7 +156,7 @@ async def test_collection_queue_filters_by_slot_status_and_pickup_code() -> None
     filtered = await svc.list_collections(pickup_code="xyz789")
     assert filtered.total == 1
     assert filtered.items[0].order_id == o2
-    assert filtered.items[0].pickup_code == "XYZ789"
+    assert "pickup_code" not in filtered.items[0].model_dump()
 
 
 @pytest.mark.unit

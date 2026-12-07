@@ -42,6 +42,7 @@ class OrdersRepository(Protocol):
         status: str | None = None,
         slot_id: UUID | None = None,
         fulfilment_type: str | None = None,
+        q: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[OrderModel], int]: ...
@@ -169,6 +170,7 @@ class SqlAlchemyOrdersRepository(SqlAlchemyPaymentWebhookRepository):
         status: str | None = None,
         slot_id: UUID | None = None,
         fulfilment_type: str | None = None,
+        q: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[OrderModel], int]:
@@ -181,6 +183,10 @@ class SqlAlchemyOrdersRepository(SqlAlchemyPaymentWebhookRepository):
             filters.append(OrderModel.slot_id == slot_id)
         if fulfilment_type is not None:
             filters.append(OrderModel.fulfilment_type == fulfilment_type)
+        cleaned_q = q.strip() if q else ""
+        if cleaned_q:
+            escaped_q = cleaned_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            filters.append(OrderModel.order_number.ilike(f"%{escaped_q}%", escape="\\"))
 
         count_stmt = select(func.count(OrderModel.id)).where(*filters)
         total = int((await self._session.scalar(count_stmt)) or 0)

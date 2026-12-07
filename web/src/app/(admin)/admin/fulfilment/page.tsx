@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
-import { AdminPlaceholderWorkspace } from "@/components/admin/admin-placeholder-workspace";
 import { AdminPortalShell } from "@/components/admin/admin-portal-shell";
 import { renderAdminSessionGate } from "@/components/admin/admin-session-gate";
+import { AdminFulfilmentWorkspace } from "@/components/admin/fulfilment/admin-fulfilment-workspace";
 import { STAFF_PORTAL_ROLES } from "@/lib/auth/roles";
 import { getAdminSessionUser } from "@/lib/auth/server-session";
 
@@ -23,16 +23,7 @@ export default async function AdminFulfilmentPage() {
 
   return (
     <AdminPortalShell user={session.user}>
-      <AdminPlaceholderWorkspace
-        title="Fulfilment & Dispatch"
-        subtitle="Coordinate delivery runs, collection desk handovers, and slot capacities."
-        requiredRolesLabel="Picker Staff, Store Manager, System Admin"
-        plannedCapabilities={[
-          "Monitor home delivery and store collection manifests by slot",
-          "Mark orders out for delivery, ready for collection, or delivered",
-          "Configure recurring slot templates and daily capacity overrides",
-        ]}
-      />
+      <AdminFulfilmentWorkspace user={session.user} />
     </AdminPortalShell>
   );
 }

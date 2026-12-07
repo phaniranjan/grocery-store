@@ -235,6 +235,7 @@ class OrdersService:
         status: OrderStatus | None = None,
         slot_id: UUID | None = None,
         fulfilment_type: FulfilmentType | None = None,
+        q: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> OrderListResponse:
@@ -245,6 +246,7 @@ class OrdersService:
                 status=status.value if status is not None else None,
                 slot_id=slot_id,
                 fulfilment_type=fulfilment_type.value if fulfilment_type is not None else None,
+                q=q,
                 limit=limit,
                 offset=offset,
             )

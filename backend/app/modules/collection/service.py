@@ -93,7 +93,6 @@ class CollectionService:
                     ),
                     customer_phone=profile.phone if profile is not None else None,
                     customer_notes=order.customer_notes,
-                    pickup_code=collection.pickup_code,
                     staging_zone=collection.staging_zone,
                     collection_status=CollectionFulfilmentStatus(collection.status),
                     ready_at=collection.ready_at,

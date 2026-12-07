@@ -170,6 +170,21 @@ async def test_customer_and_admin_orders_rbac_idor_picking_and_cancel_api() -> N
         )
         assert admin_list.status_code == 200
         assert admin_list.json()["total"] == 1
+        order_number = admin_list.json()["items"][0]["order_number"]
+
+        search_hit = await client.get(
+            f"/api/v1/admin/orders?q={order_number[-6:]}",
+            headers={"Authorization": f"Bearer {picker_token}"},
+        )
+        assert search_hit.status_code == 200
+        assert search_hit.json()["total"] == 1
+
+        search_miss = await client.get(
+            "/api/v1/admin/orders?q=NO-SUCH-ORDER-999",
+            headers={"Authorization": f"Bearer {picker_token}"},
+        )
+        assert search_miss.status_code == 200
+        assert search_miss.json()["total"] == 0
 
         start_pick = await client.patch(
             f"/api/v1/admin/orders/{order_id}/status",
