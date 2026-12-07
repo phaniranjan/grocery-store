@@ -70,7 +70,7 @@ test.describe("3G.4: Admin operational reporting & visibility", () => {
       // 1. Place and settle a real customer order containing Standard 23% VAT + DRS deposit
       await prepareCollectionCheckout(page, {
         productName: SEED_PRODUCTS.gingerBeer.name,
-        quantity: 2,
+        quantity: 3,
       });
       await page.getByRole("button", { name: "Place Order & Pay" }).click();
       await page.getByRole("button", { name: "Complete Simulated Payment" }).click();

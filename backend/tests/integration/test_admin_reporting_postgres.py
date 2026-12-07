@@ -158,14 +158,22 @@ async def test_admin_reporting_low_stock_daily_sales_and_vat_reconcile_postgres(
             await conn.execute(
                 text(
                     "INSERT INTO fulfilment_slots ("
-                    "id, slot_date, start_time, end_time, fulfilment_type, "
-                    "max_orders, reserved_count, cutoff_at, status) VALUES "
-                    "(:slot_id, :slot_date, '10:00:00', '12:00:00', 'DELIVERY', "
-                    "20, 2, :cutoff_at, 'OPEN')"
+                    "id, slot_type, slot_date, starts_at, ends_at, cutoff_at, "
+                    "max_orders, reserved_count) VALUES "
+                    "(:slot_id, 'DELIVERY', :slot_date, :starts_at, :ends_at, :cutoff_at, "
+                    "20, 2)"
                 ),
                 {
                     "slot_id": slot_id,
                     "slot_date": today + timedelta(days=1),
+                    "starts_at": datetime.combine(
+                        today + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+                    )
+                    + timedelta(hours=10),
+                    "ends_at": datetime.combine(
+                        today + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+                    )
+                    + timedelta(hours=12),
                     "cutoff_at": now + timedelta(hours=12),
                 },
             )
