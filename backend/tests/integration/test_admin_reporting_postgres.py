@@ -201,11 +201,12 @@ async def test_admin_reporting_low_stock_daily_sales_and_vat_reconcile_postgres(
                     "INSERT INTO order_items ("
                     "id, order_id, product_id, product_name_snapshot, sku_snapshot, "
                     "tax_category_code_snapshot, pricing_unit, ordered_qty, unit_price_incl_vat, "
-                    "discount_allocated, vat_rate, vat_amount, deposit_amount, line_total) VALUES "
+                    "discount_allocated, vat_rate, vat_amount, deposit_amount, line_total, "
+                    "substitution_pref) VALUES "
                     "(:i1, :oid, :p1, 'Craft Cola 4x330ml', 'LOW-COL-01', 'STANDARD_23', "
-                    "'UNIT', 2.000, 6.15, 2.30, 0.2300, 1.87, 0.60, 10.60), "
+                    "'UNIT', 2.000, 6.15, 2.30, 0.2300, 1.87, 0.60, 10.60, 'ALLOW_SIMILAR'), "
                     "(:i2, :oid, :p2, 'Organic Milk 1L', 'OUT-MLK-02', 'ZERO_0', "
-                    "'UNIT', 2.000, 2.00, 0.00, 0.0000, 0.00, 0.00, 4.00)"
+                    "'UNIT', 2.000, 2.00, 0.00, 0.0000, 0.00, 0.00, 4.00, 'ALLOW_SIMILAR')"
                 ),
                 {
                     "i1": uuid4(),

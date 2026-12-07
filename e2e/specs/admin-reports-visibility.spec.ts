@@ -120,9 +120,9 @@ test.describe("3G.4: Admin operational reporting & visibility", () => {
       const lowRow = page.locator("tr", { hasText: lowSku });
       await expect(outRow).toBeVisible();
       await expect(lowRow).toBeVisible();
-      await expect(outRow).toContainText("Out of stock");
+      await expect(outRow).toContainText("Out of Stock");
       await expect(outRow).toContainText("6.000");
-      await expect(lowRow).toContainText("Low stock");
+      await expect(lowRow).toContainText("Low Stock");
       await expect(lowRow).toContainText("3.000");
       await expect(outRow.getByRole("link", { name: /restock in inventory/i })).toHaveAttribute(
         "href",
