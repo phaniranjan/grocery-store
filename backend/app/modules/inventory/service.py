@@ -310,6 +310,10 @@ class InventoryService:
         out_of_stock_only: bool = False,
     ) -> str:
         """Export current stock balances in the bulk-import stock-take CSV format."""
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerow(["sku", "counted_qty", "low_stock_threshold", "reason", "note"])
+
         async with self._uow_factory() as uow:
             repo = self._inventory_repo_factory(uow.session)
             rows, _ = await repo.list_inventory_items(
@@ -319,20 +323,16 @@ class InventoryService:
                 limit=_MAX_EXPORT_ROWS,
                 offset=0,
             )
-
-        output = io.StringIO(newline="")
-        writer = csv.writer(output, lineterminator="\n")
-        writer.writerow(["sku", "counted_qty", "low_stock_threshold", "reason", "note"])
-        for inv, prod in rows:
-            writer.writerow(
-                [
-                    prod.sku,
-                    str(inv.on_hand_qty.quantize(_QTY_SCALE)),
-                    str(inv.low_stock_threshold.quantize(_QTY_SCALE)),
-                    InventoryMovementReason.STOCK_TAKE.value,
-                    "",
-                ]
-            )
+            for inv, prod in rows:
+                writer.writerow(
+                    [
+                        prod.sku,
+                        str(inv.on_hand_qty.quantize(_QTY_SCALE)),
+                        str(inv.low_stock_threshold.quantize(_QTY_SCALE)),
+                        InventoryMovementReason.STOCK_TAKE.value,
+                        "",
+                    ]
+                )
         return output.getvalue()
 
     async def list_movements(

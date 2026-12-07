@@ -27,16 +27,14 @@ test.describe("Admin inventory management and stock operations", () => {
 
     const catResp = await adminApiRequest(request, "GET", "/api/v1/admin/categories", mgrToken);
     expect(catResp.status()).toBe(200);
-    const categoriesBody = (await catResp.json()) as { items: Array<{ id: string }> };
-    const categoryId = categoriesBody.items[0]?.id;
+    const categories = (await catResp.json()) as Array<{ id: string }>;
+    const categoryId = categories[0]?.id;
     expect(categoryId).toBeTruthy();
 
     const vatResp = await adminApiRequest(request, "GET", "/api/v1/admin/tax-categories", mgrToken);
     expect(vatResp.status()).toBe(200);
-    const vatBody = (await vatResp.json()) as {
-      items: Array<{ id: string; code: string }>;
-    };
-    const zeroVat = vatBody.items.find((t) => t.code === "ZERO_0") ?? vatBody.items[0];
+    const vatCategories = (await vatResp.json()) as Array<{ id: string; code: string }>;
+    const zeroVat = vatCategories.find((t) => t.code === "ZERO_0") ?? vatCategories[0];
     expect(zeroVat).toBeTruthy();
 
     const unitCreate = await adminApiRequest(request, "POST", "/api/v1/admin/products", mgrToken, {
