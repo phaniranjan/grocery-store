@@ -688,6 +688,64 @@ async def _run(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Unknown slot_id: {payload['slot_id']}")
             return {"slot_id": updated["id"], "cutoff_at": updated["cutoff_at"]}
 
+        if action == "inspect_returns_refunds":
+            order_id = UUID(str(payload["order_id"]))
+            refund_request_rows = await conn.fetch(
+                """
+                SELECT id, request_number, order_id, status, requested_amount,
+                       approved_amount, requires_return, refund_id
+                FROM refund_requests
+                WHERE order_id = $1::uuid
+                ORDER BY created_at ASC, id ASC
+                """,
+                order_id,
+            )
+            return_request_rows = await conn.fetch(
+                """
+                SELECT id, return_number, order_id, refund_request_id, status,
+                       return_method, received_at, inspected_at
+                FROM return_requests
+                WHERE order_id = $1::uuid
+                ORDER BY created_at ASC, id ASC
+                """,
+                order_id,
+            )
+            return_ids = [r["id"] for r in return_request_rows]
+            return_item_rows = (
+                await conn.fetch(
+                    """
+                    SELECT id, return_id, order_item_id, product_id,
+                           requested_qty, received_qty, restockable_qty,
+                           damaged_qty, disposed_qty, inspection_note
+                    FROM return_items
+                    WHERE return_id = ANY($1::uuid[])
+                    ORDER BY id ASC
+                    """,
+                    return_ids,
+                )
+                if return_ids
+                else []
+            )
+            movement_rows = (
+                await conn.fetch(
+                    """
+                    SELECT id, product_id, delta_qty, reason, reference_id
+                    FROM inventory_movements
+                    WHERE reference_id = ANY($1::uuid[])
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    return_ids,
+                )
+                if return_ids
+                else []
+            )
+            return {
+                "refund_requests": [dict(r) for r in refund_request_rows],
+                "return_requests": [dict(r) for r in return_request_rows],
+                "return_items": [dict(r) for r in return_item_rows],
+                "return_inventory_movements": [dict(r) for r in movement_rows],
+            }
+
         raise ValueError(f"Unsupported action: {action}")
     finally:
         await conn.close()

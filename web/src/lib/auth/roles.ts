@@ -120,9 +120,9 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     id: "refunds",
     label: "Refunds",
     href: "/admin/refunds",
-    description: "Customer refund approvals and payment reconciliation",
+    description: "Customer refund approvals, physical returns, and Stripe reconciliation",
     allowedRoles: MANAGER_ROLES,
-    implemented: false,
+    implemented: true,
   },
   {
     id: "reports",

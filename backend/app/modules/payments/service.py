@@ -1785,6 +1785,29 @@ class PaymentLifecycleService:
             entry.locked_by = None
             entry.lease_expires_at = None
 
+            synced_req_id = await repo.sync_refund_request_on_refund_succeeded(
+                refund_id=entry.id,
+                now=now,
+            )
+            if synced_req_id is not None:
+                await repo.add_audit_log(
+                    AuditLogModel(
+                        id=uuid4(),
+                        actor_user_id=None,
+                        actor_role=None,
+                        action="REFUND_REQUEST_REFUNDED_RECONCILED",
+                        entity_type="refund_request",
+                        entity_id=synced_req_id,
+                        before_state={"status": "APPROVED"},
+                        after_state={
+                            "status": "REFUNDED",
+                            "refund_id": str(entry.id),
+                            "stripe_refund_id": matched.stripe_refund_id,
+                        },
+                        created_at=now,
+                    )
+                )
+
             await self._enqueue_refund_success_email_in_tx(
                 repo,
                 order=order,
@@ -2100,6 +2123,29 @@ class PaymentLifecycleService:
 
                 if payment is not None:
                     recompute_payment_refund_totals(payment, refunds, now=now)
+
+                synced_req_id = await repo.sync_refund_request_on_refund_succeeded(
+                    refund_id=target_refund.id,
+                    now=now,
+                )
+                if synced_req_id is not None:
+                    await repo.add_audit_log(
+                        AuditLogModel(
+                            id=uuid4(),
+                            actor_user_id=None,
+                            actor_role=None,
+                            action="REFUND_REQUEST_REFUNDED_RECONCILED",
+                            entity_type="refund_request",
+                            entity_id=synced_req_id,
+                            before_state={"status": "APPROVED"},
+                            after_state={
+                                "status": "REFUNDED",
+                                "refund_id": str(target_refund.id),
+                                "stripe_refund_id": refund_result.stripe_refund_id,
+                            },
+                            created_at=now,
+                        )
+                    )
 
                 if order is not None:
                     await repo.add_order_status_history(

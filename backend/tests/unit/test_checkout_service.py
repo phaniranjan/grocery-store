@@ -143,6 +143,15 @@ class _MemoryCheckoutRepo:
     async def flush(self) -> None:
         self._state.lock_trace.append("flush_order")
 
+    async def sync_refund_request_on_refund_succeeded(
+        self,
+        *,
+        refund_id: UUID,
+        now: datetime,
+    ) -> UUID | None:
+        _ = (refund_id, now)
+        return None
+
     async def try_insert_idempotency_in_progress(self, entry: IdempotencyKeyModel) -> bool:
         k = (entry.user_id, entry.endpoint, entry.key)
         if k in self._state.idempotency:

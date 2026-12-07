@@ -95,6 +95,13 @@ class PaymentWebhookRepository(CheckoutRepository, Protocol):
         for_update: bool = False,
     ) -> LocalSimulatedPaymentIntentModel | None: ...
 
+    async def sync_refund_request_on_refund_succeeded(
+        self,
+        *,
+        refund_id: UUID,
+        now: datetime,
+    ) -> UUID | None: ...
+
 
 class ReconciliationRepository(PaymentWebhookRepository, Protocol):
     """Extended persistence contract for daily Stripe vs. ledger reconciliation."""
@@ -541,3 +548,28 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
         )
         rows = (await self._session.execute(stmt)).all()
         return [(row[0], str(row[1])) for row in rows]
+
+    async def sync_refund_request_on_refund_succeeded(
+        self,
+        *,
+        refund_id: UUID,
+        now: datetime,
+    ) -> UUID | None:
+        from app.modules.returns_refunds.models import RefundRequestModel, RefundRequestStatus
+
+        stmt = (
+            select(RefundRequestModel)
+            .where(
+                RefundRequestModel.refund_id == refund_id,
+                RefundRequestModel.status == RefundRequestStatus.APPROVED.value,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        req = (await self._session.scalars(stmt)).first()
+        if req is None:
+            return None
+        req.status = RefundRequestStatus.REFUNDED.value
+        req.version += 1
+        req.updated_at = now
+        return req.id

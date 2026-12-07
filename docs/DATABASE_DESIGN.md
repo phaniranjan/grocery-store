@@ -585,6 +585,104 @@ CREATE TABLE goods_receipt_items (
     CONSTRAINT ck_goods_receipt_items_nonzero CHECK (accepted_qty + damaged_qty + rejected_qty > 0),
     CONSTRAINT uq_goods_receipt_items_receipt_po_item UNIQUE (goods_receipt_id, purchase_order_item_id)
 );
+
+-- Increment 3G.7: Refunds & Returns (Inventory Movement Extension + Dedicated Workflow Tables)
+ALTER TABLE inventory_movements DROP CONSTRAINT reason;
+ALTER TABLE inventory_movements ADD CONSTRAINT reason CHECK (
+    reason IN ('RESTOCK', 'RETURN_RESTOCK', 'STOCK_TAKE', 'ORDER_COMMIT', 'ORDER_CANCEL', 'DAMAGE', 'EXPIRY')
+);
+
+CREATE TABLE refund_requests (
+    id                        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_number            VARCHAR(32) NOT NULL UNIQUE,
+    order_id                  UUID NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    customer_id               UUID NOT NULL REFERENCES customer_profiles(id) ON DELETE RESTRICT,
+    requested_by_user_id      UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    status                    VARCHAR(24) NOT NULL CHECK (status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'REFUNDED', 'REJECTED', 'CANCELLED')),
+    reason_code               VARCHAR(40) NOT NULL CHECK (reason_code IN ('MISSING_ITEM', 'DAMAGED_OR_SPOILED', 'WRONG_ITEM', 'QUALITY_ISSUE', 'LATE_DELIVERY', 'CHANGED_MIND', 'OTHER')),
+    reason                    VARCHAR(300) NOT NULL,
+    requires_return           BOOLEAN NOT NULL DEFAULT false,
+    requested_amount          NUMERIC(12, 2) NOT NULL CHECK (requested_amount > 0),
+    approved_amount           NUMERIC(12, 2) NULL CHECK (approved_amount IS NULL OR approved_amount > 0),
+    refund_id                 UUID NULL UNIQUE REFERENCES refunds(id) ON DELETE RESTRICT,
+    approval_idempotency_key  VARCHAR(128) NULL,
+    reviewed_by_user_id       UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    reviewed_at               TIMESTAMPTZ NULL,
+    approved_by_user_id       UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    approved_at               TIMESTAMPTZ NULL,
+    rejected_by_user_id       UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    rejected_at               TIMESTAMPTZ NULL,
+    cancelled_by_user_id      UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    cancelled_at              TIMESTAMPTZ NULL,
+    resolution_note           VARCHAR(300) NULL,
+    version                   INTEGER NOT NULL DEFAULT 1,
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_refund_requests_order_created ON refund_requests(order_id, created_at DESC);
+CREATE INDEX ix_refund_requests_status_created ON refund_requests(status, created_at DESC);
+
+CREATE TABLE refund_request_items (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    refund_request_id UUID NOT NULL REFERENCES refund_requests(id) ON DELETE CASCADE,
+    order_item_id     UUID NOT NULL REFERENCES order_items(id) ON DELETE RESTRICT,
+    product_id        UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    requested_qty     NUMERIC(10, 3) NOT NULL CHECK (requested_qty > 0),
+    requested_amount  NUMERIC(12, 2) NOT NULL CHECK (requested_amount > 0),
+    approved_amount   NUMERIC(12, 2) NULL CHECK (approved_amount IS NULL OR approved_amount >= 0),
+    reason            VARCHAR(200) NULL,
+    CONSTRAINT uq_refund_request_items_req_order_item UNIQUE (refund_request_id, order_item_id)
+);
+
+CREATE TABLE return_requests (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    return_number           VARCHAR(32) NOT NULL UNIQUE,
+    order_id                UUID NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    customer_id             UUID NOT NULL REFERENCES customer_profiles(id) ON DELETE RESTRICT,
+    refund_request_id       UUID NULL REFERENCES refund_requests(id) ON DELETE RESTRICT,
+    requested_by_user_id    UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    return_method           VARCHAR(24) NOT NULL CHECK (return_method IN ('IN_STORE_DROP_OFF', 'DRIVER_PICKUP')),
+    status                  VARCHAR(24) NOT NULL CHECK (status IN ('REQUESTED', 'AUTHORIZED', 'RECEIVED', 'INSPECTED', 'REJECTED', 'CANCELLED')),
+    reason                  VARCHAR(300) NOT NULL,
+    receive_idempotency_key VARCHAR(128) NULL,
+    inspect_idempotency_key VARCHAR(128) NULL,
+    authorized_by_user_id   UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    authorized_at           TIMESTAMPTZ NULL,
+    received_by_user_id     UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    received_at             TIMESTAMPTZ NULL,
+    inspected_by_user_id    UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    inspected_at            TIMESTAMPTZ NULL,
+    rejected_by_user_id     UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    rejected_at             TIMESTAMPTZ NULL,
+    cancelled_by_user_id    UUID NULL REFERENCES users(id) ON DELETE RESTRICT,
+    cancelled_at            TIMESTAMPTZ NULL,
+    notes                   VARCHAR(500) NULL,
+    inspection_notes        VARCHAR(500) NULL,
+    version                 INTEGER NOT NULL DEFAULT 1,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_return_requests_order_created ON return_requests(order_id, created_at DESC);
+CREATE INDEX ix_return_requests_status_created ON return_requests(status, created_at DESC);
+CREATE INDEX ix_return_requests_refund_request_id ON return_requests(refund_request_id);
+
+CREATE TABLE return_items (
+    id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    return_id             UUID NOT NULL REFERENCES return_requests(id) ON DELETE CASCADE,
+    order_item_id         UUID NOT NULL REFERENCES order_items(id) ON DELETE RESTRICT,
+    product_id            UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    sku_snapshot          VARCHAR(64) NOT NULL,
+    product_name_snapshot VARCHAR(200) NOT NULL,
+    pricing_unit_snapshot VARCHAR(16) NOT NULL CHECK (pricing_unit_snapshot IN ('UNIT', 'KG')),
+    requested_qty         NUMERIC(10, 3) NOT NULL CHECK (requested_qty > 0),
+    received_qty          NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (received_qty >= 0 AND received_qty <= requested_qty),
+    restockable_qty       NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (restockable_qty >= 0),
+    damaged_qty           NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (damaged_qty >= 0),
+    disposed_qty          NUMERIC(10, 3) NOT NULL DEFAULT 0.000 CHECK (disposed_qty >= 0),
+    inspection_note       VARCHAR(300) NULL,
+    CONSTRAINT uq_return_items_return_order_item UNIQUE (return_id, order_item_id),
+    CONSTRAINT ck_return_items_inspection_le_received CHECK (restockable_qty + damaged_qty + disposed_qty <= received_qty)
+);
 ```
 
 ---

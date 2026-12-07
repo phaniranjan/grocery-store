@@ -14,6 +14,7 @@ class InventoryMovementReason(StrEnum):
     """Supported ledger reasons for inventory stock balance mutations."""
 
     RESTOCK = "RESTOCK"
+    RETURN_RESTOCK = "RETURN_RESTOCK"
     STOCK_TAKE = "STOCK_TAKE"
     ORDER_COMMIT = "ORDER_COMMIT"
     ORDER_CANCEL = "ORDER_CANCEL"
@@ -72,7 +73,7 @@ class InventoryMovementModel(Base):
     __tablename__ = "inventory_movements"
     __table_args__ = (
         CheckConstraint(
-            "reason IN ('RESTOCK', 'STOCK_TAKE', 'ORDER_COMMIT', "
+            "reason IN ('RESTOCK', 'RETURN_RESTOCK', 'STOCK_TAKE', 'ORDER_COMMIT', "
             "'ORDER_CANCEL', 'DAMAGE', 'EXPIRY')",
             name="reason",
         ),

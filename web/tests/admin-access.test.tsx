@@ -154,7 +154,7 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
       { path: "/admin/catalogue", Page: AdminCataloguePage, heading: /catalogue management/i },
       { path: "/admin/purchasing", Page: AdminPurchasingPage, heading: /purchasing & receiving/i },
       { path: "/admin/promotions", Page: AdminPromotionsPage, heading: /promotions & vouchers/i },
-      { path: "/admin/refunds", Page: AdminRefundsPage, heading: /refunds & adjustments/i },
+      { path: "/admin/refunds", Page: AdminRefundsPage, heading: /refunds & returns/i },
       { path: "/admin/reports", Page: AdminReportsPage, heading: /operational reports/i },
     ];
 
