@@ -11,6 +11,7 @@ import {
   sealSessionCookie,
   unsealSessionCookie,
 } from "@/lib/auth/session";
+import { handleInventoryListGet } from "@/lib/inventory/bff-handlers";
 
 const TEST_KEYRING = {
   activeVersion: "v1",
@@ -835,5 +836,124 @@ describe("BFF auth handlers", () => {
     expect(refreshCalls).toBe(1);
     expect(res1.status).toBe(200);
     expect(res2.status).toBe(200);
+  });
+
+  it("coalesces simultaneous mixed BFF requests near access-token expiry without session revocation", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nearExpiryCookie = sealSessionCookie(
+      {
+        at: "near-expiry-at",
+        rt: "near-expiry-rt",
+        exp: nowSec + 15, // Still > nowSec, within 30s ACCESS_REFRESH_LEEWAY_SECONDS
+        rexp: nowSec + 3600,
+        role: "PICKER_STAFF",
+      },
+      { keyring: TEST_KEYRING },
+    );
+
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let refreshCalls = 0;
+    let logoutCalls = 0;
+    let inventoryCalls = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/api/v1/auth/refresh")) {
+        refreshCalls += 1;
+        await refreshGate;
+        return new Response(
+          JSON.stringify({
+            access_token: "fresh-at-near-expiry",
+            refresh_token: "fresh-rt-near-expiry",
+            token_type: "bearer",
+            expires_in: 900,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/logout")) {
+        logoutCalls += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/api/v1/auth/me")) {
+        return new Response(
+          JSON.stringify({
+            id: "11111111-1111-1111-1111-111111111111",
+            email: "picker@grocerystore.ie",
+            role: "PICKER_STAFF",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/v1/admin/inventory")) {
+        inventoryCalls += 1;
+        const authHeader =
+          input instanceof Request
+            ? input.headers.get("Authorization")
+            : (init?.headers as Record<string, string> | undefined)?.Authorization;
+        expect(authHeader).toBe("Bearer fresh-at-near-expiry");
+        return new Response(
+          JSON.stringify({ items: [], total: 0, limit: 20, offset: 0 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const deps = {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: nowSec * 1000,
+    };
+
+    const refreshPostReq = new Request("http://localhost:3000/api/auth/refresh", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+
+    const p1 = handleInventoryListGet(
+      new Request("http://localhost:3000/api/admin/inventory"),
+      nearExpiryCookie,
+      deps,
+    );
+    const p2 = handleInventoryListGet(
+      new Request("http://localhost:3000/api/admin/inventory?low_stock_only=true"),
+      nearExpiryCookie,
+      deps,
+    );
+    const p3 = handleAuthMeGet(nearExpiryCookie, deps);
+    const p4 = handleAuthRefreshPost(refreshPostReq, nearExpiryCookie, deps);
+
+    releaseRefresh();
+    const responses = await Promise.all([p1, p2, p3, p4]);
+
+    expect(refreshCalls).toBe(1);
+    expect(logoutCalls).toBe(0);
+    expect(inventoryCalls).toBe(2);
+
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      const setCookie = res.headers.get("Set-Cookie");
+      expect(setCookie).toBeTruthy();
+      expect(setCookie).not.toContain("Max-Age=0");
+      const rawCookie = setCookie!.split(";")[0]!.split("=").slice(1).join("=");
+      const unsealed = unsealSessionCookie(rawCookie, {
+        keyring: TEST_KEYRING,
+        nowSeconds: nowSec,
+      });
+      expect(unsealed).toMatchObject({
+        at: "fresh-at-near-expiry",
+        rt: "fresh-rt-near-expiry",
+        role: "PICKER_STAFF",
+      });
+    }
   });
 });

@@ -1359,6 +1359,33 @@ async def test_picker_staff_cannot_store_cancel_order_via_status_transition() ->
     assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
     assert len(gw.refunds_created) == 0
 
+    with pytest.raises(NotFoundError):
+        await svc.cancel_customer_order(
+            picker_id,
+            order_id,
+            CustomerOrderCancelRequest(reason="Attempt via customer cancel"),
+        )
+    assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+
+    async with svc._uow_factory() as uow:
+        repo = svc._repo_factory(uow.session)
+        with pytest.raises(PermissionDeniedError) as tx_exc:
+            await svc._cancel_order_in_tx(
+                repo,
+                order=state.orders[order_id],
+                slot=state.slots[deliv_slot_id],
+                now=now,
+                actor_user_id=picker_id,
+                actor_role="PICKER_STAFF",
+                refund_reason="STORE_CANCEL",
+                audit_action="ORDER_STORE_CANCELLED",
+                history_reason="Direct internal attempt",
+                ip_address=None,
+                request_id=None,
+            )
+        assert tx_exc.value.code == "INSUFFICIENT_PERMISSIONS"
+        assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+
     cancelled = await svc.transition_order_status(
         order_id,
         AdminOrderStatusTransitionRequest(to_status=OrderStatus.CANCELLED, reason="Manager cancel"),

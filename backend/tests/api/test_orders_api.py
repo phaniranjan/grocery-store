@@ -856,6 +856,14 @@ async def test_picker_staff_cannot_cancel_order_via_admin_status_patch() -> None
         assert denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSIONS"
         assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
 
+        cust_cancel_denied = await client.post(
+            f"/api/v1/orders/{order_id}/cancel",
+            json={"reason": "Unauthorized picker cancel via customer route"},
+            headers=picker_hdr,
+        )
+        assert cust_cancel_denied.status_code == 404
+        assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+
         allowed = await client.patch(
             f"/api/v1/admin/orders/{order_id}/status",
             json={"to_status": "CANCELLED", "reason": "Manager store cancel"},

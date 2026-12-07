@@ -91,9 +91,9 @@ test.describe("Admin portal foundation and RBAC", () => {
     await expect(page.getByRole("button", { name: /^history$/i })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /bulk csv stock-take/i })).toHaveCount(0);
 
-    // Verify BFF rejects picker inventory mutations with 403 without revoking valid staff cookie
-    const adjustStatus = await page.evaluate(async () => {
-      const resp = await fetch(
+    // Verify BFF rejects all manager-only inventory endpoints with 403 without revoking valid staff cookie
+    const pickerBffStatuses = await page.evaluate(async () => {
+      const adjustResp = await fetch(
         "/api/admin/inventory/11111111-1111-1111-1111-111111111111/adjust",
         {
           method: "POST",
@@ -101,17 +101,40 @@ test.describe("Admin portal foundation and RBAC", () => {
           body: JSON.stringify({ reason: "RESTOCK", delta_qty: "1" }),
         },
       );
-      return resp.status;
+      const movementsResp = await fetch(
+        "/api/admin/inventory/11111111-1111-1111-1111-111111111111/movements",
+      );
+      const form = new FormData();
+      form.append(
+        "file",
+        new Blob(["sku,counted_qty\nIE-DAIRY-001,10\n"], { type: "text/csv" }),
+        "stock.csv",
+      );
+      const bulkResp = await fetch("/api/admin/inventory/bulk-import", {
+        method: "POST",
+        body: form,
+      });
+      return {
+        adjust: adjustResp.status,
+        movements: movementsResp.status,
+        bulk: bulkResp.status,
+      };
     });
-    expect(adjustStatus).toBe(403);
+    expect(pickerBffStatuses).toEqual({ adjust: 403, movements: 403, bulk: 403 });
 
-    // Direct URL access to manager/admin routes shows Access Denied inside intact shell
-    await page.goto("/admin/catalogue");
-    await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
-    await expect(page.getByRole("navigation", { name: /operations navigation/i })).toBeVisible();
-
-    await page.goto("/admin/staff");
-    await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
+    // Direct URL access to every manager-only and admin-only route shows Access Denied inside intact shell
+    for (const deniedPath of [
+      "/admin/catalogue",
+      "/admin/promotions",
+      "/admin/refunds",
+      "/admin/reports",
+      "/admin/staff",
+      "/admin/settings",
+    ]) {
+      await page.goto(deniedPath);
+      await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
+      await expect(page.getByRole("navigation", { name: /operations navigation/i })).toBeVisible();
+    }
 
     await page.getByRole("banner").getByRole("button", { name: /sign out/i }).click();
     await expect(page).toHaveURL(/\/admin\/login\?reason=signed_out$/);
@@ -140,9 +163,11 @@ test.describe("Admin portal foundation and RBAC", () => {
     await expect(page.getByRole("button", { name: /bulk csv stock-take/i })).toBeVisible();
     await expect(page.getByRole("button", { name: /^adjust$/i }).first()).toBeVisible();
 
-    await page.goto("/admin/staff");
-    await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
-    await expect(page.getByRole("main")).toContainText(/System Admin/i);
+    for (const deniedAdminPath of ["/admin/staff", "/admin/settings"]) {
+      await page.goto(deniedAdminPath);
+      await expect(page.getByRole("heading", { name: /access denied/i })).toBeVisible();
+      await expect(page.getByRole("main")).toContainText(/System Admin/i);
+    }
 
     await page.getByRole("banner").getByRole("button", { name: /sign out/i }).click();
     await expect(page).toHaveURL(/\/admin\/login\?reason=signed_out$/);

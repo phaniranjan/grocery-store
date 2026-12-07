@@ -813,6 +813,14 @@ class OrdersService:
         ip_address: str | None,
         request_id: str | None,
     ) -> _PendingRefundTask | None:
+        if refund_reason != "CUSTOMER_SELF_CANCEL" and actor_role not in {
+            UserRole.STORE_MANAGER.value,
+            UserRole.ADMIN.value,
+        }:
+            raise PermissionDeniedError(
+                "Store Manager or Admin role is required to cancel an order.",
+                code="INSUFFICIENT_PERMISSIONS",
+            )
         previous_status = order.status
         if slot is not None and slot.reserved_count > 0:
             slot.reserved_count -= 1

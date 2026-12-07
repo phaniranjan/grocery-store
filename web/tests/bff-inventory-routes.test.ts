@@ -396,5 +396,88 @@ describe("BFF inventory handlers", () => {
     expect(bulkDenied.headers.get("Set-Cookie")).toBeNull();
     // Backend was only contacted once for the GET /admin/inventory list
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // CUSTOMER role cookie is blocked before reaching backend and clears cookie
+    const customerCookie = makeValidCookie(600, "CUSTOMER");
+    const customerDenied = await handleInventoryListGet(
+      new Request("http://localhost:3000/api/admin/inventory"),
+      customerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(customerDenied.status).toBe(403);
+    expect(customerDenied.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces manager role after refresh when an expired cookie omits sealed role", async () => {
+    const expiredNoRoleCookie = makeValidCookie(10); // within 30s leeway, role omitted
+    let adjustBackendCalls = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/api/v1/auth/refresh")) {
+        return new Response(
+          JSON.stringify({
+            access_token: "refreshed-picker-at",
+            refresh_token: "refreshed-picker-rt",
+            token_type: "bearer",
+            expires_in: 900,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/me")) {
+        return new Response(
+          JSON.stringify({
+            id: "22222222-2222-2222-2222-222222222222",
+            email: "picker@grocerystore.ie",
+            role: "PICKER_STAFF",
+            is_active: true,
+            email_verified_at: null,
+            created_at: "2026-12-03T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/adjust")) {
+        adjustBackendCalls += 1;
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const resp = await handleInventoryAdjustPost(
+      new Request(`http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+        },
+        body: JSON.stringify({ reason: "RESTOCK", delta_qty: "5" }),
+      }),
+      PRODUCT_ID,
+      expiredNoRoleCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(resp.status).toBe(403);
+    const body = (await resp.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("INSUFFICIENT_PERMISSIONS");
+    expect(adjustBackendCalls).toBe(0);
+    // Refreshed session cookie is preserved (not cleared) for valid PICKER_STAFF user
+    expect(resp.headers.get("Set-Cookie")).toBeTruthy();
+    expect(resp.headers.get("Set-Cookie")).not.toContain("Max-Age=0");
   });
 });

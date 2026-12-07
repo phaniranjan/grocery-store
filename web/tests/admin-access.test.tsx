@@ -178,22 +178,28 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
       a.unmount();
     }
 
-    // Staff Management & Settings deny STORE_MANAGER and allow ADMIN
+    // Staff Management & Settings deny PICKER_STAFF and STORE_MANAGER, and allow ADMIN
     for (const adminRoute of [
       { path: "/admin/staff", Page: AdminStaffPage, heading: /staff management/i },
       { path: "/admin/settings", Page: AdminSettingsPage, heading: /store settings/i },
     ]) {
       currentPathname = adminRoute.path;
-      getAdminSessionUserMock.mockResolvedValueOnce({
-        status: "forbidden",
-        reason: "insufficient_role",
-        user: manager,
-      });
-      const deniedUi = await adminRoute.Page();
-      const d = render(deniedUi);
-      expect(screen.getByRole("heading", { name: /access denied/i })).toBeInTheDocument();
-      expect(within(screen.getByRole("main")).getByText(/System Admin/i)).toBeInTheDocument();
-      d.unmount();
+      for (const deniedStaff of [picker, manager]) {
+        getAdminSessionUserMock.mockResolvedValueOnce({
+          status: "forbidden",
+          reason: "insufficient_role",
+          user: deniedStaff,
+        });
+        const deniedUi = await adminRoute.Page();
+        const d = render(deniedUi);
+        const passedRoles = getAdminSessionUserMock.mock.calls.at(-1)?.[0]?.allowedRoles;
+        expect(passedRoles?.has("ADMIN")).toBe(true);
+        expect(passedRoles?.has("STORE_MANAGER")).toBe(false);
+        expect(passedRoles?.has("PICKER_STAFF")).toBe(false);
+        expect(screen.getByRole("heading", { name: /access denied/i })).toBeInTheDocument();
+        expect(within(screen.getByRole("main")).getByText(/System Admin/i)).toBeInTheDocument();
+        d.unmount();
+      }
 
       getAdminSessionUserMock.mockResolvedValueOnce({
         status: "authenticated",
