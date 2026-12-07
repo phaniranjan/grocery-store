@@ -80,20 +80,32 @@ def test_ci_selector_escalates_fail_closed_on_shared_infra_and_unknown_files() -
 def test_ci_selector_blocks_shell_metacharacters_and_newlines_in_outputs(tmp_path: Path) -> None:
     malicious_paths = [
         "e2e/specs/$(touch pwn).spec.ts",
+        "e2e/specs/`id`.spec.ts",
+        "e2e/specs/${GITHUB_ENV}.spec.ts",
+        "e2e/specs/a b'\"c.spec.ts",
+        "e2e/specs/../../etc.spec.ts",
         "backend/tests/integration/test_x;id;.py",
         "e2e/specs/evil\nrun_l1_backend=false.spec.ts",
+        "e2e/specs/evil\r\n__CI_OUT_deadbeef__.spec.ts",
     ]
     for path in malicious_paths:
         plan = select_tests.build_plan([path])
-        assert plan.l2_full is True
-        assert plan.l3_full is True
-        assert plan.l2_pytest_targets == ("tests/integration",)
-        assert plan.l3_e2e_specs == ()
+        assert plan.l2_full is True, path
+        assert plan.l3_full is True, path
+        assert plan.l2_pytest_targets == ("tests/integration",), path
+        assert plan.l3_e2e_specs == (), path
 
         outputs = plan.to_github_outputs()
-        assert "\n" not in outputs["reason"]
-        assert "$(" not in outputs["reason"]
-        assert ";" not in outputs["reason"]
+        for forbidden in ("\n", "\r", "$(", "${", "`", ";", "'", '"'):
+            assert forbidden not in outputs["reason"], (path, forbidden)
+        assert outputs["l2_pytest_targets_json"] == '["tests/integration"]'
+        assert outputs["l3_e2e_specs_json"] == "[]"
+
+    # Domain-matched file whose name contains shell syntax still emits static reason & targets only
+    domain_malicious = select_tests.build_plan(["backend/app/modules/orders/$(touch pwn).py"])
+    domain_outputs = domain_malicious.to_github_outputs()
+    assert "$(" not in domain_outputs["reason"]
+    assert domain_outputs["reason"] == "change-aware domains: orders_reporting"
 
     out_file = tmp_path / "github_output.txt"
     sample = select_tests.build_plan(["e2e/specs/evil\nrun_l1_backend=false.spec.ts"])
@@ -102,6 +114,25 @@ def test_ci_selector_blocks_shell_metacharacters_and_newlines_in_outputs(tmp_pat
     # Every key must be written with a <<__CI_OUT_...__ heredoc delimiter
     assert not any(line == "run_l1_backend=false" for line in raw_lines)
     assert any(line.startswith("reason<<__CI_OUT_") for line in raw_lines)
+
+
+@pytest.mark.unit
+def test_ci_selector_reads_git_diff_nul_delimited(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "e2e/specs/$(id).spec.ts\0backend/app/modules/orders/service.py\0"
+
+    def _fake_run(args: list[str], **_kwargs: object) -> _FakeProc:
+        captured_cmds.append(args)
+        return _FakeProc()
+
+    monkeypatch.setattr(select_tests.subprocess, "run", _fake_run)
+    files = select_tests._git_changed_files("abc123", "def456")
+    assert files == ["e2e/specs/$(id).spec.ts", "backend/app/modules/orders/service.py"]
+    assert "-z" in captured_cmds[0]
+    assert "core.quotePath=false" in captured_cmds[0]
 
 
 @pytest.mark.unit

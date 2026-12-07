@@ -237,7 +237,7 @@ def _needs_openapi_check(path: str) -> bool:
 
 
 def _needs_full_escalation(path: str) -> bool:
-    if "\n" in path or "\r" in path or "\x00" in path:
+    if "\n" in path or "\r" in path or "\x00" in path or ".." in path.split("/"):
         return True
     if path in FULL_ESCALATION_FILES:
         return True
