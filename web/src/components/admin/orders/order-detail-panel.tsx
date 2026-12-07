@@ -22,18 +22,9 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import type { StorefrontProduct, StorefrontProductListResponse } from "@/lib/catalogue/types";
 import { isManagerRole, type UserRole } from "@/lib/auth/roles";
 import type { OrderDetailResponse, OrderItemResponse, OrderStatus } from "@/lib/ops/types";
-
-interface CatalogueSearchProduct {
-  id: string;
-  sku: string;
-  name: string;
-  price_incl_vat: string;
-  pricing_unit: "UNIT" | "KG";
-  unit_display_label: string;
-  is_in_stock: boolean;
-}
 
 export interface OrderDetailPanelProps {
   order: OrderDetailResponse;
@@ -63,7 +54,7 @@ export function OrderDetailPanel({
   // Substitution inline editor per item
   const [subItemId, setSubItemId] = useState<string | null>(null);
   const [subQuery, setSubQuery] = useState("");
-  const [subCandidates, setSubCandidates] = useState<CatalogueSearchProduct[]>([]);
+  const [subCandidates, setSubCandidates] = useState<StorefrontProduct[]>([]);
   const [subSearching, setSubSearching] = useState(false);
   const [selectedSubProductId, setSelectedSubProductId] = useState("");
   const [subQtyInput, setSubQtyInput] = useState("");
@@ -191,9 +182,9 @@ export function OrderDetailPanel({
         setErrorMessage("Unable to search in-stock substitute products.");
         return;
       }
-      const data = (await response.json()) as { items?: CatalogueSearchProduct[] };
+      const data = (await response.json()) as Partial<StorefrontProductListResponse>;
       const candidates = (data.items ?? []).filter(
-        (prod) => prod.id !== originalProductId && prod.is_in_stock,
+        (prod) => prod.id !== originalProductId && prod.in_stock,
       );
       setSubCandidates(candidates);
       if (candidates.length > 0) {
@@ -713,7 +704,7 @@ export function OrderDetailPanel({
                               ) : (
                                 subCandidates.map((cand) => (
                                   <option key={cand.id} value={cand.id}>
-                                    {cand.name} ({cand.sku}) — {formatEur(cand.price_incl_vat)} /{" "}
+                                    {cand.name} ({cand.sku}) — {formatEur(cand.unit_price_incl_vat)} /{" "}
                                     {cand.unit_display_label}
                                   </option>
                                 ))
