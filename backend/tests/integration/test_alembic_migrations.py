@@ -105,7 +105,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0008_catalogue_media_assets"
+            assert revision == "0009_suppliers_po_receiving"
 
             extensions = set((await conn.scalars(text("SELECT extname FROM pg_extension"))).all())
             assert {"pgcrypto", "pg_trgm"}.issubset(extensions)

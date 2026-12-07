@@ -115,7 +115,7 @@ test.describe("3G.5: Suppliers, Purchase Orders & Goods Receiving", () => {
       await page.getByRole("button", { name: "Post Goods Receipt" }).click();
 
       await expect(page.getByRole("status")).toContainText("Partially Received");
-      await expect(page.getByText(/GRN-/)).toBeVisible();
+      await expect(page.getByText(/^GRN-/)).toBeVisible();
 
       // Verify Inventory received ONLY +7 (damaged & rejected excluded) with RESTOCK movement
       await page.goto("/admin/inventory");
