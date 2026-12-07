@@ -1,0 +1,419 @@
+name: PR CI (Risk-Based L1-L3)
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Classify Changes
+    runs-on: ubuntu-latest
+    outputs:
+      run_l1_backend: ${{ steps.classify.outputs.run_l1_backend }}
+      run_l1_web: ${{ steps.classify.outputs.run_l1_web }}
+      run_l1_openapi: ${{ steps.classify.outputs.run_l1_openapi }}
+      run_l2_integration: ${{ steps.classify.outputs.run_l2_integration }}
+      l2_full: ${{ steps.classify.outputs.l2_full }}
+      l2_pytest_targets: ${{ steps.classify.outputs.l2_pytest_targets }}
+      run_alembic_cycle: ${{ steps.classify.outputs.run_alembic_cycle }}
+      run_l3_e2e: ${{ steps.classify.outputs.run_l3_e2e }}
+      l3_full: ${{ steps.classify.outputs.l3_full }}
+      l3_e2e_specs: ${{ steps.classify.outputs.l3_e2e_specs }}
+      l3_shard_count: ${{ steps.classify.outputs.l3_shard_count }}
+      l3_shards_json: ${{ steps.classify.outputs.l3_shards_json }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify PR file changes
+        id: classify
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/ci/select_tests.py \
+              --base-sha "${{ github.event.pull_request.base.sha }}" \
+              --head-sha "${{ github.event.pull_request.head.sha }}"
+          else
+            python3 scripts/ci/select_tests.py --force-full
+          fi
+
+      - name: Write change classification summary
+        run: |
+          echo "### Risk-Based CI Plan" >> "$GITHUB_STEP_SUMMARY"
+          printf -- '- **Reason**: `%s`\n' "${{ steps.classify.outputs.reason }}" >> "$GITHUB_STEP_SUMMARY"
+          printf -- '- **L1 Backend/Web/OpenAPI**: `%s` / `%s` / `%s`\n' "${{ steps.classify.outputs.run_l1_backend }}" "${{ steps.classify.outputs.run_l1_web }}" "${{ steps.classify.outputs.run_l1_openapi }}" >> "$GITHUB_STEP_SUMMARY"
+          printf -- '- **L2 Integration**: `%s` (targets: `%s`, alembic: `%s`)\n' "${{ steps.classify.outputs.run_l2_integration }}" "${{ steps.classify.outputs.l2_pytest_targets || 'none' }}" "${{ steps.classify.outputs.run_alembic_cycle }}" >> "$GITHUB_STEP_SUMMARY"
+          printf -- '- **L3 Playwright**: `%s` (shards: `%s`, specs: `%s`)\n' "${{ steps.classify.outputs.run_l3_e2e }}" "${{ steps.classify.outputs.l3_shard_count }}" "${{ steps.classify.outputs.l3_e2e_specs || 'ALL' }}" >> "$GITHUB_STEP_SUMMARY"
+
+  l1-backend:
+    name: L1 Backend Lint, Mypy & Unit/API
+    needs: [changes]
+    if: needs.changes.outputs.run_l1_backend == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff lint
+        run: ruff check .
+
+      - name: Run Ruff format check
+        run: ruff format --check .
+
+      - name: Run Mypy static type check
+        run: mypy app tests alembic
+
+      - name: Run fast unit & API tests
+        env:
+          APP_ENV: test
+        run: pytest -m "unit or api"
+
+  l1-web:
+    name: L1 Web Lint, Typecheck, Vitest & Build
+    needs: [changes]
+    if: needs.changes.outputs.run_l1_web == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        run: npm run typecheck
+
+      - name: Run Vitest unit tests
+        run: npm test
+
+      - name: Restore Next.js build cache
+        uses: actions/cache@v4
+        with:
+          path: web/.next/cache
+          key: ${{ runner.os }}-nextjs-${{ hashFiles('web/package-lock.json') }}-${{ hashFiles('web/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-${{ hashFiles('web/package-lock.json') }}-
+
+      - name: Run Next.js production build
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+          NEXT_PUBLIC_APP_ENV: local
+        run: npm run build
+
+      - name: Upload Next.js build artifact for E2E
+        if: needs.changes.outputs.run_l3_e2e == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-next-build
+          path: web/.next
+          include-hidden-files: true
+          retention-days: 1
+
+  l1-openapi-drift:
+    name: L1 OpenAPI Drift Check
+    needs: [changes]
+    if: needs.changes.outputs.run_l1_openapi == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend package
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Regenerate OpenAPI TypeScript client
+        run: bash scripts/generate-clients.sh
+
+      - name: Verify generated OpenAPI client has no drift
+        run: git diff --exit-code web/src/lib/api/generated/schema.d.ts
+
+  ci-l1-gate:
+    name: ci-l1-gate
+    needs: [changes, l1-backend, l1-web, l1-openapi-drift]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate L1 checks
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "changes classifier failed: ${{ needs.changes.result }}"
+            exit 1
+          fi
+          check_job() {
+            local expected="$1"
+            local actual="$2"
+            local label="$3"
+            if [ "$expected" = "true" ] && [ "$actual" != "success" ]; then
+              echo "$label was required but finished with '$actual'"
+              exit 1
+            fi
+            if [ "$actual" != "success" ] && [ "$actual" != "skipped" ]; then
+              echo "$label failed with '$actual'"
+              exit 1
+            fi
+          }
+          check_job "${{ needs.changes.outputs.run_l1_backend }}" "${{ needs.l1-backend.result }}" "l1-backend"
+          check_job "${{ needs.changes.outputs.run_l1_web }}" "${{ needs.l1-web.result }}" "l1-web"
+          check_job "${{ needs.changes.outputs.run_l1_openapi }}" "${{ needs.l1-openapi-drift.result }}" "l1-openapi-drift"
+
+  l2-postgres-integration:
+    name: L2 Change-Aware PostgreSQL Integration
+    needs: [changes, ci-l1-gate]
+    if: needs.ci-l1-gate.result == 'success' && needs.changes.outputs.run_l2_integration == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: grocery_store_test
+          POSTGRES_USER: grocery_user
+          POSTGRES_PASSWORD: grocery_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U grocery_user -d grocery_store_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run selected PostgreSQL integration tests
+        env:
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
+        run: pytest -m integration ${{ needs.changes.outputs.l2_pytest_targets }}
+
+      - name: Verify Alembic upgrade and downgrade cycle
+        if: needs.changes.outputs.run_alembic_cycle == 'true'
+        env:
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_test
+        run: |
+          alembic upgrade head
+          alembic current
+          alembic downgrade base
+          alembic upgrade head
+
+  ci-l2-gate:
+    name: ci-l2-gate
+    needs: [changes, ci-l1-gate, l2-postgres-integration]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate L2 check
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.ci-l1-gate.result }}" != "success" ]; then
+            exit 1
+          fi
+          expected="${{ needs.changes.outputs.run_l2_integration }}"
+          actual="${{ needs.l2-postgres-integration.result }}"
+          if [ "$expected" = "true" ] && [ "$actual" != "success" ]; then
+            echo "l2-postgres-integration finished with '$actual'"
+            exit 1
+          fi
+          if [ "$actual" != "success" ] && [ "$actual" != "skipped" ]; then
+            echo "l2-postgres-integration failed with '$actual'"
+            exit 1
+          fi
+
+  l3-playwright-e2e:
+    name: L3 Targeted Playwright E2E
+    needs: [changes, ci-l1-gate]
+    if: needs.ci-l1-gate.result == 'success' && needs.changes.outputs.run_l3_e2e == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.l3_shards_json) }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: grocery_store_e2e
+          POSTGRES_USER: grocery_user
+          POSTGRES_PASSWORD: grocery_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U grocery_user -d grocery_store_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend package
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            e2e/package-lock.json
+
+      - name: Install web runtime dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Download built web .next artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-next-build
+          path: web/.next
+
+      - name: Verify downloaded Next.js build
+        run: test -f web/.next/BUILD_ID
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('e2e/package-lock.json') }}
+
+      - name: Install Playwright and typecheck E2E suite
+        working-directory: e2e
+        run: |
+          npm ci
+          npm run typecheck
+          npx playwright install --with-deps chromium
+
+      - name: Run targeted Playwright E2E shard (${{ matrix.shard }}/${{ matrix.total }})
+        working-directory: e2e
+        env:
+          CI: "true"
+          E2E_PYTHON: python
+          E2E_BASE_URL: http://localhost:3000
+          E2E_API_BASE_URL: http://127.0.0.1:8000
+          E2E_STRIPE_BASE_URL: http://localhost:3001
+          E2E_STRIPE_BACKEND_BASE_URL: http://127.0.0.1:8001
+          E2E_STRIPE_API_BASE_URL: http://127.0.0.1:8002
+          E2E_DATABASE_URL: postgresql+asyncpg://grocery_user:grocery_test_password@localhost:5432/grocery_store_e2e
+          WEB_SESSION_SECRET: e2e-test-web-session-secret-at-least-32-chars!
+        run: |
+          npx playwright test ${{ needs.changes.outputs.l3_e2e_specs }} --shard=${{ matrix.shard }}/${{ matrix.total }}
+
+      - name: Upload Playwright report and traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-shard-${{ matrix.shard }}-of-${{ matrix.total }}
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+          retention-days: 7
+
+  ci-l3-gate:
+    name: ci-l3-gate
+    needs: [changes, ci-l1-gate, l3-playwright-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate L3 check
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.ci-l1-gate.result }}" != "success" ]; then
+            exit 1
+          fi
+          expected="${{ needs.changes.outputs.run_l3_e2e }}"
+          actual="${{ needs.l3-playwright-e2e.result }}"
+          if [ "$expected" = "true" ] && [ "$actual" != "success" ]; then
+            echo "l3-playwright-e2e finished with '$actual'"
+            exit 1
+          fi
+          if [ "$actual" != "success" ] && [ "$actual" != "skipped" ]; then
+            echo "l3-playwright-e2e failed with '$actual'"
+            exit 1
+          fi
