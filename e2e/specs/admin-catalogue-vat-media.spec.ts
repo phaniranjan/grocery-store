@@ -143,7 +143,7 @@ test.describe("Admin catalogue, categories, pricing, VAT, and image lifecycle", 
     // 5. Verify on public storefront: price, VAT, DRS, and uploaded image render cleanly
     await page.goto(`/catalogue?q=${encodeURIComponent(productName)}`);
     const productCard = page
-      .locator("div.grid > div")
+      .locator("div.grid div.grid > div")
       .filter({ has: page.getByRole("heading", { name: productName }) });
     await expect(productCard).toBeVisible();
     await expect(productCard).toContainText("€4.15");
