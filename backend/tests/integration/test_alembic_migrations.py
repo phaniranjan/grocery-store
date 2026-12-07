@@ -54,6 +54,10 @@ EXPECTED_TABLES = {
     "purchase_order_items",
     "goods_receipts",
     "goods_receipt_items",
+    "refund_requests",
+    "refund_request_items",
+    "return_requests",
+    "return_items",
 }
 
 
@@ -105,7 +109,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0009_suppliers_po_receiving"
+            assert revision == "0010_refund_requests_and_returns"
 
             extensions = set((await conn.scalars(text("SELECT extname FROM pg_extension"))).all())
             assert {"pgcrypto", "pg_trgm"}.issubset(extensions)
@@ -332,6 +336,26 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     {"id": uuid4(), "order_id": order_id},
                 )
 
+        # Verify stepping back one revision returns cleanly to 0009_suppliers_po_receiving
+        _run_alembic("downgrade", "-1")
+
+        async with engine.connect() as conn:
+            revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
+            assert revision_step_down == "0009_suppliers_po_receiving"
+            tables_after_step_down = set(
+                (
+                    await conn.scalars(
+                        text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                    )
+                ).all()
+            )
+            assert {
+                "refund_requests",
+                "refund_request_items",
+                "return_requests",
+                "return_items",
+            }.isdisjoint(tables_after_step_down)
+
         # Verify clean downgrade removes all schema objects, indexes, trigger, and function
         _run_alembic("downgrade", "base")
 
@@ -392,7 +416,10 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                             "SELECT p.proname FROM pg_proc p "
                             "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
                             "WHERE ns.nspname = 'public' "
-                            "AND p.proname = 'prevent_audit_logs_mutation'"
+                            "AND p.proname IN ("
+                            "'prevent_audit_logs_mutation', "
+                            "'enforce_return_inspection_exact_qty'"
+                            ")"
                         )
                     )
                 ).all()
@@ -412,6 +439,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0009_suppliers_po_receiving"
+            assert revision_reup == "0010_refund_requests_and_returns"
     finally:
         await engine.dispose()

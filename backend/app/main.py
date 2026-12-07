@@ -35,6 +35,8 @@ from app.api.v1.purchasing import (
 from app.api.v1.purchasing import (
     suppliers_admin_router as suppliers_admin_v1_router,
 )
+from app.api.v1.returns_refunds import admin_router as returns_refunds_admin_v1_router
+from app.api.v1.returns_refunds import customer_router as returns_refunds_v1_router
 from app.api.v1.slots import admin_router as slots_admin_v1_router
 from app.api.v1.slots import router as slots_v1_router
 from app.api.v1.webhooks import router as webhooks_v1_router
@@ -132,6 +134,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_reporting_v1_router)
     app.include_router(suppliers_admin_v1_router)
     app.include_router(purchase_orders_admin_v1_router)
+    app.include_router(returns_refunds_v1_router)
+    app.include_router(returns_refunds_admin_v1_router)
     app.include_router(notifications_v1_router)
     app.include_router(webhooks_v1_router)
     return app

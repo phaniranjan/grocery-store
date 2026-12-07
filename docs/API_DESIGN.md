@@ -168,3 +168,30 @@
 | `POST` | `/api/v1/admin/purchase-orders/{po_id}/cancel` | `STORE_MANAGER`+ | Cancel `DRAFT` or unreceived `SUBMITTED` PO with reason |
 | `POST` | `/api/v1/admin/purchase-orders/{po_id}/receive` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): record accepted/damaged/rejected quantities; accepted adds `RESTOCK` inventory |
 | `POST` | `/api/v1/admin/purchase-orders/{po_id}/close-short` | `STORE_MANAGER`+ | Explicitly close remaining `outstanding_qty` (`PARTIALLY_RECEIVED` → `RECEIVED`) with reason |
+
+### 3.12 Refunds & Returns (`returns_refunds`) — Increment 3G.7
+
+> `OrderDetailResponse` (`GET /orders/{id}` and `GET /admin/orders/{id}`) remains unchanged; refund requests and physical returns use the dedicated endpoints below.
+
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/orders/{order_id}/refund-requests` | `CUSTOMER` (owner) | Submit a refund claim (with optional item lines / optional `return_id`) on a delivered/collected order |
+| `GET` | `/api/v1/orders/{order_id}/refund-requests` | `CUSTOMER` (owner) | List customer's refund requests for an order (IDOR-safe) |
+| `POST` | `/api/v1/refund-requests/{request_id}/cancel` | `CUSTOMER` (owner) | Cancel own `REQUESTED` refund request |
+| `POST` | `/api/v1/orders/{order_id}/returns` | `CUSTOMER` (owner) | Request physical return authorization (`IN_STORE_DROP_OFF` \| `DRIVER_PICKUP`) |
+| `GET` | `/api/v1/orders/{order_id}/returns` | `CUSTOMER` (owner) | List customer's physical return requests for an order |
+| `POST` | `/api/v1/returns/{return_id}/cancel` | `CUSTOMER` (owner) | Cancel own `REQUESTED` or `AUTHORIZED` return before receipt |
+| `GET` | `/api/v1/admin/refunds` | `STORE_MANAGER`+ | List Stripe `refunds` ledger entries with order and payment metadata (`status`, `order_id`, `q`) |
+| `GET` | `/api/v1/admin/refund-requests` | `STORE_MANAGER`+ | List/filter customer refund requests (`status`, `requires_return`, `order_id`, `q`) |
+| `GET` | `/api/v1/admin/refund-requests/{request_id}` | `STORE_MANAGER`+ | Inspect refund request detail, item breakdown, linked return, and linked Stripe refund |
+| `POST` | `/api/v1/admin/refund-requests/{request_id}/review` | `STORE_MANAGER`+ | Transition `REQUESTED` → `UNDER_REVIEW` and optionally enforce `requires_return` |
+| `POST` | `/api/v1/admin/refund-requests/{request_id}/approve` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): approve refund (`approved_amount`) and execute recoverable Stripe `RefundModel` |
+| `POST` | `/api/v1/admin/refund-requests/{request_id}/retry-refund` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): retry/reconcile Stripe payout for an `APPROVED` request whose refund is `PENDING` or `FAILED` |
+| `POST` | `/api/v1/admin/refund-requests/{request_id}/reject` | `STORE_MANAGER`+ | Reject refund request (`REQUESTED` \| `UNDER_REVIEW` → `REJECTED`) with resolution note |
+| `GET` | `/api/v1/admin/returns` | `STORE_MANAGER`+ | List/filter physical return requests (`status`, `order_id`, `q`) |
+| `GET` | `/api/v1/admin/returns/{return_id}` | `STORE_MANAGER`+ | Inspect return detail, line quantities, inspection outcomes, and linked refund request |
+| `POST` | `/api/v1/admin/orders/{order_id}/returns` | `STORE_MANAGER`+ | Manager-logged return (creates `AUTHORIZED` or immediate `RECEIVED` return) |
+| `POST` | `/api/v1/admin/returns/{return_id}/authorize` | `STORE_MANAGER`+ | Authorize customer return (`REQUESTED` → `AUTHORIZED`) |
+| `POST` | `/api/v1/admin/returns/{return_id}/reject` | `STORE_MANAGER`+ | Reject return (`REQUESTED` → `REJECTED`) without moving inventory |
+| `POST` | `/api/v1/admin/returns/{return_id}/receive` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): record physically received quantities (`AUTHORIZED` \| `REQUESTED` → `RECEIVED`) |
+| `POST` | `/api/v1/admin/returns/{return_id}/inspect` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): classify `received_qty` into `restockable_qty`, `damaged_qty`, `disposed_qty`; only `restockable_qty` appends `RETURN_RESTOCK` inventory movement |

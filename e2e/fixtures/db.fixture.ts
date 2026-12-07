@@ -356,3 +356,51 @@ export function restoreSlotCutoffDbState(
     cutoff_at: cutoffAt,
   });
 }
+
+export interface DbReturnsRefundsSnapshot {
+  refund_requests: Array<{
+    id: string;
+    request_number: string;
+    order_id: string;
+    status: string;
+    requested_amount: string;
+    approved_amount: string | null;
+    requires_return: boolean;
+    refund_id: string | null;
+  }>;
+  return_requests: Array<{
+    id: string;
+    return_number: string;
+    order_id: string;
+    refund_request_id: string | null;
+    status: string;
+    return_method: string;
+    received_at: string | null;
+    inspected_at: string | null;
+  }>;
+  return_items: Array<{
+    id: string;
+    return_id: string;
+    order_item_id: string;
+    product_id: string;
+    requested_qty: string;
+    received_qty: string;
+    restockable_qty: string;
+    damaged_qty: string;
+    disposed_qty: string;
+    inspection_note: string | null;
+  }>;
+  return_inventory_movements: Array<{
+    id: string;
+    product_id: string;
+    delta_qty: string;
+    reason: string;
+    reference_id: string | null;
+  }>;
+}
+
+export function inspectReturnsRefundsDbState(orderId: string): DbReturnsRefundsSnapshot {
+  return runDbHelper<DbReturnsRefundsSnapshot>("inspect_returns_refunds", {
+    order_id: orderId,
+  });
+}

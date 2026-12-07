@@ -312,6 +312,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/orders/{order_id}/returns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Log a store/driver physical return on an order (STORE_MANAGER+) */
+        post: operations["create_admin_return_api_v1_admin_orders__order_id__returns_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/orders/{order_id}/status": {
         parameters: {
             query?: never;
@@ -555,6 +572,125 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/refund-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List and filter customer refund requests (STORE_MANAGER+) */
+        get: operations["list_admin_refund_requests_api_v1_admin_refund_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/refund-requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect refund request detail with linked return and Stripe refund (STORE_MANAGER+) */
+        get: operations["get_admin_refund_request_detail_api_v1_admin_refund_requests__request_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/refund-requests/{request_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently approve refund request and execute recoverable Stripe refund (STORE_MANAGER+) */
+        post: operations["approve_admin_refund_request_api_v1_admin_refund_requests__request_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/refund-requests/{request_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject a refund request without issuing a Stripe refund (STORE_MANAGER+) */
+        post: operations["reject_admin_refund_request_api_v1_admin_refund_requests__request_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/refund-requests/{request_id}/retry-refund": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry or reconcile Stripe payout for an APPROVED refund request (STORE_MANAGER+) */
+        post: operations["retry_admin_refund_request_payout_api_v1_admin_refund_requests__request_id__retry_refund_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/refund-requests/{request_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move refund request UNDER_REVIEW and optionally require return (STORE_MANAGER+) */
+        post: operations["review_admin_refund_request_api_v1_admin_refund_requests__request_id__review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/refunds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Stripe refund ledger records across orders (STORE_MANAGER+) */
+        get: operations["list_admin_refunds_api_v1_admin_refunds_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/reports/daily-sales": {
         parameters: {
             query?: never;
@@ -617,6 +753,108 @@ export interface paths {
         get: operations["get_vat_summary_report_api_v1_admin_reports_vat_summary_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/returns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List and filter physical return requests (STORE_MANAGER+) */
+        get: operations["list_admin_returns_api_v1_admin_returns_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/returns/{return_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect physical return detail and item inspection dispositions (STORE_MANAGER+) */
+        get: operations["get_admin_return_detail_api_v1_admin_returns__return_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/returns/{return_id}/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Authorize a customer physical return request (STORE_MANAGER+) */
+        post: operations["authorize_admin_return_api_v1_admin_returns__return_id__authorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/returns/{return_id}/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently inspect returned items and append RETURN_RESTOCK movements (STORE_MANAGER+) */
+        post: operations["inspect_admin_return_api_v1_admin_returns__return_id__inspect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/returns/{return_id}/receive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently record physical receipt of returned goods prior to inspection (STORE_MANAGER+) */
+        post: operations["receive_admin_return_api_v1_admin_returns__return_id__receive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/returns/{return_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject a physical return request without affecting inventory (STORE_MANAGER+) */
+        post: operations["reject_admin_return_api_v1_admin_returns__return_id__reject_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1247,6 +1485,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orders/{order_id}/refund-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List customer refund requests for one of the customer's orders */
+        get: operations["list_customer_order_refund_requests_api_v1_orders__order_id__refund_requests_get"];
+        put?: never;
+        /** Submit a customer refund request for a delivered or collected order */
+        post: operations["create_customer_refund_request_api_v1_orders__order_id__refund_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orders/{order_id}/returns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List customer physical return requests for an order */
+        get: operations["list_customer_order_returns_api_v1_orders__order_id__returns_get"];
+        put?: never;
+        /** Request a physical return for items from a delivered or collected order */
+        post: operations["create_customer_return_api_v1_orders__order_id__returns_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orders/{order_id}/simulate-payment": {
         parameters: {
             query?: never;
@@ -1326,6 +1600,40 @@ export interface paths {
         put?: never;
         /** Validate a promotion code and preview largest-remainder discount allocation */
         post: operations["validate_promotion_api_v1_promotions_validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/refund-requests/{request_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel customer's REQUESTED refund request */
+        post: operations["cancel_customer_refund_request_api_v1_refund_requests__request_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/returns/{return_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a customer physical return before receipt */
+        post: operations["cancel_customer_return_api_v1_returns__return_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1500,6 +1808,79 @@ export interface components {
             items: components["schemas"]["PromotionResponse"][];
             /** Total */
             total: number;
+        };
+        /**
+         * AdminRefundLedgerItemResponse
+         * @description Stripe refund ledger row joined with order and payment metadata for admin monitoring.
+         */
+        AdminRefundLedgerItemResponse: {
+            /** Amount */
+            amount: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Initiated By User Id */
+            initiated_by_user_id: string | null;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number: string;
+            /**
+             * Payment Id
+             * Format: uuid
+             */
+            payment_id: string;
+            payment_status: components["schemas"]["PaymentStatus"];
+            /** Reason */
+            reason: string;
+            status: components["schemas"]["RefundStatus"];
+            /** Stripe Refund Id */
+            stripe_refund_id: string | null;
+        };
+        /**
+         * AdminRefundLedgerListResponse
+         * @description Paginated listing of Stripe refund ledger entries.
+         */
+        AdminRefundLedgerListResponse: {
+            /** Items */
+            items: components["schemas"]["AdminRefundLedgerItemResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminReturnCreateRequest
+         * @description Manager-initiated physical return payload (can record immediate desk receipt).
+         */
+        AdminReturnCreateRequest: {
+            /** Items */
+            items: components["schemas"]["ReturnItemCreateInput"][];
+            /** Notes */
+            notes?: string | null;
+            /** Reason */
+            reason: string;
+            /**
+             * Receive Immediately
+             * @default false
+             */
+            receive_immediately: boolean;
+            /** Refund Request Id */
+            refund_request_id?: string | null;
+            /** @default IN_STORE_DROP_OFF */
+            return_method: components["schemas"]["ReturnMethod"];
         };
         /**
          * AdminSlotListResponse
@@ -2964,7 +3345,7 @@ export interface components {
          * @description Supported ledger reasons for inventory stock balance mutations.
          * @enum {string}
          */
-        InventoryMovementReason: "RESTOCK" | "STOCK_TAKE" | "ORDER_COMMIT" | "ORDER_CANCEL" | "DAMAGE" | "EXPIRY";
+        InventoryMovementReason: "RESTOCK" | "RETURN_RESTOCK" | "STOCK_TAKE" | "ORDER_COMMIT" | "ORDER_CANCEL" | "DAMAGE" | "EXPIRY";
         /**
          * InventoryMovementResponse
          * @description Serialized stock movement ledger entry.
@@ -2994,6 +3375,49 @@ export interface components {
             reason: components["schemas"]["InventoryMovementReason"];
             /** Reference Id */
             reference_id: string | null;
+        };
+        /**
+         * LinkedReturnSummary
+         * @description Summary of a physical return associated with a refund request.
+         */
+        LinkedReturnSummary: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            return_method: components["schemas"]["ReturnMethod"];
+            /** Return Number */
+            return_number: string;
+            status: components["schemas"]["ReturnStatus"];
+        };
+        /**
+         * LinkedStripeRefundSummary
+         * @description Summary of the authoritative Stripe refund record linked to a refund request.
+         */
+        LinkedStripeRefundSummary: {
+            /** Amount */
+            amount: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Reason */
+            reason: string;
+            status: components["schemas"]["RefundStatus"];
+            /** Stripe Refund Id */
+            stripe_refund_id: string | null;
         };
         /**
          * LocalPaymentSimulationRequest
@@ -4244,6 +4668,205 @@ export interface components {
             refresh_token: string;
         };
         /**
+         * RefundReasonCode
+         * @description Structured commercial reason codes for customer and store refund requests.
+         * @enum {string}
+         */
+        RefundReasonCode: "MISSING_ITEM" | "DAMAGED_OR_SPOILED" | "WRONG_ITEM" | "QUALITY_ISSUE" | "LATE_DELIVERY" | "CHANGED_MIND" | "OTHER";
+        /**
+         * RefundRequestApproveRequest
+         * @description Manager payload to approve a refund request and trigger recoverable Stripe refund.
+         */
+        RefundRequestApproveRequest: {
+            /** Approved Amount */
+            approved_amount?: number | string | null;
+            /** Resolution Note */
+            resolution_note?: string | null;
+        };
+        /**
+         * RefundRequestCreateRequest
+         * @description Customer payload to submit a refund request on a delivered or collected order.
+         */
+        RefundRequestCreateRequest: {
+            /** Items */
+            items?: components["schemas"]["RefundRequestItemInput"][];
+            /** Reason */
+            reason: string;
+            reason_code: components["schemas"]["RefundReasonCode"];
+            /** Requested Amount */
+            requested_amount?: number | string | null;
+            /**
+             * Requires Return
+             * @default false
+             */
+            requires_return: boolean;
+            /** Return Id */
+            return_id?: string | null;
+        };
+        /**
+         * RefundRequestDecisionRequest
+         * @description Rejection or cancellation reason payload for a refund request.
+         */
+        RefundRequestDecisionRequest: {
+            /** Resolution Note */
+            resolution_note?: string | null;
+        };
+        /**
+         * RefundRequestItemInput
+         * @description Line item allocation included in a customer or store refund request.
+         */
+        RefundRequestItemInput: {
+            /**
+             * Order Item Id
+             * Format: uuid
+             */
+            order_item_id: string;
+            /** Reason */
+            reason?: string | null;
+            /** Requested Amount */
+            requested_amount: number | string;
+            /** Requested Qty */
+            requested_qty: number | string;
+        };
+        /**
+         * RefundRequestItemResponse
+         * @description Itemized refund request line representation.
+         */
+        RefundRequestItemResponse: {
+            /** Approved Amount */
+            approved_amount: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Order Item Id
+             * Format: uuid
+             */
+            order_item_id: string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Reason */
+            reason: string | null;
+            /** Requested Amount */
+            requested_amount: string;
+            /** Requested Qty */
+            requested_qty: string;
+        };
+        /**
+         * RefundRequestListResponse
+         * @description Paginated refund requests listing.
+         */
+        RefundRequestListResponse: {
+            /** Items */
+            items: components["schemas"]["RefundRequestResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * RefundRequestResponse
+         * @description Full refund request detail DTO.
+         */
+        RefundRequestResponse: {
+            /** Approval Idempotency Key */
+            approval_idempotency_key: string | null;
+            /** Approved Amount */
+            approved_amount: string | null;
+            /** Approved At */
+            approved_at: string | null;
+            /** Approved By User Id */
+            approved_by_user_id: string | null;
+            /** Cancelled At */
+            cancelled_at: string | null;
+            /** Cancelled By User Id */
+            cancelled_by_user_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Items */
+            items?: components["schemas"]["RefundRequestItemResponse"][];
+            /** Linked Returns */
+            linked_returns?: components["schemas"]["LinkedReturnSummary"][];
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number?: string | null;
+            /** Reason */
+            reason: string;
+            reason_code: components["schemas"]["RefundReasonCode"];
+            refund?: components["schemas"]["LinkedStripeRefundSummary"] | null;
+            /** Refund Id */
+            refund_id: string | null;
+            /** Rejected At */
+            rejected_at: string | null;
+            /** Rejected By User Id */
+            rejected_by_user_id: string | null;
+            /** Request Number */
+            request_number: string;
+            /** Requested Amount */
+            requested_amount: string;
+            /**
+             * Requested By User Id
+             * Format: uuid
+             */
+            requested_by_user_id: string;
+            /** Requires Return */
+            requires_return: boolean;
+            /** Resolution Note */
+            resolution_note: string | null;
+            /** Reviewed At */
+            reviewed_at: string | null;
+            /** Reviewed By User Id */
+            reviewed_by_user_id: string | null;
+            status: components["schemas"]["RefundRequestStatus"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * RefundRequestReviewRequest
+         * @description Manager payload to move a request UNDER_REVIEW and optionally require return.
+         */
+        RefundRequestReviewRequest: {
+            /** Requires Return */
+            requires_return?: boolean | null;
+            /** Resolution Note */
+            resolution_note?: string | null;
+        };
+        /**
+         * RefundRequestStatus
+         * @description Commercial refund claim and approval lifecycle states.
+         * @enum {string}
+         */
+        RefundRequestStatus: "REQUESTED" | "UNDER_REVIEW" | "APPROVED" | "REFUNDED" | "REJECTED" | "CANCELLED";
+        /**
          * RefundStatus
          * @description Refund lifecycle statuses mapped to refunds.status.
          * @enum {string}
@@ -4290,6 +4913,242 @@ export interface components {
          * @enum {string}
          */
         ReportOutputFormat: "json" | "csv";
+        /**
+         * ReturnCreateRequest
+         * @description Customer request to initiate a physical product return.
+         */
+        ReturnCreateRequest: {
+            /** Items */
+            items: components["schemas"]["ReturnItemCreateInput"][];
+            /** Notes */
+            notes?: string | null;
+            /** Reason */
+            reason: string;
+            /** Refund Request Id */
+            refund_request_id?: string | null;
+            /** @default IN_STORE_DROP_OFF */
+            return_method: components["schemas"]["ReturnMethod"];
+        };
+        /**
+         * ReturnDecisionRequest
+         * @description Optional note/reason for authorizing, rejecting, or cancelling a return.
+         */
+        ReturnDecisionRequest: {
+            /** Note */
+            note?: string | null;
+        };
+        /**
+         * ReturnInspectItemInput
+         * @description Inspection disposition breakdown for a received return line item.
+         */
+        ReturnInspectItemInput: {
+            /**
+             * Damaged Qty
+             * @default 0.000
+             */
+            damaged_qty: number | string;
+            /**
+             * Disposed Qty
+             * @default 0.000
+             */
+            disposed_qty: number | string;
+            /** Inspection Note */
+            inspection_note?: string | null;
+            /**
+             * Restockable Qty
+             * @default 0.000
+             */
+            restockable_qty: number | string;
+            /**
+             * Return Item Id
+             * Format: uuid
+             */
+            return_item_id: string;
+        };
+        /**
+         * ReturnInspectRequest
+         * @description Manager inspection payload triggering RETURN_RESTOCK for restockable quantities only.
+         */
+        ReturnInspectRequest: {
+            /** Inspection Notes */
+            inspection_notes?: string | null;
+            /** Items */
+            items: components["schemas"]["ReturnInspectItemInput"][];
+        };
+        /**
+         * ReturnItemCreateInput
+         * @description Item and requested quantity when opening a physical return.
+         */
+        ReturnItemCreateInput: {
+            /**
+             * Order Item Id
+             * Format: uuid
+             */
+            order_item_id: string;
+            /** Requested Qty */
+            requested_qty: number | string;
+        };
+        /**
+         * ReturnItemResponse
+         * @description Detailed physical return line item DTO.
+         */
+        ReturnItemResponse: {
+            /** Damaged Qty */
+            damaged_qty: string;
+            /** Disposed Qty */
+            disposed_qty: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Inspection Note */
+            inspection_note: string | null;
+            /**
+             * Order Item Id
+             * Format: uuid
+             */
+            order_item_id: string;
+            pricing_unit_snapshot: components["schemas"]["PricingUnit"];
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name Snapshot */
+            product_name_snapshot: string;
+            /** Received Qty */
+            received_qty: string;
+            /** Requested Qty */
+            requested_qty: string;
+            /** Restockable Qty */
+            restockable_qty: string;
+            /** Sku Snapshot */
+            sku_snapshot: string;
+        };
+        /**
+         * ReturnListResponse
+         * @description Paginated physical returns listing.
+         */
+        ReturnListResponse: {
+            /** Items */
+            items: components["schemas"]["ReturnResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * ReturnMethod
+         * @description Physical handover channels for returned items.
+         * @enum {string}
+         */
+        ReturnMethod: "IN_STORE_DROP_OFF" | "DRIVER_PICKUP";
+        /**
+         * ReturnReceiveItemInput
+         * @description Physically received quantity for one return line item.
+         */
+        ReturnReceiveItemInput: {
+            /** Received Qty */
+            received_qty: number | string;
+            /**
+             * Return Item Id
+             * Format: uuid
+             */
+            return_item_id: string;
+        };
+        /**
+         * ReturnReceiveRequest
+         * @description Manager receipt confirmation payload for physical returned items.
+         */
+        ReturnReceiveRequest: {
+            /** Items */
+            items: components["schemas"]["ReturnReceiveItemInput"][];
+            /** Notes */
+            notes?: string | null;
+        };
+        /**
+         * ReturnResponse
+         * @description Full physical return authorization, receipt, and inspection DTO.
+         */
+        ReturnResponse: {
+            /** Authorized At */
+            authorized_at: string | null;
+            /** Authorized By User Id */
+            authorized_by_user_id: string | null;
+            /** Cancelled At */
+            cancelled_at: string | null;
+            /** Cancelled By User Id */
+            cancelled_by_user_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Inspected At */
+            inspected_at: string | null;
+            /** Inspected By User Id */
+            inspected_by_user_id: string | null;
+            /** Inspection Notes */
+            inspection_notes: string | null;
+            /** Items */
+            items: components["schemas"]["ReturnItemResponse"][];
+            /** Notes */
+            notes: string | null;
+            /**
+             * Order Id
+             * Format: uuid
+             */
+            order_id: string;
+            /** Order Number */
+            order_number?: string | null;
+            /** Reason */
+            reason: string;
+            /** Received At */
+            received_at: string | null;
+            /** Received By User Id */
+            received_by_user_id: string | null;
+            /** Refund Request Id */
+            refund_request_id: string | null;
+            /** Rejected At */
+            rejected_at: string | null;
+            /** Rejected By User Id */
+            rejected_by_user_id: string | null;
+            /**
+             * Requested By User Id
+             * Format: uuid
+             */
+            requested_by_user_id: string;
+            return_method: components["schemas"]["ReturnMethod"];
+            /** Return Number */
+            return_number: string;
+            status: components["schemas"]["ReturnStatus"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * ReturnStatus
+         * @description Physical return reverse-logistics and inspection lifecycle states.
+         * @enum {string}
+         */
+        ReturnStatus: "REQUESTED" | "AUTHORIZED" | "RECEIVED" | "INSPECTED" | "REJECTED" | "CANCELLED";
         /**
          * SlotCreateRequest
          * @description Admin request payload to create an ad-hoc delivery or collection slot.
@@ -5634,6 +6493,41 @@ export interface operations {
             };
         };
     };
+    create_admin_return_api_v1_admin_orders__order_id__returns_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminReturnCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     transition_admin_order_status_api_v1_admin_orders__order_id__status_patch: {
         parameters: {
             query?: never;
@@ -6281,6 +7175,248 @@ export interface operations {
             };
         };
     };
+    list_admin_refund_requests_api_v1_admin_refund_requests_get: {
+        parameters: {
+            query?: {
+                order_id?: string | null;
+                status?: components["schemas"]["RefundRequestStatus"] | null;
+                requires_return?: boolean | null;
+                q?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_refund_request_detail_api_v1_admin_refund_requests__request_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_admin_refund_request_api_v1_admin_refund_requests__request_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefundRequestApproveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_admin_refund_request_api_v1_admin_refund_requests__request_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefundRequestDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_admin_refund_request_payout_api_v1_admin_refund_requests__request_id__retry_refund_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_admin_refund_request_api_v1_admin_refund_requests__request_id__review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefundRequestReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_refunds_api_v1_admin_refunds_get: {
+        parameters: {
+            query?: {
+                order_id?: string | null;
+                status?: components["schemas"]["RefundStatus"] | null;
+                q?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminRefundLedgerListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_daily_sales_report_api_v1_admin_reports_daily_sales_get: {
         parameters: {
             query?: {
@@ -6404,6 +7540,216 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["VatSummaryReportResponse"];
                     "text/csv": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_returns_api_v1_admin_returns_get: {
+        parameters: {
+            query?: {
+                order_id?: string | null;
+                status?: components["schemas"]["ReturnStatus"] | null;
+                q?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_return_detail_api_v1_admin_returns__return_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                return_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    authorize_admin_return_api_v1_admin_returns__return_id__authorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                return_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReturnDecisionRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    inspect_admin_return_api_v1_admin_returns__return_id__inspect_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                return_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    receive_admin_return_api_v1_admin_returns__return_id__receive_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                return_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnReceiveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_admin_return_api_v1_admin_returns__return_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                return_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReturnDecisionRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
                 };
             };
             /** @description Validation Error */
@@ -7862,6 +9208,138 @@ export interface operations {
             };
         };
     };
+    list_customer_order_refund_requests_api_v1_orders__order_id__refund_requests_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_customer_refund_request_api_v1_orders__order_id__refund_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefundRequestCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_customer_order_returns_api_v1_orders__order_id__returns_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_customer_return_api_v1_orders__order_id__returns_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     simulate_local_customer_order_payment_api_v1_orders__order_id__simulate_payment_post: {
         parameters: {
             query?: never;
@@ -8016,6 +9494,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PromoValidationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_customer_refund_request_api_v1_refund_requests__request_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefundRequestDecisionRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefundRequestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_customer_return_api_v1_returns__return_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                return_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReturnDecisionRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnResponse"];
                 };
             };
             /** @description Validation Error */

@@ -181,6 +181,35 @@ def render_outbox_email(
                 f"{payload.get('ledger_net_eur', '0.00')})."
             ),
         ),
+        "REFUND_REQUEST_COMPLETED": (
+            f"Refund approved for order {order_number}",
+            (
+                f"Your refund request {payload.get('request_number', '')} for order {order_number} "
+                f"has been refunded for EUR {payload.get('refund_amount', '0.00')} "
+                f"(ref: {payload.get('stripe_refund_id', '')})."
+            ),
+        ),
+        "REFUND_REQUEST_REJECTED": (
+            f"Refund request update for order {order_number}",
+            (
+                f"Your refund request {payload.get('request_number', '')} for order {order_number} "
+                f"was not approved: {payload.get('resolution_note', 'Outside policy')}."
+            ),
+        ),
+        "RETURN_AUTHORIZED": (
+            f"Return authorized for order {order_number}",
+            (
+                f"Your return {payload.get('return_number', '')} for order {order_number} "
+                f"has been authorized via {payload.get('return_method', '')}."
+            ),
+        ),
+        "RETURN_INSPECTED": (
+            f"Return inspected for order {order_number}",
+            (
+                f"Your return {payload.get('return_number', '')} for order {order_number} "
+                f"has been received and inspected."
+            ),
+        ),
     }
     if event in builders:
         subject, text = builders[event]

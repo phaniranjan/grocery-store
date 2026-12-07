@@ -9,6 +9,7 @@ import {
   hasPositiveDecimal,
 } from "@/components/storefront/catalogue-helpers";
 import { OrderPaymentPanel } from "@/components/storefront/order-payment-panel";
+import { OrderReturnsRefundsPanel } from "@/components/storefront/order-returns-refunds-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -980,6 +981,12 @@ export function OrderDetailWorkspace({ orderId }: OrderDetailWorkspaceProps) {
               </p>
             ) : null}
           </Card>
+
+          {order.status === "DELIVERED" ||
+          order.status === "COLLECTED" ||
+          order.status === "PARTIALLY_REFUNDED" ? (
+            <OrderReturnsRefundsPanel order={order} />
+          ) : null}
         </div>
       </div>
     </div>

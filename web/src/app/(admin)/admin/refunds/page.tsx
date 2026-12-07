@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
-import { AdminPlaceholderWorkspace } from "@/components/admin/admin-placeholder-workspace";
 import { AdminPortalShell } from "@/components/admin/admin-portal-shell";
+import { AdminRefundsWorkspace } from "@/components/admin/refunds/admin-refunds-workspace";
 import { renderAdminSessionGate } from "@/components/admin/admin-session-gate";
 import { MANAGER_ROLES } from "@/lib/auth/roles";
 import { getAdminSessionUser } from "@/lib/auth/server-session";
@@ -8,7 +8,7 @@ import { getAdminSessionUser } from "@/lib/auth/server-session";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "Refunds & Adjustments",
+  title: "Refunds & Returns",
 };
 
 export default async function AdminRefundsPage() {
@@ -23,16 +23,7 @@ export default async function AdminRefundsPage() {
 
   return (
     <AdminPortalShell user={session.user}>
-      <AdminPlaceholderWorkspace
-        title="Refunds & Adjustments"
-        subtitle="Review customer refund requests, substitution credits, and Stripe reconciliation."
-        requiredRolesLabel="Store Manager, System Admin"
-        plannedCapabilities={[
-          "Inspect pending and settled refund records per order",
-          "Authorize partial or full refunds with audit reason tracking",
-          "Investigate payment reconciliation alerts",
-        ]}
-      />
+      <AdminRefundsWorkspace user={session.user} />
     </AdminPortalShell>
   );
 }
