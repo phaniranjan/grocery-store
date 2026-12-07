@@ -12,10 +12,12 @@ describe("admin route middleware guard", () => {
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toBe("http://localhost:3000/admin/login");
 
-    const subReq = new NextRequest("http://localhost:3000/admin/orders");
+    const subReq = new NextRequest("http://localhost:3000/admin/orders?tab=picking");
     const subRes = middleware(subReq);
     expect(subRes.status).toBe(307);
-    expect(subRes.headers.get("location")).toBe("http://localhost:3000/admin/login");
+    expect(subRes.headers.get("location")).toBe(
+      "http://localhost:3000/admin/login?next=%2Fadmin%2Forders%3Ftab%3Dpicking",
+    );
   });
 
   it("allows /admin/login and requests carrying a session cookie", () => {

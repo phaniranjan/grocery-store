@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AdminLoginForm } from "@/components/admin/admin-login-form";
+import { resolveSafeAdminNextPath } from "@/lib/auth/roles";
 
 const pushMock = vi.fn();
 const refreshMock = vi.fn();
@@ -107,5 +108,54 @@ describe("AdminLoginForm", () => {
     await user.click(screen.getByRole("button", { name: /sign in to admin portal/i }));
 
     expect(screen.getByRole("alert")).toHaveTextContent(/unable to sign in/i);
+  });
+
+  it("navigates to safe internal nextPath after login and sanitizes unsafe targets", async () => {
+    expect(resolveSafeAdminNextPath("/admin/orders?tab=picking")).toBe("/admin/orders?tab=picking");
+    expect(resolveSafeAdminNextPath("https://evil.example/admin")).toBe("/admin");
+    expect(resolveSafeAdminNextPath("//evil.example/admin")).toBe("/admin");
+    expect(resolveSafeAdminNextPath("/catalogue")).toBe("/admin");
+    expect(resolveSafeAdminNextPath("/admin/login?reason=signed_out")).toBe("/admin");
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            user: {
+              id: "22222222-2222-2222-2222-222222222222",
+              email: "picker@grocerystore.ie",
+              role: "PICKER_STAFF",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            user: {
+              id: "22222222-2222-2222-2222-222222222222",
+              email: "picker@grocerystore.ie",
+              role: "PICKER_STAFF",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const user = userEvent.setup();
+    const { rerender } = render(<AdminLoginForm nextPath="/admin/orders?tab=picking" />);
+
+    await user.type(screen.getByLabelText(/work email/i), "picker@grocerystore.ie");
+    await user.type(screen.getByLabelText(/password/i), "PickerPass123!");
+    await user.click(screen.getByRole("button", { name: /sign in to admin portal/i }));
+
+    expect(pushMock).toHaveBeenCalledWith("/admin/orders?tab=picking");
+
+    pushMock.mockReset();
+    rerender(<AdminLoginForm nextPath="https://evil.example/phish" />);
+    await user.click(screen.getByRole("button", { name: /sign in to admin portal/i }));
+
+    expect(pushMock).toHaveBeenCalledWith("/admin");
   });
 });

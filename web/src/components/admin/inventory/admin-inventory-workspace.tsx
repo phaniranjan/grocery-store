@@ -14,7 +14,7 @@ import { MovementHistoryModal } from "@/components/admin/inventory/movement-hist
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import type { AuthenticatedUser } from "@/lib/auth/roles";
+import { isManagerRole, type AuthenticatedUser } from "@/lib/auth/roles";
 import type {
   BulkInventoryImportResponse,
   InventoryAdjustmentResponse,
@@ -125,6 +125,7 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
     void fetchInventory();
   }
 
+  const canManageInventory = isManagerRole(user.role);
   const lowStockInView = items.filter((item) => item.low_stock).length;
   const outOfStockInView = items.filter((item) => !item.in_stock).length;
   const hasPrev = offset > 0;
@@ -133,13 +134,34 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
   const endIndex = offset + items.length;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
+    <div className="space-y-6">
       <Card className="p-6 sm:p-8">
         <AdminPortalHeader
           user={user}
-          title="Inventory &amp; Stock-Take Control"
-          subtitle="Monitor on-hand vs. reserved quantities, record restocks or write-offs, review movement history, and run atomic CSV stock-takes."
+          showLogout={false}
+          title={
+            canManageInventory
+              ? "Inventory & Stock-Take Control"
+              : "Inventory Availability (Read-Only)"
+          }
+          subtitle={
+            canManageInventory
+              ? "Monitor on-hand vs. reserved quantities, record restocks or write-offs, review movement history, and run atomic CSV stock-takes."
+              : "Check live on-hand, reserved, and available stock balances across store SKUs."
+          }
         />
+
+        {!canManageInventory ? (
+          <div
+            role="status"
+            className="mt-5 rounded-xl border border-stone-200 bg-stone-50 px-4 py-3 text-sm text-stone-700"
+          >
+            <span className="font-semibold text-stone-900">Read-only view:</span> Picker
+            Staff can search and verify live stock availability. Stock adjustments, movement
+            ledgers, and CSV stock-take imports are restricted to Store Manager and System
+            Admin.
+          </div>
+        ) : null}
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -159,9 +181,11 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
             >
               Admin Home
             </Link>
-            <Button type="button" variant="primary" onClick={() => setIsBulkOpen(true)}>
-              Bulk CSV Stock-Take
-            </Button>
+            {canManageInventory ? (
+              <Button type="button" variant="primary" onClick={() => setIsBulkOpen(true)}>
+                Bulk CSV Stock-Take
+              </Button>
+            ) : null}
           </div>
         </div>
 
@@ -268,21 +292,29 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
                 <th scope="col" className="px-4 py-3">
                   Status
                 </th>
-                <th scope="col" className="px-4 py-3 text-right">
-                  Actions
-                </th>
+                {canManageInventory ? (
+                  <th scope="col" className="px-4 py-3 text-right">
+                    Actions
+                  </th>
+                ) : null}
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-200">
               {isLoading ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-8 text-center text-stone-500">
+                  <td
+                    colSpan={canManageInventory ? 8 : 7}
+                    className="px-4 py-8 text-center text-stone-500"
+                  >
                     Loading inventory balances...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-8 text-center text-stone-500">
+                  <td
+                    colSpan={canManageInventory ? 8 : 7}
+                    className="px-4 py-8 text-center text-stone-500"
+                  >
                     No inventory items match the current filters.
                   </td>
                 </tr>
@@ -321,24 +353,26 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
                     <td className="whitespace-nowrap px-4 py-3">
                       <InventoryStatusBadge inStock={item.in_stock} lowStock={item.low_stock} />
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-2">
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          onClick={() => setAdjustingItem(item)}
-                        >
-                          Adjust
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          onClick={() => setHistoryItem(item)}
-                        >
-                          History
-                        </Button>
-                      </div>
-                    </td>
+                    {canManageInventory ? (
+                      <td className="whitespace-nowrap px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            onClick={() => setAdjustingItem(item)}
+                          >
+                            Adjust
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            onClick={() => setHistoryItem(item)}
+                          >
+                            History
+                          </Button>
+                        </div>
+                      </td>
+                    ) : null}
                   </tr>
                 ))
               )}
@@ -371,7 +405,7 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
         </div>
       </Card>
 
-      {adjustingItem ? (
+      {canManageInventory && adjustingItem ? (
         <AdjustStockModal
           item={adjustingItem}
           onClose={() => setAdjustingItem(null)}
@@ -380,7 +414,7 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
         />
       ) : null}
 
-      {historyItem ? (
+      {canManageInventory && historyItem ? (
         <MovementHistoryModal
           item={historyItem}
           onClose={() => setHistoryItem(null)}
@@ -388,7 +422,7 @@ export function AdminInventoryWorkspace({ user }: AdminInventoryWorkspaceProps) 
         />
       ) : null}
 
-      {isBulkOpen ? (
+      {canManageInventory && isBulkOpen ? (
         <BulkCsvImportModal
           onClose={() => setIsBulkOpen(false)}
           onSessionExpired={handleSessionExpired}

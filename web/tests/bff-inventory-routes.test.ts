@@ -16,13 +16,14 @@ const NOW_MS = Date.UTC(2026, 11, 3, 12, 0, 0);
 const NOW_SEC = Math.floor(NOW_MS / 1000);
 const PRODUCT_ID = "11111111-1111-1111-1111-111111111111";
 
-function makeValidCookie(accessExpOffset = 600): string {
+function makeValidCookie(accessExpOffset = 600, role?: "CUSTOMER" | "PICKER_STAFF" | "STORE_MANAGER" | "ADMIN"): string {
   return sealSessionCookie(
     {
       at: "access-token-1",
       rt: "refresh-token-1",
       exp: NOW_SEC + accessExpOffset,
       rexp: NOW_SEC + 86400,
+      ...(role ? { role } : {}),
     },
     { keyring: TEST_KEYRING },
   );
@@ -318,5 +319,82 @@ describe("BFF inventory handlers", () => {
     expect((init?.headers as Record<string, string>)?.Authorization).toBe(
       "Bearer access-token-1",
     );
+  });
+
+  it("allows PICKER_STAFF read-only GET inventory and rejects adjust, movements, and bulk-import with 403", async () => {
+    const pickerCookie = makeValidCookie(600, "PICKER_STAFF");
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: [], total: 0, limit: 20, offset: 0 }), { status: 200 }),
+    );
+
+    const listResp = await handleInventoryListGet(
+      new Request("http://localhost:3000/api/admin/inventory"),
+      pickerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(listResp.status).toBe(200);
+
+    const adjustDenied = await handleInventoryAdjustPost(
+      new Request(`http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
+          Host: "localhost:3000",
+        },
+        body: JSON.stringify({ reason: "RESTOCK", delta_qty: "5" }),
+      }),
+      PRODUCT_ID,
+      pickerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(adjustDenied.status).toBe(403);
+    expect(adjustDenied.headers.get("Set-Cookie")).toBeNull();
+
+    const movementsDenied = await handleInventoryMovementsGet(
+      new Request(`http://localhost:3000/api/admin/inventory/${PRODUCT_ID}/movements`),
+      PRODUCT_ID,
+      pickerCookie,
+      {
+        apiBaseUrl: "http://localhost:8000",
+        fetch: fetchMock,
+        keyring: TEST_KEYRING,
+        isProduction: false,
+        nowMs: NOW_MS,
+      },
+    );
+    expect(movementsDenied.status).toBe(403);
+    expect(movementsDenied.headers.get("Set-Cookie")).toBeNull();
+
+    const form = new FormData();
+    form.append("file", new Blob(["sku,counted_qty\nMILK-1L,10\n"], { type: "text/csv" }), "s.csv");
+    const bulkReq = new Request("http://localhost:3000/api/admin/inventory/bulk-import", {
+      method: "POST",
+      headers: { Origin: "http://localhost:3000", Host: "localhost:3000" },
+    });
+    Object.defineProperty(bulkReq, "formData", { value: async () => form });
+    const bulkDenied = await handleInventoryBulkImportPost(bulkReq, pickerCookie, {
+      apiBaseUrl: "http://localhost:8000",
+      fetch: fetchMock,
+      keyring: TEST_KEYRING,
+      isProduction: false,
+      nowMs: NOW_MS,
+    });
+    expect(bulkDenied.status).toBe(403);
+    expect(bulkDenied.headers.get("Set-Cookie")).toBeNull();
+    // Backend was only contacted once for the GET /admin/inventory list
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

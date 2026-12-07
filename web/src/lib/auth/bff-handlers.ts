@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { createApiClient, unwrapApiResult, type ApiClient } from "@/lib/api/client";
 import { ApiClientError } from "@/lib/api/errors";
 import { extractForwardedClientHeaders, validateSameOriginRequest } from "@/lib/auth/csrf";
-import { isAdminRole, type AuthenticatedUser } from "@/lib/auth/roles";
+import { isStaffPortalRole, type AuthenticatedUser, type UserRole } from "@/lib/auth/roles";
 import {
   DEFAULT_REFRESH_TTL_SECONDS,
   buildSessionCookieOptions,
@@ -24,6 +25,7 @@ export interface BffHandlerDeps {
   nowMs?: number;
   trustProxyHeaders?: boolean;
   trustedProxyHosts?: string;
+  allowedRoles?: ReadonlySet<UserRole>;
 }
 
 function jsonError(status: number, code: string, message: string, headers?: HeadersInit): Response {
@@ -115,16 +117,75 @@ function buildActiveCookieHeader(params: {
   );
 }
 
+type RotateAdminSessionResult =
+  | { ok: true; user: AuthenticatedUser; accessToken: string; cookieHeader: string }
+  | { ok: false; response: Response };
+
+const inFlightAdminRotations = new Map<string, Promise<RotateAdminSessionResult>>();
+const fetchFnIds = new WeakMap<typeof globalThis.fetch, number>();
+let nextFetchFnId = 1;
+
+function getFetchFnId(fetchImpl: typeof globalThis.fetch): number {
+  const existing = fetchFnIds.get(fetchImpl);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const assigned = nextFetchFnId;
+  nextFetchFnId += 1;
+  fetchFnIds.set(fetchImpl, assigned);
+  return assigned;
+}
+
 async function rotateSessionAndFetchUser(params: {
+  client: ApiClient;
+  apiBaseUrl: string;
+  fetchImpl: typeof globalThis.fetch;
+  session: StoredSession;
+  nowSec: number;
+  keyring?: SessionKeyring;
+  isProd: boolean;
+}): Promise<RotateAdminSessionResult> {
+  const clearCookieHeader = buildClearedCookieHeader(params.isProd);
+  const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
+  if (rexp <= params.nowSec) {
+    return {
+      ok: false,
+      response: jsonError(
+        401,
+        "SESSION_EXPIRED",
+        "Your session has expired. Please sign in again.",
+        { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
+      ),
+    };
+  }
+
+  // Coalesce concurrent refreshes sharing the same refresh token in this BFF instance
+  // so single-use backend refresh-token rotation does not trip replay revocation.
+  const tokenDigest = createHash("sha256").update(params.session.rt).digest("hex");
+  const keyVersion = params.keyring?.activeVersion ?? "env";
+  const inflightKey = `${params.apiBaseUrl}|${getFetchFnId(params.fetchImpl)}|${params.isProd ? "1" : "0"}|${keyVersion}|${tokenDigest}`;
+
+  const existing = inFlightAdminRotations.get(inflightKey);
+  if (existing) {
+    return existing;
+  }
+
+  const rotationPromise = executeRotateSessionAndFetchUser(params).finally(() => {
+    if (inFlightAdminRotations.get(inflightKey) === rotationPromise) {
+      inFlightAdminRotations.delete(inflightKey);
+    }
+  });
+  inFlightAdminRotations.set(inflightKey, rotationPromise);
+  return rotationPromise;
+}
+
+async function executeRotateSessionAndFetchUser(params: {
   client: ApiClient;
   session: StoredSession;
   nowSec: number;
   keyring?: SessionKeyring;
   isProd: boolean;
-}): Promise<
-  | { ok: true; user: AuthenticatedUser; accessToken: string; cookieHeader: string }
-  | { ok: false; response: Response }
-> {
+}): Promise<RotateAdminSessionResult> {
   const clearCookieHeader = buildClearedCookieHeader(params.isProd);
   const rexp = params.session.rexp ?? params.nowSec + DEFAULT_REFRESH_TTL_SECONDS;
   if (rexp <= params.nowSec) {
@@ -174,14 +235,14 @@ async function rotateSessionAndFetchUser(params: {
       throw meError;
     }
 
-    if (!isAdminRole(me.role)) {
+    if (!isStaffPortalRole(me.role)) {
       await bestEffortRevokeTokens(params.client, rotated.access_token, rotated.refresh_token);
       return {
         ok: false,
         response: jsonError(
           403,
           "ADMIN_ROLE_REQUIRED",
-          "Store Manager or Admin role is required to access the Admin Portal.",
+          "Staff role is required to access the Operations Portal.",
           { "Set-Cookie": clearCookieHeader, "Cache-Control": "no-store" },
         ),
       };
@@ -194,6 +255,7 @@ async function rotateSessionAndFetchUser(params: {
         rt: rotated.refresh_token,
         exp: boundedAccessExp,
         rexp,
+        role: me.role,
       },
       maxAgeSeconds: remainingRefreshSeconds,
       keyring: params.keyring,
@@ -287,12 +349,12 @@ export async function handleAdminLoginPost(
       throw meError;
     }
 
-    if (!isAdminRole(me.role)) {
+    if (!isStaffPortalRole(me.role)) {
       await bestEffortRevokeTokens(client, tokens.access_token, tokens.refresh_token);
       return jsonError(
         403,
         "ADMIN_ROLE_REQUIRED",
-        "Store Manager or Admin role is required to access the Admin Portal.",
+        "Staff role is required to access the Operations Portal.",
       );
     }
 
@@ -305,6 +367,7 @@ export async function handleAdminLoginPost(
         rt: tokens.refresh_token,
         exp: nowSec + tokens.expires_in,
         rexp,
+        role: me.role,
       },
       maxAgeSeconds: DEFAULT_REFRESH_TTL_SECONDS,
       keyring: deps.keyring,
@@ -352,14 +415,18 @@ export async function handleAuthMeGet(
     });
   }
 
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({
-    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-    fetch: deps.fetch,
+    baseUrl: apiBaseUrl,
+    fetch: fetchImpl,
   });
 
   if (isAccessTokenExpired(session, nowSec)) {
     const refreshed = await rotateSessionAndFetchUser({
       client,
+      apiBaseUrl,
+      fetchImpl,
       session,
       nowSec,
       keyring: deps.keyring,
@@ -389,12 +456,12 @@ export async function handleAuthMeGet(
       }),
     );
 
-    if (!isAdminRole(me.role)) {
+    if (!isStaffPortalRole(me.role)) {
       await bestEffortRevokeTokens(client, session.at, session.rt);
       return jsonError(
         403,
         "ADMIN_ROLE_REQUIRED",
-        "Store Manager or Admin role is required to access the Admin Portal.",
+        "Staff role is required to access the Operations Portal.",
         {
           "Set-Cookie": clearCookieHeader,
           "Cache-Control": "no-store",
@@ -413,6 +480,8 @@ export async function handleAuthMeGet(
     if (error instanceof ApiClientError && error.status === 401) {
       const refreshed = await rotateSessionAndFetchUser({
         client,
+        apiBaseUrl,
+        fetchImpl,
         session,
         nowSec,
         keyring: deps.keyring,
@@ -467,13 +536,17 @@ export async function handleAuthRefreshPost(
     );
   }
 
+  const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({
-    baseUrl: deps.apiBaseUrl ?? getServerApiBaseUrl(),
-    fetch: deps.fetch,
+    baseUrl: apiBaseUrl,
+    fetch: fetchImpl,
   });
 
   const refreshed = await rotateSessionAndFetchUser({
     client,
+    apiBaseUrl,
+    fetchImpl,
     session,
     nowSec,
     keyring: deps.keyring,
@@ -685,6 +758,28 @@ export async function withAdminSession(
     });
   }
 
+  if (session.role) {
+    if (!isStaffPortalRole(session.role)) {
+      return jsonError(
+        403,
+        "ADMIN_ROLE_REQUIRED",
+        "Staff role is required to access the Operations Portal.",
+        {
+          "Set-Cookie": clearCookieHeader,
+          "Cache-Control": "no-store",
+        },
+      );
+    }
+    if (deps.allowedRoles && !deps.allowedRoles.has(session.role)) {
+      return jsonError(
+        403,
+        "INSUFFICIENT_PERMISSIONS",
+        "Your role does not permit this operation.",
+        { "Cache-Control": "no-store" },
+      );
+    }
+  }
+
   const apiBaseUrl = (deps.apiBaseUrl ?? getServerApiBaseUrl()).replace(/\/+$/, "");
   const fetchImpl = deps.fetch ?? globalThis.fetch;
   const client = createApiClient({ baseUrl: apiBaseUrl, fetch: fetchImpl });
@@ -692,6 +787,8 @@ export async function withAdminSession(
   if (isAccessTokenExpired(session, nowSec)) {
     const refreshed = await rotateSessionAndFetchUser({
       client,
+      apiBaseUrl,
+      fetchImpl,
       session,
       nowSec,
       keyring: deps.keyring,
@@ -699,6 +796,16 @@ export async function withAdminSession(
     });
     if (!refreshed.ok) {
       return refreshed.response;
+    }
+    if (deps.allowedRoles && !deps.allowedRoles.has(refreshed.user.role)) {
+      return withCookieAndNoStore(
+        jsonError(
+          403,
+          "INSUFFICIENT_PERMISSIONS",
+          "Your role does not permit this operation.",
+        ),
+        refreshed.cookieHeader,
+      );
     }
 
     const response = await action({
@@ -729,6 +836,8 @@ export async function withAdminSession(
 
   const refreshed = await rotateSessionAndFetchUser({
     client,
+    apiBaseUrl,
+    fetchImpl,
     session,
     nowSec,
     keyring: deps.keyring,
@@ -736,6 +845,16 @@ export async function withAdminSession(
   });
   if (!refreshed.ok) {
     return refreshed.response;
+  }
+  if (deps.allowedRoles && !deps.allowedRoles.has(refreshed.user.role)) {
+    return withCookieAndNoStore(
+      jsonError(
+        403,
+        "INSUFFICIENT_PERMISSIONS",
+        "Your role does not permit this operation.",
+      ),
+      refreshed.cookieHeader,
+    );
   }
 
   const retriedResponse = await action({

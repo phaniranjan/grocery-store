@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { resolveSafeAdminNextPath } from "@/lib/auth/roles";
 
 interface BffErrorPayload {
   error?: {
@@ -17,10 +18,12 @@ export interface AdminLoginFormProps {
     tone: "info" | "warning";
     message: string;
   };
+  nextPath?: string;
 }
 
-export function AdminLoginForm({ initialNotice }: AdminLoginFormProps) {
+export function AdminLoginForm({ initialNotice, nextPath }: AdminLoginFormProps) {
   const router = useRouter();
+  const safeNextPath = resolveSafeAdminNextPath(nextPath);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -64,7 +67,7 @@ export function AdminLoginForm({ initialNotice }: AdminLoginFormProps) {
         return;
       }
 
-      router.push("/admin");
+      router.push(safeNextPath);
       router.refresh();
     } catch {
       setFormError("Unable to sign in right now. Please check your connection and try again.");

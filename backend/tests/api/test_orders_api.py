@@ -789,3 +789,77 @@ async def test_simulate_payment_rejects_expired_reservation_and_releases_holds()
     assert state.orders[order_id].status == OrderStatus.CANCELLED.value
     assert state.slots[coll_slot_id].reserved_count == 0
     assert state.inventory[prod_a_id].reserved_qty == Decimal("0.000")
+
+
+@pytest.mark.api
+async def test_picker_staff_cannot_cancel_order_via_admin_status_patch() -> None:
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    state = _OrdersMemoryState(now)
+    cust_user_id, _addr, deliv_slot_id, _coll, prod_a_id, prod_b_id = _seed_checkout_world(state)
+    profile_id = next(iter(state.profiles.values())).id
+    order_id, _, _ = _seed_confirmed_order(
+        state,
+        customer_profile_id=profile_id,
+        slot_id=deliv_slot_id,
+        product_a_id=prod_a_id,
+        product_b_id=prod_b_id,
+    )
+    picker_id = uuid4()
+    manager_id = uuid4()
+    users = {
+        cust_user_id: UserModel(
+            id=cust_user_id,
+            email="shopper@example.ie",
+            password_hash="h",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+        picker_id: UserModel(
+            id=picker_id,
+            email="picker@store.ie",
+            password_hash="h",
+            role=UserRole.PICKER_STAFF.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+        manager_id: UserModel(
+            id=manager_id,
+            email="manager@store.ie",
+            password_hash="h",
+            role=UserRole.STORE_MANAGER.value,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        ),
+    }
+
+    app, settings, _gw = _build_orders_app(state, users)
+    picker_token = create_access_token(
+        subject=str(picker_id), role=UserRole.PICKER_STAFF, settings=settings
+    )
+    manager_token = create_access_token(
+        subject=str(manager_id), role=UserRole.STORE_MANAGER, settings=settings
+    )
+    picker_hdr = {"Authorization": f"Bearer {picker_token}"}
+    manager_hdr = {"Authorization": f"Bearer {manager_token}"}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        denied = await client.patch(
+            f"/api/v1/admin/orders/{order_id}/status",
+            json={"to_status": "CANCELLED", "reason": "Unauthorized picker cancel"},
+            headers=picker_hdr,
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSIONS"
+        assert state.orders[order_id].status == OrderStatus.CONFIRMED.value
+
+        allowed = await client.patch(
+            f"/api/v1/admin/orders/{order_id}/status",
+            json={"to_status": "CANCELLED", "reason": "Manager store cancel"},
+            headers=manager_hdr,
+        )
+        assert allowed.status_code == 200
+        assert allowed.json()["status"] == OrderStatus.CANCELLED.value

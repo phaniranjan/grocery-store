@@ -63,7 +63,7 @@ function applySecurityHeaders(response: NextResponse, cspValue: string): NextRes
 }
 
 export function middleware(request: NextRequest): NextResponse {
-  const { pathname } = request.nextUrl;
+  const { pathname, search } = request.nextUrl;
   if (
     (pathname === "/admin" || pathname.startsWith("/admin/")) &&
     pathname !== "/admin/login"
@@ -71,6 +71,9 @@ export function middleware(request: NextRequest): NextResponse {
     const hasSessionCookie = request.cookies.has(getSessionCookieName());
     if (!hasSessionCookie) {
       const loginUrl = new URL("/admin/login", request.url);
+      if (pathname !== "/admin" || search) {
+        loginUrl.searchParams.set("next", `${pathname}${search}`);
+      }
       return NextResponse.redirect(loginUrl);
     }
   }

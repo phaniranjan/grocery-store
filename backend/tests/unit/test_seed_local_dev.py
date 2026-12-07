@@ -143,3 +143,22 @@ def test_compute_rolling_slot_dates_uses_dublin_today_and_seven_day_window() -> 
     assert len(dates) == 7
     assert dates[0] == date(2026, 7, 11)
     assert dates[-1] == date(2026, 7, 17)
+
+
+@pytest.mark.unit
+def test_local_seed_credentials_include_all_portal_and_customer_roles() -> None:
+    from scripts.seed_local_dev import LOCAL_SEED_CREDENTIALS
+
+    for key in (
+        "customer_email",
+        "customer_password",
+        "picker_email",
+        "picker_password",
+        "manager_email",
+        "manager_password",
+        "admin_email",
+        "admin_password",
+    ):
+        assert key in LOCAL_SEED_CREDENTIALS
+        assert isinstance(LOCAL_SEED_CREDENTIALS[key], str)
+        assert len(LOCAL_SEED_CREDENTIALS[key]) >= 10

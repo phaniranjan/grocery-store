@@ -62,6 +62,25 @@ describe("AdminSessionRecovery", () => {
       expect(replaceMock).toHaveBeenCalledWith("/admin/login?reason=session_expired");
     });
   });
+
+  it("preserves safe nextPath on redirect when session recovery fails on a subpage", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: "SESSION_EXPIRED", message: "Expired." },
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    render(<AdminSessionRecovery nextPath="/admin/orders" />);
+
+    await waitFor(() => {
+      expect(replaceMock).toHaveBeenCalledWith(
+        "/admin/login?reason=session_expired&next=%2Fadmin%2Forders",
+      );
+    });
+  });
 });
 
 describe("AdminLogoutButton", () => {
