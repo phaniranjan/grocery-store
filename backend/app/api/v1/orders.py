@@ -168,6 +168,7 @@ async def list_admin_orders(
     status_filter: Annotated[OrderStatus | None, Query(alias="status")] = None,
     slot_id: Annotated[UUID | None, Query()] = None,
     fulfilment_type: Annotated[FulfilmentType | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=100)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> OrderListResponse:
@@ -175,6 +176,7 @@ async def list_admin_orders(
         status=status_filter,
         slot_id=slot_id,
         fulfilment_type=fulfilment_type,
+        q=q,
         limit=limit,
         offset=offset,
     )

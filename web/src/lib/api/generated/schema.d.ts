@@ -5466,6 +5466,7 @@ export interface operations {
                 status?: components["schemas"]["OrderStatus"] | null;
                 slot_id?: string | null;
                 fulfilment_type?: components["schemas"]["FulfilmentType"] | null;
+                q?: string | null;
                 limit?: number;
                 offset?: number;
             };

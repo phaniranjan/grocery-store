@@ -71,9 +71,9 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     id: "orders",
     label: "Orders",
     href: "/admin/orders",
-    description: "Pick queue, order lookup, and status updates",
+    description: "Order lookup, picking, substitutions, packing, and store cancellations",
     allowedRoles: STAFF_PORTAL_ROLES,
-    implemented: false,
+    implemented: true,
   },
   {
     id: "catalogue",
@@ -104,9 +104,9 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     id: "fulfilment",
     label: "Fulfilment",
     href: "/admin/fulfilment",
-    description: "Delivery and collection slot templates and dispatch operations",
+    description: "Delivery manifests, Click & Collect staging desk, and slot capacity",
     allowedRoles: STAFF_PORTAL_ROLES,
-    implemented: false,
+    implemented: true,
   },
   {
     id: "promotions",

@@ -86,6 +86,7 @@ class _MemoryOrdersRepo(_MemoryCheckoutRepo):
         status: str | None = None,
         slot_id: UUID | None = None,
         fulfilment_type: str | None = None,
+        q: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[OrderModel], int]:
@@ -98,6 +99,9 @@ class _MemoryOrdersRepo(_MemoryCheckoutRepo):
             rows = [o for o in rows if o.slot_id == slot_id]
         if fulfilment_type is not None:
             rows = [o for o in rows if o.fulfilment_type == fulfilment_type]
+        if q:
+            needle = q.strip().lower()
+            rows = [o for o in rows if needle in o.order_number.lower()]
         rows.sort(key=lambda o: (o.created_at, o.id), reverse=True)
         return rows[offset : offset + limit], len(rows)
 
