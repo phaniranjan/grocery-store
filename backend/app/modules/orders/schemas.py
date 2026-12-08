@@ -191,6 +191,8 @@ class OrderSummaryResponse(BaseModel):
     status: OrderStatus
     subtotal_incl_vat: Decimal
     discount_amount: Decimal
+    loyalty_points_redeemed: int = 0
+    loyalty_discount_amount: Decimal = Decimal("0.00")
     delivery_fee_incl_vat: Decimal
     delivery_fee_vat: Decimal
     deposit_total: Decimal

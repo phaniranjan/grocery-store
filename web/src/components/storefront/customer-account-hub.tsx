@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AddressForm } from "@/components/storefront/address-form";
+import { CustomerLoyaltyWallet } from "@/components/storefront/customer-loyalty-wallet";
 import type { StorefrontCartContextValue } from "@/components/storefront/cart-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -544,6 +545,8 @@ export function CustomerAccountHub({
           </Card>
         </div>
       </div>
+
+      <CustomerLoyaltyWallet />
     </div>
   );
 }

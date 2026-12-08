@@ -16,6 +16,7 @@ import type {
   CheckoutPreviewResponse,
   FulfilmentType,
 } from "@/lib/checkout/types";
+import type { LoyaltyAccountSummaryResponse } from "@/lib/loyalty/types";
 
 export interface CheckoutSummarySidebarProps {
   cart: CartResponse;
@@ -31,6 +32,10 @@ export interface CheckoutSummarySidebarProps {
   onApplyPromo: (code: string) => Promise<CartActionResult>;
   onRemovePromo: () => Promise<CartActionResult>;
   onConfirmOrder: () => void;
+  loyaltyAccount?: LoyaltyAccountSummaryResponse | null;
+  loyaltyPointsToRedeem?: number;
+  onApplyLoyaltyPoints?: (points: number) => void;
+  onClearLoyaltyPoints?: () => void;
 }
 
 export function CheckoutSummarySidebar({
@@ -47,12 +52,20 @@ export function CheckoutSummarySidebar({
   onApplyPromo,
   onRemovePromo,
   onConfirmOrder,
+  loyaltyAccount = null,
+  loyaltyPointsToRedeem = 0,
+  onApplyLoyaltyPoints,
+  onClearLoyaltyPoints,
 }: CheckoutSummarySidebarProps) {
   const [promoInput, setPromoInput] = useState("");
   const [promoError, setPromoError] = useState<string | null>(null);
+  const [pointsInput, setPointsInput] = useState(
+    loyaltyPointsToRedeem > 0 ? String(loyaltyPointsToRedeem) : "",
+  );
 
   const subtotal = preview?.subtotal_incl_vat ?? cart.subtotal_incl_vat;
   const discount = preview?.discount_amount ?? cart.discount_amount;
+  const loyaltyDiscount = preview?.loyalty_discount_amount ?? "0.00";
   const depositTotal = preview?.deposit_total ?? cart.deposit_total;
   const vatTotal = preview?.vat_total ?? cart.vat_total;
   const vatBuckets = preview?.vat_buckets ?? cart.vat_buckets;
@@ -60,6 +73,11 @@ export function CheckoutSummarySidebar({
   const appliedPromo = preview?.promo_code ?? cart.promo_code;
   const deliveryFee = preview?.delivery_fee_incl_vat;
   const deliveryFeeVat = preview?.delivery_fee_vat;
+  const availableLoyaltyPoints =
+    preview?.loyalty_available_points ?? loyaltyAccount?.redeemable_points ?? 0;
+  const maxRedeemablePoints = preview?.loyalty_max_redeemable_points ?? 0;
+  const loyaltyEnabled =
+    preview?.loyalty_program_enabled ?? loyaltyAccount?.config.is_enabled ?? false;
 
   async function handlePromoSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -98,6 +116,13 @@ export function CheckoutSummarySidebar({
             <div className="flex items-center justify-between text-brand-700">
               <dt>Promo discount{appliedPromo ? ` (${appliedPromo})` : ""}</dt>
               <dd className="font-semibold">-{formatEur(discount)}</dd>
+            </div>
+          ) : null}
+
+          {hasPositiveDecimal(loyaltyDiscount) ? (
+            <div className="flex items-center justify-between text-brand-700">
+              <dt>Loyalty points discount ({preview?.loyalty_points_to_redeem ?? loyaltyPointsToRedeem} pts)</dt>
+              <dd className="font-semibold">-{formatEur(loyaltyDiscount)}</dd>
             </div>
           ) : null}
 
@@ -143,6 +168,13 @@ export function CheckoutSummarySidebar({
             <dt>{preview ? "Total due" : "Estimated total"}</dt>
             <dd>{formatEur(totalAmount)}</dd>
           </div>
+
+          {preview && loyaltyEnabled && preview.estimated_points_earned > 0 ? (
+            <div className="flex items-center justify-between text-xs font-medium text-brand-800">
+              <dt>Estimated points earned (on delivery/collection)</dt>
+              <dd className="font-bold">+{preview.estimated_points_earned} pts</dd>
+            </div>
+          ) : null}
         </dl>
 
         <div className="space-y-2 border-t border-stone-100 pt-3">
@@ -205,6 +237,82 @@ export function CheckoutSummarySidebar({
             </p>
           ) : null}
         </div>
+
+        {onApplyLoyaltyPoints && (loyaltyEnabled || availableLoyaltyPoints > 0 || loyaltyPointsToRedeem > 0) ? (
+          <div className="space-y-2 border-t border-stone-100 pt-3">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor="checkout-loyalty-points" className="font-semibold text-stone-700">
+                Redeem loyalty points
+              </label>
+              <span className="text-stone-500">Available: {availableLoyaltyPoints} pts</span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                id="checkout-loyalty-points"
+                type="number"
+                min={0}
+                value={pointsInput}
+                disabled={isMutatingCart || isSubmittingConfirm}
+                placeholder={maxRedeemablePoints > 0 ? `Up to ${maxRedeemablePoints}` : "Points"}
+                onChange={(event) => setPointsInput(event.target.value)}
+                className="h-10 min-w-0 flex-1 rounded-lg border border-stone-300 bg-white px-3 text-sm text-stone-900 placeholder:text-stone-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={
+                  isMutatingCart ||
+                  isSubmittingConfirm ||
+                  !pointsInput.trim() ||
+                  Number.parseInt(pointsInput, 10) <= 0
+                }
+                onClick={() => {
+                  const parsed = Number.parseInt(pointsInput, 10);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    onApplyLoyaltyPoints(parsed);
+                  }
+                }}
+                className="min-h-10 shrink-0 px-3.5 text-xs"
+              >
+                Apply Points
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              {maxRedeemablePoints > 0 ? (
+                <button
+                  type="button"
+                  disabled={isMutatingCart || isSubmittingConfirm}
+                  onClick={() => {
+                    setPointsInput(String(maxRedeemablePoints));
+                    onApplyLoyaltyPoints(maxRedeemablePoints);
+                  }}
+                  className="font-semibold text-brand-700 underline hover:text-brand-900"
+                >
+                  Use max ({maxRedeemablePoints} pts)
+                </button>
+              ) : (
+                <span className="text-[11px] text-stone-500">
+                  {loyaltyAccount?.config.min_redeem_points
+                    ? `Min ${loyaltyAccount.config.min_redeem_points} pts required`
+                    : ""}
+                </span>
+              )}
+              {loyaltyPointsToRedeem > 0 && onClearLoyaltyPoints ? (
+                <button
+                  type="button"
+                  disabled={isMutatingCart || isSubmittingConfirm}
+                  onClick={() => {
+                    setPointsInput("");
+                    onClearLoyaltyPoints();
+                  }}
+                  className="font-semibold text-stone-700 underline hover:text-stone-900"
+                >
+                  Clear points
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         {previewLoading ? (
           <p className="text-xs font-medium text-stone-500">Calculating authoritative totals...</p>

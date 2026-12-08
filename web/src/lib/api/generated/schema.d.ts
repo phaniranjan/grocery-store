@@ -227,6 +227,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/loyalty/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect store-wide configurable loyalty earn and redeem settings */
+        get: operations["get_admin_loyalty_config_api_v1_admin_loyalty_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update store-wide loyalty earn and redemption rules */
+        patch: operations["update_admin_loyalty_config_api_v1_admin_loyalty_config_patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/loyalty/customers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search and list customer loyalty wallets and point balances */
+        get: operations["list_admin_loyalty_customers_api_v1_admin_loyalty_customers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/loyalty/customers/{customer_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect a customer's loyalty balance and ledger history */
+        get: operations["get_admin_loyalty_customer_detail_api_v1_admin_loyalty_customers__customer_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/loyalty/customers/{customer_id}/adjustments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply an audited manual credit or debit to a customer's loyalty wallet */
+        post: operations["create_admin_loyalty_adjustment_api_v1_admin_loyalty_customers__customer_id__adjustments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/orders": {
         parameters: {
             query?: never;
@@ -1384,6 +1453,40 @@ export interface paths {
         patch: operations["update_my_address_api_v1_customers_me_addresses__address_id__patch"];
         trace?: never;
     };
+    "/api/v1/loyalty/account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get authenticated customer's loyalty balance, redeemable value, and active rules */
+        get: operations["get_loyalty_account_api_v1_loyalty_account_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loyalty/transactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List authenticated customer's immutable loyalty ledger transactions */
+        get: operations["list_loyalty_transactions_api_v1_loyalty_transactions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media/{storage_key}": {
         parameters: {
             query?: never;
@@ -1815,6 +1918,72 @@ export interface components {
             items: components["schemas"]["ActivePromotionSummaryResponse"][];
             /** Total */
             total: number;
+        };
+        /**
+         * AdminLoyaltyAdjustmentRequest
+         * @description Manager-only manual credit or debit to a customer's loyalty balance.
+         */
+        AdminLoyaltyAdjustmentRequest: {
+            /** Points Delta */
+            points_delta: number;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * AdminLoyaltyCustomerDetailResponse
+         * @description Customer loyalty profile, current balance, and recent transaction history.
+         */
+        AdminLoyaltyCustomerDetailResponse: {
+            customer: components["schemas"]["AdminLoyaltyCustomerSummaryResponse"];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total Transactions */
+            total_transactions: number;
+            /** Transactions */
+            transactions: components["schemas"]["LoyaltyTransactionResponse"][];
+        };
+        /**
+         * AdminLoyaltyCustomerListResponse
+         * @description Paginated search results of customer loyalty wallets.
+         */
+        AdminLoyaltyCustomerListResponse: {
+            /** Items */
+            items: components["schemas"]["AdminLoyaltyCustomerSummaryResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminLoyaltyCustomerSummaryResponse
+         * @description Customer wallet summary displayed in admin loyalty management.
+         */
+        AdminLoyaltyCustomerSummaryResponse: {
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Email */
+            email: string;
+            /** First Name */
+            first_name: string;
+            /** Last Name */
+            last_name: string;
+            /** Lifetime Points Earned */
+            lifetime_points_earned: number;
+            /** Lifetime Points Redeemed */
+            lifetime_points_redeemed: number;
+            /** Points Balance */
+            points_balance: number;
+            /** Redeemable Points */
+            redeemable_points: number;
+            /** Updated At */
+            updated_at?: string | null;
         };
         /**
          * AdminManualRefundRequest
@@ -2496,6 +2665,11 @@ export interface components {
             /** Customer Notes */
             customer_notes?: string | null;
             fulfilment_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Loyalty Points To Redeem
+             * @default 0
+             */
+            loyalty_points_to_redeem: number;
             /** Promo Code */
             promo_code?: string | null;
             /**
@@ -2526,7 +2700,22 @@ export interface components {
             deposit_total: string;
             /** Discount Amount */
             discount_amount: string;
+            /**
+             * Estimated Points Earned
+             * @default 0
+             */
+            estimated_points_earned: number;
             fulfilment_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Loyalty Discount Amount
+             * @default 0.00
+             */
+            loyalty_discount_amount: string;
+            /**
+             * Loyalty Points Redeemed
+             * @default 0
+             */
+            loyalty_points_redeemed: number;
             /** Normalized Eircode */
             normalized_eircode?: string | null;
             /**
@@ -2628,6 +2817,11 @@ export interface components {
             /** Customer Notes */
             customer_notes?: string | null;
             fulfilment_type: components["schemas"]["FulfilmentType"];
+            /**
+             * Loyalty Points To Redeem
+             * @default 0
+             */
+            loyalty_points_to_redeem: number;
             /** Promo Code */
             promo_code?: string | null;
             /**
@@ -2651,11 +2845,41 @@ export interface components {
             deposit_total: string;
             /** Discount Amount */
             discount_amount: string;
+            /**
+             * Estimated Points Earned
+             * @default 0
+             */
+            estimated_points_earned: number;
             /** Free Delivery Applied */
             free_delivery_applied: boolean;
             fulfilment_type: components["schemas"]["FulfilmentType"];
             /** Items */
             items: components["schemas"]["CheckoutLinePreviewResponse"][];
+            /**
+             * Loyalty Available Points
+             * @default 0
+             */
+            loyalty_available_points: number;
+            /**
+             * Loyalty Discount Amount
+             * @default 0.00
+             */
+            loyalty_discount_amount: string;
+            /**
+             * Loyalty Max Redeemable Points
+             * @default 0
+             */
+            loyalty_max_redeemable_points: number;
+            /**
+             * Loyalty Points To Redeem
+             * @default 0
+             */
+            loyalty_points_to_redeem: number;
+            /**
+             * Loyalty Program Enabled
+             * @default true
+             */
+            loyalty_program_enabled: boolean;
             /** Meets Min Order */
             meets_min_order: boolean;
             /** Min Order Eur */
@@ -3685,6 +3909,118 @@ export interface components {
             total_low_stock: number;
         };
         /**
+         * LoyaltyAccountSummaryResponse
+         * @description Authenticated customer's loyalty balance, redeemable estimate, and store rules.
+         */
+        LoyaltyAccountSummaryResponse: {
+            config: components["schemas"]["LoyaltyConfigResponse"];
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Estimated Redeemable Eur */
+            estimated_redeemable_eur: string;
+            /** Lifetime Points Earned */
+            lifetime_points_earned: number;
+            /** Lifetime Points Redeemed */
+            lifetime_points_redeemed: number;
+            /** Points Balance */
+            points_balance: number;
+            /** Redeemable Points */
+            redeemable_points: number;
+        };
+        /**
+         * LoyaltyConfigResponse
+         * @description Store-wide configurable loyalty earn and redemption parameters.
+         */
+        LoyaltyConfigResponse: {
+            /** Earn Points Per Eur */
+            earn_points_per_eur: string;
+            /** Is Enabled */
+            is_enabled: boolean;
+            /** Max Redeem Pct Of Merchandise */
+            max_redeem_pct_of_merchandise: number;
+            /** Min Redeem Points */
+            min_redeem_points: number;
+            /** Redeem Points Per Eur */
+            redeem_points_per_eur: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Updated By User Id */
+            updated_by_user_id?: string | null;
+        };
+        /**
+         * LoyaltyConfigUpdateRequest
+         * @description Store Manager / Admin request to update loyalty rules.
+         */
+        LoyaltyConfigUpdateRequest: {
+            /** Earn Points Per Eur */
+            earn_points_per_eur?: number | string | null;
+            /** Is Enabled */
+            is_enabled?: boolean | null;
+            /** Max Redeem Pct Of Merchandise */
+            max_redeem_pct_of_merchandise?: number | null;
+            /** Min Redeem Points */
+            min_redeem_points?: number | null;
+            /** Redeem Points Per Eur */
+            redeem_points_per_eur?: number | null;
+        };
+        /**
+         * LoyaltyTransactionListResponse
+         * @description Paginated listing of loyalty transactions.
+         */
+        LoyaltyTransactionListResponse: {
+            /** Items */
+            items: components["schemas"]["LoyaltyTransactionResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * LoyaltyTransactionResponse
+         * @description Immutable loyalty ledger entry representation.
+         */
+        LoyaltyTransactionResponse: {
+            /** Actor User Id */
+            actor_user_id?: string | null;
+            /** Balance After */
+            balance_after: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Order Id */
+            order_id?: string | null;
+            /** Points Delta */
+            points_delta: number;
+            /** Qualifying Amount Eur */
+            qualifying_amount_eur?: string | null;
+            /** Reason */
+            reason: string;
+            /** Refund Id */
+            refund_id?: string | null;
+            transaction_type: components["schemas"]["LoyaltyTransactionType"];
+        };
+        /**
+         * LoyaltyTransactionType
+         * @description Immutable ledger entry types recorded on loyalty_transactions.
+         * @enum {string}
+         */
+        LoyaltyTransactionType: "EARN" | "REDEEM" | "REDEEM_RESTORE" | "EARN_REVERSAL" | "ADMIN_ADJUSTMENT";
+        /**
          * OrderDetailResponse
          * @description Full order aggregate detail including line items, fulfilment, history, and payment.
          */
@@ -3721,6 +4057,16 @@ export interface components {
             item_count: number;
             /** Items */
             items: components["schemas"]["OrderItemResponse"][];
+            /**
+             * Loyalty Discount Amount
+             * @default 0.00
+             */
+            loyalty_discount_amount: string;
+            /**
+             * Loyalty Points Redeemed
+             * @default 0
+             */
+            loyalty_points_redeemed: number;
             /** Order Number */
             order_number: string;
             payment?: components["schemas"]["OrderPaymentSummaryResponse"] | null;
@@ -4046,6 +4392,16 @@ export interface components {
             id: string;
             /** Item Count */
             item_count: number;
+            /**
+             * Loyalty Discount Amount
+             * @default 0.00
+             */
+            loyalty_discount_amount: string;
+            /**
+             * Loyalty Points Redeemed
+             * @default 0
+             */
+            loyalty_points_redeemed: number;
             /** Order Number */
             order_number: string;
             slot: components["schemas"]["OrderSlotSummaryResponse"] | null;
@@ -6468,6 +6824,163 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InventoryMovementListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_loyalty_config_api_v1_admin_loyalty_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoyaltyConfigResponse"];
+                };
+            };
+        };
+    };
+    update_admin_loyalty_config_api_v1_admin_loyalty_config_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoyaltyConfigUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoyaltyConfigResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_loyalty_customers_api_v1_admin_loyalty_customers_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminLoyaltyCustomerListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_loyalty_customer_detail_api_v1_admin_loyalty_customers__customer_id__get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                customer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminLoyaltyCustomerDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_admin_loyalty_adjustment_api_v1_admin_loyalty_customers__customer_id__adjustments_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                customer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminLoyaltyAdjustmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoyaltyTransactionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -9205,6 +9718,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CustomerAddressResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_loyalty_account_api_v1_loyalty_account_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoyaltyAccountSummaryResponse"];
+                };
+            };
+        };
+    };
+    list_loyalty_transactions_api_v1_loyalty_transactions_get: {
+        parameters: {
+            query?: {
+                transaction_type?: components["schemas"]["LoyaltyTransactionType"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoyaltyTransactionListResponse"];
                 };
             };
             /** @description Validation Error */

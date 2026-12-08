@@ -117,6 +117,14 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     implemented: true,
   },
   {
+    id: "loyalty",
+    label: "Loyalty",
+    href: "/admin/loyalty",
+    description: "Customer loyalty points rules, balances, and audited adjustments",
+    allowedRoles: MANAGER_ROLES,
+    implemented: true,
+  },
+  {
     id: "refunds",
     label: "Refunds",
     href: "/admin/refunds",

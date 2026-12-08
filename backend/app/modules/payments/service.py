@@ -7,6 +7,8 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.exceptions import (
     ConflictError,
     ExternalServiceUnavailableError,
@@ -1785,6 +1787,17 @@ class PaymentLifecycleService:
             entry.locked_by = None
             entry.lease_expires_at = None
 
+            tx_session = getattr(repo, "_session", None)
+            if isinstance(tx_session, AsyncSession):
+                from app.modules.loyalty.service import reverse_earned_points_on_refund_in_tx
+
+                await reverse_earned_points_on_refund_in_tx(
+                    tx_session,
+                    order=order,
+                    refund=entry,
+                    now=now,
+                )
+
             synced_req_id = await repo.sync_refund_request_on_refund_succeeded(
                 refund_id=entry.id,
                 now=now,
@@ -2123,6 +2136,20 @@ class PaymentLifecycleService:
 
                 if payment is not None:
                     recompute_payment_refund_totals(payment, refunds, now=now)
+
+                if order is not None:
+                    tx_session = getattr(repo, "_session", None)
+                    if isinstance(tx_session, AsyncSession):
+                        from app.modules.loyalty.service import (
+                            reverse_earned_points_on_refund_in_tx,
+                        )
+
+                        await reverse_earned_points_on_refund_in_tx(
+                            tx_session,
+                            order=order,
+                            refund=target_refund,
+                            now=now,
+                        )
 
                 synced_req_id = await repo.sync_refund_request_on_refund_succeeded(
                     refund_id=target_refund.id,

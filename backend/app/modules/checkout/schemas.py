@@ -18,6 +18,7 @@ class _BaseCheckoutRequest(BaseModel):
     slot_id: UUID
     address_id: UUID | None = None
     promo_code: str | None = Field(default=None, max_length=40)
+    loyalty_points_to_redeem: int = Field(default=0, ge=0, le=1000000)
     customer_notes: str | None = Field(default=None, max_length=500)
 
     @field_validator("promo_code")
@@ -103,6 +104,12 @@ class CheckoutPreviewResponse(BaseModel):
     vat_buckets: list[CheckoutVatBucketResponse]
     subtotal_incl_vat: Decimal
     discount_amount: Decimal
+    loyalty_points_to_redeem: int = 0
+    loyalty_discount_amount: Decimal = Decimal("0.00")
+    loyalty_available_points: int = 0
+    loyalty_max_redeemable_points: int = 0
+    estimated_points_earned: int = 0
+    loyalty_program_enabled: bool = True
     delivery_fee_incl_vat: Decimal
     delivery_fee_vat: Decimal
     deposit_total: Decimal
@@ -128,6 +135,9 @@ class CheckoutConfirmResponse(BaseModel):
     promo_code: str | None = None
     subtotal_incl_vat: Decimal
     discount_amount: Decimal
+    loyalty_points_redeemed: int = 0
+    loyalty_discount_amount: Decimal = Decimal("0.00")
+    estimated_points_earned: int = 0
     delivery_fee_incl_vat: Decimal
     delivery_fee_vat: Decimal
     deposit_total: Decimal

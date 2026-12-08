@@ -110,6 +110,25 @@ function parseCheckoutPayload(
     customerNotes = record.customer_notes.trim() || null;
   }
 
+  let loyaltyPointsToRedeem = 0;
+  if (record.loyalty_points_to_redeem !== undefined && record.loyalty_points_to_redeem !== null) {
+    if (
+      typeof record.loyalty_points_to_redeem !== "number" ||
+      !Number.isInteger(record.loyalty_points_to_redeem) ||
+      record.loyalty_points_to_redeem < 0
+    ) {
+      return {
+        ok: false,
+        response: jsonBffError(
+          422,
+          "INVALID_LOYALTY_POINTS",
+          "loyalty_points_to_redeem must be a non-negative integer.",
+        ),
+      };
+    }
+    loyaltyPointsToRedeem = record.loyalty_points_to_redeem;
+  }
+
   return {
     ok: true,
     payload: {
@@ -117,6 +136,7 @@ function parseCheckoutPayload(
       slot_id: slotId,
       ...(addressId !== null ? { address_id: addressId } : {}),
       ...(promoCode !== null ? { promo_code: promoCode } : {}),
+      loyalty_points_to_redeem: loyaltyPointsToRedeem,
       ...(customerNotes !== null ? { customer_notes: customerNotes } : {}),
     },
   };

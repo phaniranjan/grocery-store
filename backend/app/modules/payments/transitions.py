@@ -4,6 +4,8 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.exceptions import ConflictError, ValidationDomainError
 from app.core.money import ZERO_EUR, quantize_eur, to_stripe_cents
 from app.modules.audit.models import AuditLogModel
@@ -121,6 +123,11 @@ async def build_confirm_response_for_order(
         promo_code=promo_code,
         subtotal_incl_vat=order.subtotal_incl_vat,
         discount_amount=order.discount_amount,
+        loyalty_points_redeemed=(order.loyalty_points_redeemed or 0),
+        loyalty_discount_amount=(
+            order.loyalty_discount_amount if order.loyalty_discount_amount is not None else ZERO_EUR
+        ),
+        estimated_points_earned=0,
         delivery_fee_incl_vat=order.delivery_fee_incl_vat,
         delivery_fee_vat=order.delivery_fee_vat,
         deposit_total=order.deposit_total,
@@ -208,6 +215,22 @@ async def release_pending_order_holds(
             await repo.delete_promotion_redemption(redemption)
             if promo is not None and promo.current_uses > 0:
                 promo.current_uses -= 1
+
+    if (order.loyalty_points_redeemed or 0) > 0:
+        session = getattr(repo, "_session", None)
+        if isinstance(session, AsyncSession):
+            from app.modules.loyalty.service import restore_redeemed_points_on_cancel_in_tx
+
+            await restore_redeemed_points_on_cancel_in_tx(
+                session,
+                order=order,
+                reason=(
+                    f"Restored {order.loyalty_points_redeemed} redeemed points on "
+                    f"order {order.order_number} cancellation"
+                ),
+                actor_user_id=actor_user_id,
+                now=now,
+            )
 
     if target_payment_status is not None:
         payment = await repo.get_payment_by_order_id(order.id, for_update=True)
