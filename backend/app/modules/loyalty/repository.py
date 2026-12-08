@@ -16,7 +16,7 @@ from app.modules.loyalty.models import (
     LoyaltyTransactionModel,
     LoyaltyTransactionType,
 )
-from app.modules.orders.models import OrderItemModel
+from app.modules.orders.models import OrderItemModel, OrderModel
 from app.modules.payments.models import PaymentModel, RefundModel, RefundStatus
 from app.modules.returns_refunds.models import RefundRequestItemModel, RefundRequestModel
 
@@ -56,12 +56,14 @@ class LoyaltyRepository(Protocol):
         for_update: bool = False,
     ) -> LoyaltyTransactionModel | None: ...
 
+    async def get_order_for_update(self, order_id: UUID) -> OrderModel | None: ...
+
     async def get_earn_reversal_by_refund_id(
         self, refund_id: UUID, *, for_update: bool = False
     ) -> LoyaltyTransactionModel | None: ...
 
     async def list_earn_reversals_for_order(
-        self, order_id: UUID
+        self, order_id: UUID, *, for_update: bool = False
     ) -> list[LoyaltyTransactionModel]: ...
 
     async def get_admin_adjustment_by_idempotency(
@@ -85,9 +87,13 @@ class LoyaltyRepository(Protocol):
         offset: int = 0,
     ) -> tuple[list[tuple[CustomerProfileModel, UserModel, LoyaltyAccountModel | None]], int]: ...
 
-    async def get_payment_for_order(self, order_id: UUID) -> PaymentModel | None: ...
+    async def get_payment_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> PaymentModel | None: ...
 
-    async def list_succeeded_refunds_for_order(self, order_id: UUID) -> list[RefundModel]: ...
+    async def list_succeeded_refunds_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[RefundModel]: ...
 
     async def list_refund_requests_by_refund_ids(
         self, refund_ids: list[UUID]
@@ -166,7 +172,7 @@ class SqlAlchemyLoyaltyRepository:
     ) -> LoyaltyAccountModel | None:
         stmt = select(LoyaltyAccountModel).where(LoyaltyAccountModel.customer_id == customer_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def ensure_account(
@@ -214,6 +220,15 @@ class SqlAlchemyLoyaltyRepository:
         self._session.add(txn)
         return txn
 
+    async def get_order_for_update(self, order_id: UUID) -> OrderModel | None:
+        stmt = (
+            select(OrderModel)
+            .where(OrderModel.id == order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return (await self._session.scalars(stmt)).first()
+
     async def get_order_transaction_by_type(
         self,
         order_id: UUID,
@@ -226,7 +241,7 @@ class SqlAlchemyLoyaltyRepository:
             LoyaltyTransactionModel.transaction_type == transaction_type.value,
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
     async def get_earn_reversal_by_refund_id(
@@ -237,14 +252,23 @@ class SqlAlchemyLoyaltyRepository:
             LoyaltyTransactionModel.transaction_type == LoyaltyTransactionType.EARN_REVERSAL.value,
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
-    async def list_earn_reversals_for_order(self, order_id: UUID) -> list[LoyaltyTransactionModel]:
-        stmt = select(LoyaltyTransactionModel).where(
-            LoyaltyTransactionModel.order_id == order_id,
-            LoyaltyTransactionModel.transaction_type == LoyaltyTransactionType.EARN_REVERSAL.value,
+    async def list_earn_reversals_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[LoyaltyTransactionModel]:
+        stmt = (
+            select(LoyaltyTransactionModel)
+            .where(
+                LoyaltyTransactionModel.order_id == order_id,
+                LoyaltyTransactionModel.transaction_type
+                == LoyaltyTransactionType.EARN_REVERSAL.value,
+            )
+            .order_by(LoyaltyTransactionModel.created_at.asc(), LoyaltyTransactionModel.id.asc())
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return list((await self._session.scalars(stmt)).all())
 
     async def get_admin_adjustment_by_idempotency(
@@ -336,11 +360,17 @@ class SqlAlchemyLoyaltyRepository:
         ).all()
         return [(row[0], row[1], row[2]) for row in rows], total
 
-    async def get_payment_for_order(self, order_id: UUID) -> PaymentModel | None:
+    async def get_payment_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> PaymentModel | None:
         stmt = select(PaymentModel).where(PaymentModel.order_id == order_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return (await self._session.scalars(stmt)).first()
 
-    async def list_succeeded_refunds_for_order(self, order_id: UUID) -> list[RefundModel]:
+    async def list_succeeded_refunds_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[RefundModel]:
         stmt = (
             select(RefundModel)
             .where(
@@ -349,6 +379,8 @@ class SqlAlchemyLoyaltyRepository:
             )
             .order_by(RefundModel.created_at.asc(), RefundModel.id.asc())
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return list((await self._session.scalars(stmt)).all())
 
     async def list_refund_requests_by_refund_ids(

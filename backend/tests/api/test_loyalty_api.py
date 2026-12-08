@@ -19,7 +19,7 @@ from app.modules.loyalty.models import (
     LoyaltyTransactionType,
 )
 from app.modules.loyalty.service import LoyaltyService
-from app.modules.orders.models import OrderItemModel
+from app.modules.orders.models import OrderItemModel, OrderModel
 from app.modules.payments.models import PaymentModel, RefundModel
 from app.modules.returns_refunds.models import RefundRequestItemModel
 from fastapi import FastAPI
@@ -134,6 +134,10 @@ class _MemoryLoyaltyRepo:
                 return txn
         return None
 
+    async def get_order_for_update(self, order_id: UUID) -> OrderModel | None:
+        _ = order_id
+        return None
+
     async def get_earn_reversal_by_refund_id(
         self, refund_id: UUID, *, for_update: bool = False
     ) -> LoyaltyTransactionModel | None:
@@ -146,7 +150,10 @@ class _MemoryLoyaltyRepo:
                 return txn
         return None
 
-    async def list_earn_reversals_for_order(self, order_id: UUID) -> list[LoyaltyTransactionModel]:
+    async def list_earn_reversals_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[LoyaltyTransactionModel]:
+        _ = for_update
         return [
             txn
             for txn in self._state.transactions
@@ -207,12 +214,16 @@ class _MemoryLoyaltyRepo:
             results.append((profile, user, self._state.accounts_by_customer.get(profile.id)))
         return results[offset : offset + limit], len(results)
 
-    async def get_payment_for_order(self, order_id: UUID) -> PaymentModel | None:
-        _ = order_id
+    async def get_payment_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> PaymentModel | None:
+        _ = (order_id, for_update)
         return None
 
-    async def list_succeeded_refunds_for_order(self, order_id: UUID) -> list[RefundModel]:
-        _ = order_id
+    async def list_succeeded_refunds_for_order(
+        self, order_id: UUID, *, for_update: bool = False
+    ) -> list[RefundModel]:
+        _ = (order_id, for_update)
         return []
 
     async def list_refund_requests_by_refund_ids(

@@ -336,19 +336,28 @@ async def reverse_earned_points_on_refund_in_tx(
         return None
 
     repo = SqlAlchemyLoyaltyRepository(session)
+    # Serialize full reversal calculation and ledger update at the order level, following the
+    # global lock order: orders -> payments/refunds -> loyalty_transactions -> loyalty_accounts.
+    locked_order = await repo.get_order_for_update(order.id)
+    active_order = locked_order if locked_order is not None else order
+
     existing_reversal = await repo.get_earn_reversal_by_refund_id(refund.id, for_update=True)
     if existing_reversal is not None:
         return None
 
-    earn_txn = await repo.get_order_transaction_by_type(order.id, LoyaltyTransactionType.EARN)
+    earn_txn = await repo.get_order_transaction_by_type(
+        active_order.id, LoyaltyTransactionType.EARN, for_update=True
+    )
     if earn_txn is None or earn_txn.points_delta <= 0 or earn_txn.qualifying_amount_eur is None:
         return None
 
-    payment = await repo.get_payment_for_order(order.id)
+    payment = await repo.get_payment_for_order(active_order.id, for_update=True)
     if payment is None:
         return None
 
-    succeeded_refunds = await repo.list_succeeded_refunds_for_order(order.id)
+    succeeded_refunds = await repo.list_succeeded_refunds_for_order(
+        active_order.id, for_update=True
+    )
     picking_refunds_eur = quantize_eur(
         sum(
             (r.amount for r in succeeded_refunds if r.reason == "PICKING_ADJUSTMENT"),
@@ -367,8 +376,12 @@ async def reverse_earned_points_on_refund_in_tx(
         quantize_eur(quantize_eur(payment.amount_captured) - picking_refunds_eur),
     )
 
-    prior_reversals = await repo.list_earn_reversals_for_order(order.id)
+    # Re-read cumulative prior reversals after obtaining the order serialization lock.
+    prior_reversals = await repo.list_earn_reversals_for_order(active_order.id, for_update=True)
     already_reversed_points = sum(abs(txn.points_delta) for txn in prior_reversals)
+    remaining_reversible_points = max(0, earn_txn.points_delta - already_reversed_points)
+    if remaining_reversible_points <= 0:
+        return None
 
     # Check if every non-picking succeeded refund has explicit itemized lines without deposits
     refund_req_items = await repo.list_refund_requests_by_refund_ids(
@@ -427,10 +440,11 @@ async def reverse_earned_points_on_refund_in_tx(
         cumulative_non_picking_refunds_eur=cumulative_non_picking_eur,
         cumulative_item_merchandise_refunded_eur=cumulative_item_merch_eur,
     )
+    points_to_reverse = min(points_to_reverse, remaining_reversible_points)
     if points_to_reverse <= 0:
         return None
 
-    account = await repo.ensure_account(order.customer_id, now=now, for_update=True)
+    account = await repo.ensure_account(active_order.customer_id, now=now, for_update=True)
     account.points_balance -= points_to_reverse
     account.version = (account.version or 1) + 1
     account.updated_at = now
@@ -438,16 +452,16 @@ async def reverse_earned_points_on_refund_in_tx(
     txn = LoyaltyTransactionModel(
         id=uuid4(),
         account_id=account.id,
-        customer_id=order.customer_id,
+        customer_id=active_order.customer_id,
         transaction_type=LoyaltyTransactionType.EARN_REVERSAL.value,
         points_delta=-points_to_reverse,
         balance_after=account.points_balance,
         qualifying_amount_eur=reversed_qualifying_eur,
-        order_id=order.id,
+        order_id=active_order.id,
         refund_id=refund.id,
         reason=(
             f"Reversed {points_to_reverse} points for refund {refund.amount:.2f} "
-            f"on order {order.order_number}"
+            f"on order {active_order.order_number}"
         ),
         created_at=now,
     )

@@ -3,16 +3,22 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
 from app.core.security import PasswordHasher, UserRole
 from app.main import create_app
-from app.modules.loyalty.service import reserve_checkout_loyalty_in_tx
+from app.modules.loyalty.service import (
+    reserve_checkout_loyalty_in_tx,
+    reverse_earned_points_on_refund_in_tx,
+)
+from app.modules.orders.models import OrderModel
+from app.modules.payments.models import PaymentModel, RefundModel, RefundStatus
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -549,7 +555,121 @@ async def test_loyalty_earn_redeem_concurrency_cancel_and_refund_reversal_in_pos
         assert clawback_acct["redeemable_points"] == 0
         assert clawback_acct["estimated_redeemable_eur"] == "0.00"
 
-        # 5. DB immutability trigger rejects UPDATE/DELETE on loyalty_transactions
+        # 5. Concurrent partial refund reversals on Order 2 (paid EUR 87.00, earned 85 pts)
+        # Top up balance from -5 to 100 so post-reversal balance (15) is positive and exact.
+        assert (
+            await client.post(
+                f"/api/v1/admin/loyalty/customers/{customer_id}/adjustments",
+                json={"points_delta": 105, "reason": "Top up before concurrent partial refunds"},
+                headers={**mgr_headers, "Idempotency-Key": "adj-topup-concurrent-refund"},
+            )
+        ).status_code == 201
+        assert (await client.get("/api/v1/loyalty/account", headers=cust_headers)).json()[
+            "points_balance"
+        ] == 100
+
+        ord2_uuid = UUID(ord2_id)
+        ref_a_id = uuid4()
+        ref_b_id = uuid4()
+        session_factory = app.state.session_factory
+        async with session_factory() as setup_sess, setup_sess.begin():
+            payment2 = await setup_sess.scalar(
+                select(PaymentModel).where(PaymentModel.order_id == ord2_uuid)
+            )
+            assert payment2 is not None
+            setup_now = datetime.now(UTC)
+            setup_sess.add_all(
+                [
+                    RefundModel(
+                        id=ref_a_id,
+                        payment_id=payment2.id,
+                        order_id=ord2_uuid,
+                        stripe_refund_id="re_concurrent_a",
+                        amount=Decimal("43.50"),
+                        reason="DAMAGED_GOODS",
+                        status=RefundStatus.PENDING.value,
+                        initiated_by_user_id=None,
+                        created_at=setup_now,
+                    ),
+                    RefundModel(
+                        id=ref_b_id,
+                        payment_id=payment2.id,
+                        order_id=ord2_uuid,
+                        stripe_refund_id="re_concurrent_b",
+                        amount=Decimal("43.50"),
+                        reason="CUSTOMER_RETURN",
+                        status=RefundStatus.PENDING.value,
+                        initiated_by_user_id=None,
+                        created_at=setup_now,
+                    ),
+                ]
+            )
+
+        refund_barrier = asyncio.Barrier(2)
+
+        async def _settle_and_reverse_concurrently(refund_id: UUID) -> int | None:
+            async with session_factory() as worker_sess, worker_sess.begin():
+                ord_row = await worker_sess.scalar(
+                    select(OrderModel).where(OrderModel.id == ord2_uuid)
+                )
+                ref_row = await worker_sess.scalar(
+                    select(RefundModel).where(RefundModel.id == refund_id)
+                )
+                assert ord_row is not None
+                assert ref_row is not None
+                ref_row.status = RefundStatus.SUCCEEDED.value
+                await refund_barrier.wait()
+                txn = await reverse_earned_points_on_refund_in_tx(
+                    worker_sess,
+                    order=ord_row,
+                    refund=ref_row,
+                    now=datetime.now(UTC),
+                )
+                return txn.points_delta if txn is not None else None
+
+        rev_a_delta, rev_b_delta = await asyncio.gather(
+            _settle_and_reverse_concurrently(ref_a_id),
+            _settle_and_reverse_concurrently(ref_b_id),
+        )
+        assert rev_a_delta is not None and rev_b_delta is not None
+        assert sorted([rev_a_delta, rev_b_delta]) == [-43, -42]
+
+        # Re-processing an already-reversed refund must remain strictly idempotent
+        async with session_factory() as replay_sess, replay_sess.begin():
+            ord_row = await replay_sess.scalar(select(OrderModel).where(OrderModel.id == ord2_uuid))
+            ref_row = await replay_sess.scalar(
+                select(RefundModel).where(RefundModel.id == ref_a_id)
+            )
+            assert ord_row is not None and ref_row is not None
+            replay_txn = await reverse_earned_points_on_refund_in_tx(
+                replay_sess,
+                order=ord_row,
+                refund=ref_row,
+                now=datetime.now(UTC),
+            )
+            assert replay_txn is None
+
+        async with engine.connect() as conn:
+            reversal_deltas = list(
+                (
+                    await conn.scalars(
+                        text(
+                            "SELECT points_delta FROM loyalty_transactions "
+                            "WHERE order_id = :oid AND transaction_type = 'EARN_REVERSAL' "
+                            "ORDER BY created_at ASC, id ASC"
+                        ),
+                        {"oid": ord2_uuid},
+                    )
+                ).all()
+            )
+            assert len(reversal_deltas) == 2
+            assert sorted(reversal_deltas) == [-43, -42]
+            assert sum(abs(delta) for delta in reversal_deltas) == 85
+
+        final_ord2_acct = (await client.get("/api/v1/loyalty/account", headers=cust_headers)).json()
+        assert final_ord2_acct["points_balance"] == 15
+
+        # 6. DB immutability trigger rejects UPDATE/DELETE on loyalty_transactions
         async with engine.connect() as conn:
             any_txn_id = await conn.scalar(text("SELECT id FROM loyalty_transactions LIMIT 1"))
             assert any_txn_id is not None
