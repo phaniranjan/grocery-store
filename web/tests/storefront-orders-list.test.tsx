@@ -62,6 +62,8 @@ function makeOrderSummary(overrides: Partial<OrderSummaryResponse> = {}): OrderS
     item_count: 3,
     subtotal_incl_vat: "24.00",
     discount_amount: "0.00",
+    loyalty_points_redeemed: 0,
+    loyalty_discount_amount: "0.00",
     delivery_fee_incl_vat: "4.99",
     delivery_fee_vat: "0.93",
     deposit_total: "0.30",

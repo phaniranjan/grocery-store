@@ -898,6 +898,16 @@ class StripeReconciliationService:
         if payment is not None:
             recompute_payment_refund_totals(payment, refunds, now=locked_now)
         if order is not None:
+            tx_session = getattr(repo, "_session", None)
+            if isinstance(tx_session, AsyncSession):
+                from app.modules.loyalty.service import reverse_earned_points_on_refund_in_tx
+
+                await reverse_earned_points_on_refund_in_tx(
+                    tx_session,
+                    order=order,
+                    refund=target,
+                    now=locked_now,
+                )
             await repo.add_order_status_history(
                 OrderStatusHistoryModel(
                     id=uuid4(),

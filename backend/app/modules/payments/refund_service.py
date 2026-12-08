@@ -583,6 +583,17 @@ class AdminRefundService:
                 recompute_payment_refund_totals(payment, refunds, now=now)
 
                 if order is not None:
+                    if isinstance(uow.session, AsyncSession):
+                        from app.modules.loyalty.service import (
+                            reverse_earned_points_on_refund_in_tx,
+                        )
+
+                        await reverse_earned_points_on_refund_in_tx(
+                            uow.session,
+                            order=order,
+                            refund=target_refund,
+                            now=now,
+                        )
                     await repo.add_order_status_history(
                         OrderStatusHistoryModel(
                             id=uuid4(),

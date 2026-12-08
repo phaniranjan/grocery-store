@@ -99,6 +99,8 @@ class OrderModel(Base):
         ),
         CheckConstraint("subtotal_incl_vat >= 0", name="subtotal_incl_vat"),
         CheckConstraint("discount_amount >= 0", name="discount_amount"),
+        CheckConstraint("loyalty_points_redeemed >= 0", name="loyalty_points_redeemed"),
+        CheckConstraint("loyalty_discount_amount >= 0", name="loyalty_discount_amount"),
         CheckConstraint("delivery_fee_incl_vat >= 0", name="delivery_fee_incl_vat"),
         CheckConstraint("delivery_fee_vat >= 0", name="delivery_fee_vat"),
         CheckConstraint("deposit_total >= 0", name="deposit_total"),
@@ -139,6 +141,12 @@ class OrderModel(Base):
     )
     subtotal_incl_vat: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     discount_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default=text("0.00")
+    )
+    loyalty_points_redeemed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    loyalty_discount_amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default=text("0.00")
     )
     delivery_fee_incl_vat: Mapped[Decimal] = mapped_column(

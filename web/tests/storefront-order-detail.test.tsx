@@ -59,6 +59,8 @@ function makeOrderDetail(overrides: Partial<OrderDetailResponse> = {}): OrderDet
     item_count: 2,
     subtotal_incl_vat: "18.50",
     discount_amount: "2.00",
+    loyalty_points_redeemed: 0,
+    loyalty_discount_amount: "0.00",
     delivery_fee_incl_vat: "4.99",
     delivery_fee_vat: "0.93",
     deposit_total: "0.15",

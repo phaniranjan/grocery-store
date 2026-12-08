@@ -199,3 +199,17 @@
 | `POST` | `/api/v1/admin/returns/{return_id}/reject` | `STORE_MANAGER`+ | Reject return (`REQUESTED` → `REJECTED`) without moving inventory |
 | `POST` | `/api/v1/admin/returns/{return_id}/receive` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): record physically received quantities (`AUTHORIZED` \| `REQUESTED` → `RECEIVED`) |
 | `POST` | `/api/v1/admin/returns/{return_id}/inspect` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): classify `received_qty` into `restockable_qty`, `damaged_qty`, `disposed_qty`; only `restockable_qty` appends `RETURN_RESTOCK` inventory movement |
+
+### 3.13 Customer Loyalty & Rewards (`loyalty`) — Increment 3G.9
+
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/loyalty/account` | `CUSTOMER` | Get customer's loyalty balance, redeemable balance/EUR estimate, lifetime totals, and active store loyalty rules |
+| `GET` | `/api/v1/loyalty/transactions` | `CUSTOMER` | Paginated immutable ledger of the authenticated customer's loyalty transactions (`limit`, `offset`, `transaction_type`) |
+| `POST` | `/api/v1/checkout/preview` | `CUSTOMER` | Includes optional `loyalty_points_to_redeem`, validating balance/rules and returning `loyalty_discount_amount`, `estimated_points_earned`, and separate discount totals |
+| `POST` | `/api/v1/checkout/confirm` | `CUSTOMER` | Locks `loyalty_accounts FOR UPDATE` in `Tx1`, records `REDEEM` debit, and persists separate `loyalty_points_redeemed` / `loyalty_discount_amount` on the order |
+| `GET` | `/api/v1/admin/loyalty/config` | `STORE_MANAGER`+ | Inspect configurable earn rate, redeem rate, minimum redemption threshold, and max merchandise percentage |
+| `PATCH` | `/api/v1/admin/loyalty/config` | `STORE_MANAGER`+ | Update loyalty program rules and record an `AuditLog` entry |
+| `GET` | `/api/v1/admin/loyalty/customers` | `STORE_MANAGER`+ | Search/list customer loyalty accounts and balances (`q`, `limit`, `offset`) |
+| `GET` | `/api/v1/admin/loyalty/customers/{customer_id}` | `STORE_MANAGER`+ | Inspect a customer's loyalty balance and paginated transaction history |
+| `POST` | `/api/v1/admin/loyalty/customers/{customer_id}/adjustments` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): issue audited manual point credit or debit with mandatory reason (`ADMIN_ADJUSTMENT`) |

@@ -26,6 +26,7 @@ import type {
 } from "@/lib/checkout/types";
 import { cn } from "@/lib/cn";
 import type { CreateCustomerAddressRequest, CustomerAddressResponse } from "@/lib/customers/types";
+import type { LoyaltyAccountSummaryResponse } from "@/lib/loyalty/types";
 import type { OrderDetailResponse, OrderPaymentSessionResponse } from "@/lib/orders/types";
 import type { FulfilmentQuoteResponse, PublicSlotListResponse, SlotResponse } from "@/lib/slots/types";
 
@@ -82,6 +83,8 @@ export function CheckoutWorkspace() {
   const [customerNotes, setCustomerNotes] = useState("");
   const customerNotesRef = useRef(customerNotes);
   customerNotesRef.current = customerNotes;
+  const [loyaltyAccount, setLoyaltyAccount] = useState<LoyaltyAccountSummaryResponse | null>(null);
+  const [loyaltyPointsToRedeem, setLoyaltyPointsToRedeem] = useState(0);
   const [preview, setPreview] = useState<CheckoutPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -111,14 +114,19 @@ export function CheckoutWorkspace() {
     setAddressError(null);
     setConfigError(null);
     try {
-      const [configResp, addrResp] = await Promise.all([
+      const [configResp, addrResp, loyaltyResp] = await Promise.all([
         fetch("/api/checkout/config", { method: "GET", cache: "no-store" }),
         fetch("/api/customer/addresses", { method: "GET", cache: "no-store" }),
+        fetch("/api/loyalty/account", { method: "GET", cache: "no-store" }).catch(() => null),
       ]);
 
-      if (addrResp.status === 401 || configResp.status === 401) {
+      if (addrResp.status === 401 || configResp.status === 401 || loyaltyResp?.status === 401) {
         void cartCtx?.markSessionExpired();
         return;
+      }
+
+      if (loyaltyResp && loyaltyResp.ok) {
+        setLoyaltyAccount((await loyaltyResp.json()) as LoyaltyAccountSummaryResponse);
       }
 
       if (configResp.ok) {
@@ -363,6 +371,7 @@ export function CheckoutWorkspace() {
           slot_id: selectedSlotId,
           ...(fulfilmentType === "DELIVERY" ? { address_id: selectedAddressId } : {}),
           ...(cart.promo_code ? { promo_code: cart.promo_code } : {}),
+          ...(loyaltyPointsToRedeem > 0 ? { loyalty_points_to_redeem: loyaltyPointsToRedeem } : {}),
           ...(customerNotesRef.current.trim()
             ? { customer_notes: customerNotesRef.current.trim() }
             : {}),
@@ -410,6 +419,7 @@ export function CheckoutWorkspace() {
     cart,
     fulfilmentType,
     loadSlotsAndQuote,
+    loyaltyPointsToRedeem,
     selectedAddressId,
     selectedSlotId,
   ]);
@@ -484,6 +494,7 @@ export function CheckoutWorkspace() {
       slotId: selectedSlotId,
       addressId: selectedAddressId || null,
       promoCode: cart.promo_code ?? null,
+      loyaltyPointsToRedeem,
       customerNotes,
     });
 
@@ -509,6 +520,7 @@ export function CheckoutWorkspace() {
           slot_id: selectedSlotId,
           ...(fulfilmentType === "DELIVERY" ? { address_id: selectedAddressId } : {}),
           ...(cart.promo_code ? { promo_code: cart.promo_code } : {}),
+          ...(loyaltyPointsToRedeem > 0 ? { loyalty_points_to_redeem: loyaltyPointsToRedeem } : {}),
           ...(customerNotes.trim() ? { customer_notes: customerNotes.trim() } : {}),
         }),
       });
@@ -1111,6 +1123,16 @@ export function CheckoutWorkspace() {
           onApplyPromo={cartCtx.applyPromo}
           onRemovePromo={cartCtx.removePromo}
           onConfirmOrder={() => void handleConfirmOrder()}
+          loyaltyAccount={loyaltyAccount}
+          loyaltyPointsToRedeem={loyaltyPointsToRedeem}
+          onApplyLoyaltyPoints={(points) => {
+            setConfirmError(null);
+            setLoyaltyPointsToRedeem(points);
+          }}
+          onClearLoyaltyPoints={() => {
+            setConfirmError(null);
+            setLoyaltyPointsToRedeem(0);
+          }}
         />
       </div>
     </div>

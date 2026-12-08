@@ -100,6 +100,7 @@ export function buildCheckoutAttemptFingerprint(params: {
   slotId: string;
   addressId: string | null;
   promoCode: string | null;
+  loyaltyPointsToRedeem?: number;
   customerNotes: string;
 }): string {
   return JSON.stringify([
@@ -109,6 +110,7 @@ export function buildCheckoutAttemptFingerprint(params: {
     params.slotId,
     params.fulfilmentType === "DELIVERY" ? params.addressId ?? "" : "",
     params.promoCode ?? "",
+    params.loyaltyPointsToRedeem ?? 0,
     params.customerNotes.trim(),
   ]);
 }

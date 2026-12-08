@@ -22,6 +22,8 @@ function makeOrder(): OrderDetailResponse {
     status: "DELIVERED",
     subtotal_incl_vat: "10.00",
     discount_amount: "0.00",
+    loyalty_points_redeemed: 0,
+    loyalty_discount_amount: "0.00",
     delivery_fee_incl_vat: "3.00",
     delivery_fee_vat: "0.56",
     deposit_total: "0.00",

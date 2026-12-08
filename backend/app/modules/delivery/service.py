@@ -320,6 +320,14 @@ class DeliveryService:
                         created_at=now,
                     )
                 )
+                if isinstance(uow.session, AsyncSession):
+                    from app.modules.loyalty.service import award_points_for_completed_order_in_tx
+
+                    await award_points_for_completed_order_in_tx(
+                        uow.session,
+                        order=order,
+                        now=now,
+                    )
             else:
                 order.version = (order.version or 1) + 1
                 order.updated_at = now

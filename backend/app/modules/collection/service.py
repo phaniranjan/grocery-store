@@ -289,6 +289,14 @@ class CollectionService:
                     created_at=now,
                 )
             )
+            if isinstance(uow.session, AsyncSession):
+                from app.modules.loyalty.service import award_points_for_completed_order_in_tx
+
+                await award_points_for_completed_order_in_tx(
+                    uow.session,
+                    order=order,
+                    now=now,
+                )
             await uow.commit()
 
         return await self._load_order_detail(order_id)

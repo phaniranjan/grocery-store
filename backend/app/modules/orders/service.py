@@ -887,6 +887,22 @@ class OrdersService:
                 if promo is not None and promo.current_uses > 0:
                     promo.current_uses -= 1
 
+        if (order.loyalty_points_redeemed or 0) > 0:
+            tx_session = getattr(repo, "_session", None)
+            if isinstance(tx_session, AsyncSession):
+                from app.modules.loyalty.service import restore_redeemed_points_on_cancel_in_tx
+
+                await restore_redeemed_points_on_cancel_in_tx(
+                    tx_session,
+                    order=order,
+                    reason=(
+                        f"Restored {order.loyalty_points_redeemed} redeemed points on "
+                        f"order {order.order_number} cancellation"
+                    ),
+                    actor_user_id=actor_user_id,
+                    now=now,
+                )
+
         payment = await repo.get_payment_by_order_id(order.id, for_update=True)
         if payment is None or payment.status not in (
             PaymentStatus.SUCCEEDED.value,
@@ -1278,6 +1294,17 @@ class OrdersService:
                         recompute_payment_refund_totals(payment, refunds, now=now)
 
                     if order is not None:
+                        if isinstance(uow.session, AsyncSession):
+                            from app.modules.loyalty.service import (
+                                reverse_earned_points_on_refund_in_tx,
+                            )
+
+                            await reverse_earned_points_on_refund_in_tx(
+                                uow.session,
+                                order=order,
+                                refund=target_refund,
+                                now=now,
+                            )
                         await repo.add_audit_log(
                             AuditLogModel(
                                 id=uuid4(),
@@ -1522,6 +1549,10 @@ def to_order_summary(
         status=OrderStatus(order.status),
         subtotal_incl_vat=order.subtotal_incl_vat,
         discount_amount=order.discount_amount,
+        loyalty_points_redeemed=(order.loyalty_points_redeemed or 0),
+        loyalty_discount_amount=(
+            order.loyalty_discount_amount if order.loyalty_discount_amount is not None else ZERO_EUR
+        ),
         delivery_fee_incl_vat=order.delivery_fee_incl_vat,
         delivery_fee_vat=order.delivery_fee_vat,
         deposit_total=order.deposit_total,

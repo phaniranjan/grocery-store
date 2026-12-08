@@ -1512,6 +1512,15 @@ class ReturnsRefundsService:
                 target_refund.locked_by = None
                 target_refund.lease_expires_at = None
                 recompute_payment_refund_totals(payment, refunds, now=now)
+                if order is not None and isinstance(uow.session, AsyncSession):
+                    from app.modules.loyalty.service import reverse_earned_points_on_refund_in_tx
+
+                    await reverse_earned_points_on_refund_in_tx(
+                        uow.session,
+                        order=order,
+                        refund=target_refund,
+                        now=now,
+                    )
 
             if req.status == RefundRequestStatus.APPROVED.value:
                 validate_refund_request_transition(req.status, RefundRequestStatus.REFUNDED)

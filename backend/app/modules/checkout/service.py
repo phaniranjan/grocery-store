@@ -19,7 +19,7 @@ from app.core.exceptions import (
     PaymentRejectedError,
     ValidationDomainError,
 )
-from app.core.money import ZERO_EUR, quantize_eur, to_stripe_cents
+from app.core.money import ZERO_EUR, calculate_line_drs_deposit, quantize_eur, to_stripe_cents
 from app.core.uow import UnitOfWork
 from app.modules.cart.repository import HydratedCartRow
 from app.modules.catalogue.models import PricingUnit
@@ -93,6 +93,7 @@ def _compute_request_hash(payload: CheckoutConfirmRequest) -> str:
             "address_id": str(payload.address_id) if payload.address_id is not None else None,
             "customer_notes": payload.customer_notes,
             "fulfilment_type": payload.fulfilment_type.value,
+            "loyalty_points_to_redeem": payload.loyalty_points_to_redeem,
             "promo_code": payload.promo_code,
             "slot_id": str(payload.slot_id),
         },
@@ -127,6 +128,13 @@ class _PreparedCheckout:
     normalized_eircode: str | None
     promo_id: UUID | None
     promo_code: str | None
+    promo_discount_amount: Decimal
+    loyalty_points_to_redeem: int
+    loyalty_discount_amount: Decimal
+    loyalty_available_points: int
+    loyalty_max_redeemable_points: int
+    estimated_points_earned: int
+    loyalty_program_enabled: bool
     min_order_eur: Decimal
     free_delivery_applied: bool
     breakdown: BasketPriceBreakdown
@@ -312,9 +320,73 @@ class CheckoutService:
             resolved_promo_id = promo.id
             resolved_promo_code = eval_result.code
 
+        merchandise_after_promo = max(
+            ZERO_EUR, quantize_eur(merchandise_subtotal - discount_amount)
+        )
+        pre_deposits_total = quantize_eur(
+            sum(
+                (
+                    calculate_line_drs_deposit(line.deposit_amount_eur, line.ordered_qty)
+                    for line in pricable_lines
+                ),
+                start=ZERO_EUR,
+            )
+        )
+        delivery_and_drs_eur = quantize_eur(pre_deposits_total + quote.fee_incl_vat)
+
+        loyalty_points_to_redeem = 0
+        loyalty_discount_amount = ZERO_EUR
+        loyalty_available_points = 0
+        loyalty_max_redeemable_points = 0
+        estimated_points_earned = 0
+        loyalty_program_enabled = False
+
+        session = getattr(repo, "_session", None)
+        if isinstance(session, AsyncSession):
+            from app.modules.loyalty.calculator import (
+                calculate_earned_points,
+                calculate_loyalty_redemption_quote,
+            )
+            from app.modules.loyalty.repository import SqlAlchemyLoyaltyRepository
+
+            loyalty_repo = SqlAlchemyLoyaltyRepository(session)
+            loyalty_config = await loyalty_repo.ensure_config(now=now)
+            loyalty_account = await loyalty_repo.get_account_by_customer_id(profile.id)
+            loyalty_available_points = (
+                max(0, loyalty_account.points_balance) if loyalty_account is not None else 0
+            )
+            loyalty_program_enabled = loyalty_config.is_enabled
+            redemption_quote = calculate_loyalty_redemption_quote(
+                config=loyalty_config,
+                account_balance=(
+                    loyalty_account.points_balance if loyalty_account is not None else 0
+                ),
+                requested_points=payload.loyalty_points_to_redeem,
+                merchandise_after_promo_eur=merchandise_after_promo,
+                delivery_and_drs_eur=delivery_and_drs_eur,
+            )
+            loyalty_points_to_redeem = redemption_quote.points_to_redeem
+            loyalty_discount_amount = redemption_quote.loyalty_discount_eur
+            loyalty_max_redeemable_points = redemption_quote.max_redeemable_points_for_order
+            if loyalty_config.is_enabled:
+                qualifying_after_all_discounts = max(
+                    ZERO_EUR,
+                    quantize_eur(merchandise_after_promo - loyalty_discount_amount),
+                )
+                estimated_points_earned = calculate_earned_points(
+                    qualifying_after_all_discounts,
+                    loyalty_config.earn_points_per_eur,
+                )
+        elif payload.loyalty_points_to_redeem > 0:
+            raise ValidationDomainError(
+                "Requested loyalty points exceed your available balance.",
+                code="INSUFFICIENT_LOYALTY_POINTS",
+            )
+
+        combined_discount = quantize_eur(discount_amount + loyalty_discount_amount)
         breakdown = calculate_basket_pricing(
             pricable_lines,
-            discount_amount=discount_amount,
+            discount_amount=combined_discount,
             delivery_fee_incl_vat=quote.fee_incl_vat,
             vat_rounding_mode=vat_rounding_mode,
             delivery_vat_mode=delivery_vat_mode,
@@ -330,6 +402,13 @@ class CheckoutService:
             normalized_eircode=quote.normalized_eircode,
             promo_id=resolved_promo_id,
             promo_code=resolved_promo_code,
+            promo_discount_amount=discount_amount,
+            loyalty_points_to_redeem=loyalty_points_to_redeem,
+            loyalty_discount_amount=loyalty_discount_amount,
+            loyalty_available_points=loyalty_available_points,
+            loyalty_max_redeemable_points=loyalty_max_redeemable_points,
+            estimated_points_earned=estimated_points_earned,
+            loyalty_program_enabled=loyalty_program_enabled,
             min_order_eur=quote.min_order_eur,
             free_delivery_applied=quote.free_delivery_applied,
             breakdown=breakdown,
@@ -417,7 +496,13 @@ class CheckoutService:
                     for b in prepared.breakdown.vat_buckets
                 ],
                 subtotal_incl_vat=prepared.breakdown.subtotal_incl_vat,
-                discount_amount=prepared.breakdown.discount_amount,
+                discount_amount=prepared.promo_discount_amount,
+                loyalty_points_to_redeem=prepared.loyalty_points_to_redeem,
+                loyalty_discount_amount=prepared.loyalty_discount_amount,
+                loyalty_available_points=prepared.loyalty_available_points,
+                loyalty_max_redeemable_points=prepared.loyalty_max_redeemable_points,
+                estimated_points_earned=prepared.estimated_points_earned,
+                loyalty_program_enabled=prepared.loyalty_program_enabled,
                 delivery_fee_incl_vat=prepared.breakdown.delivery_fee_incl_vat,
                 delivery_fee_vat=prepared.breakdown.delivery_fee_vat,
                 deposit_total=prepared.breakdown.deposit_total,
@@ -690,9 +775,30 @@ class CheckoutService:
                     promotion_id=promo.id,
                     customer_id=prepared.profile.id,
                     order_id=order_id,
-                    discount_applied_eur=prepared.breakdown.discount_amount,
+                    discount_applied_eur=prepared.promo_discount_amount,
                     created_at=now,
                 )
+
+            # Global lock order Step 3b: Lock loyalty_accounts FOR UPDATE (if points redeemed)
+            # before INSERT INTO orders.
+            locked_loyalty_account = None
+            if prepared.loyalty_points_to_redeem > 0:
+                tx_session = getattr(repo, "_session", None)
+                if not isinstance(tx_session, AsyncSession):
+                    raise ValidationDomainError(
+                        "Loyalty redemption requires a persistent database session.",
+                        code="LOYALTY_UNAVAILABLE",
+                    )
+                from app.modules.loyalty.service import reserve_checkout_loyalty_in_tx
+
+                reserved_pair = await reserve_checkout_loyalty_in_tx(
+                    tx_session,
+                    customer_id=prepared.profile.id,
+                    points_to_redeem=prepared.loyalty_points_to_redeem,
+                    now=now,
+                )
+                if reserved_pair is not None:
+                    locked_loyalty_account = reserved_pair[0]
 
             # Global lock order Step 4: Insert PENDING_PAYMENT Order row and flush
             order = OrderModel(
@@ -704,7 +810,9 @@ class CheckoutService:
                 fulfilment_type=payload.fulfilment_type.value,
                 status=OrderStatus.PENDING_PAYMENT.value,
                 subtotal_incl_vat=prepared.breakdown.subtotal_incl_vat,
-                discount_amount=prepared.breakdown.discount_amount,
+                discount_amount=prepared.promo_discount_amount,
+                loyalty_points_redeemed=prepared.loyalty_points_to_redeem,
+                loyalty_discount_amount=prepared.loyalty_discount_amount,
                 delivery_fee_incl_vat=prepared.breakdown.delivery_fee_incl_vat,
                 delivery_fee_vat=prepared.breakdown.delivery_fee_vat,
                 deposit_total=prepared.breakdown.deposit_total,
@@ -719,9 +827,23 @@ class CheckoutService:
             await repo.flush()
 
             # Global lock order Step 5: Persist child rows
-            # (stock_reservations ASC, redemptions, items, history).
+            # (stock_reservations ASC, redemptions, loyalty debit, items, history).
             if redemption_to_add is not None:
                 await repo.add_promotion_redemption(redemption_to_add)
+            if locked_loyalty_account is not None and prepared.loyalty_points_to_redeem > 0:
+                tx_session = getattr(repo, "_session", None)
+                if isinstance(tx_session, AsyncSession):
+                    from app.modules.loyalty.service import record_checkout_loyalty_debit_in_tx
+
+                    await record_checkout_loyalty_debit_in_tx(
+                        tx_session,
+                        account=locked_loyalty_account,
+                        order_id=order_id,
+                        order_number=order_number,
+                        points_to_redeem=prepared.loyalty_points_to_redeem,
+                        discount_eur=prepared.loyalty_discount_amount,
+                        now=now,
+                    )
             await repo.add_stock_reservations(new_reservations)
 
             # Persist immutable order line snapshots
@@ -933,6 +1055,9 @@ class CheckoutService:
                 promo_code=ctx.promo_code,
                 subtotal_incl_vat=order.subtotal_incl_vat,
                 discount_amount=order.discount_amount,
+                loyalty_points_redeemed=order.loyalty_points_redeemed,
+                loyalty_discount_amount=order.loyalty_discount_amount,
+                estimated_points_earned=0,
                 delivery_fee_incl_vat=order.delivery_fee_incl_vat,
                 delivery_fee_vat=order.delivery_fee_vat,
                 deposit_total=order.deposit_total,
