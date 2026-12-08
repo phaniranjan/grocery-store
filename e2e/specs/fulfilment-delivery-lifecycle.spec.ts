@@ -299,7 +299,7 @@ test.describe("3D.3: Fulfilment Lifecycle — Picking, Partial, Substitutions, O
       );
       expect(customerEmails).toHaveLength(7);
       const subjects = customerEmails.map((m) => m.subject);
-      expect(subjects).toContain(`Order ${order.order_number} confirmed`);
+      expect(subjects).toContain(`Payment received & order ${order.order_number} confirmed`);
       expect(subjects).toContain(`Order ${order.order_number} has been packed`);
       expect(subjects).toContain(`Refund processed for order ${order.order_number}`);
       expect(subjects.filter((s) => s === `Order ${order.order_number} is out for delivery`)).toHaveLength(
