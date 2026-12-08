@@ -3,6 +3,9 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel, normalize_ip_for_inet
@@ -99,6 +102,9 @@ class CustomerService:
         self,
         user_id: UUID,
         payload: UpdateCustomerProfileRequest,
+        *,
+        ip_address: str | None = None,
+        request_id: str | None = None,
     ) -> CustomerProfileResponse:
         """Apply partial updates to the authenticated customer's profile."""
         now = self._clock()
@@ -109,6 +115,7 @@ class CustomerService:
                 customer_repo, auth_repo, user_id, for_update=True
             )
 
+            prev_marketing = profile.marketing_opt_in
             if payload.first_name is not None:
                 profile.first_name = payload.first_name
             if payload.last_name is not None:
@@ -120,6 +127,60 @@ class CustomerService:
             if payload.marketing_opt_in is not None:
                 profile.marketing_opt_in = payload.marketing_opt_in
             profile.updated_at = now
+
+            if payload.marketing_opt_in is not None and isinstance(uow.session, AsyncSession):
+                from app.modules.notifications.models import MarketingConsentHistoryModel
+                from app.modules.notifications.repository import (
+                    SqlAlchemyCustomerNotificationRepository,
+                )
+
+                nrepo = SqlAlchemyCustomerNotificationRepository(uow.session)
+                pref = await nrepo.ensure_preference(
+                    profile.id,
+                    now=now,
+                    default_marketing_consent=bool(prev_marketing),
+                    for_update=True,
+                )
+                consent_changed = pref.marketing_email_consent != payload.marketing_opt_in
+                pref.marketing_email_consent = payload.marketing_opt_in
+                pref.marketing_consent_source = "PROFILE_UPDATE"
+                pref.updated_at = now
+                if payload.marketing_opt_in:
+                    pref.marketing_consent_granted_at = now
+                else:
+                    pref.marketing_consent_withdrawn_at = now
+                if consent_changed:
+                    await nrepo.add_consent_history(
+                        MarketingConsentHistoryModel(
+                            id=uuid4(),
+                            customer_id=profile.id,
+                            consent_granted=payload.marketing_opt_in,
+                            source="PROFILE_UPDATE",
+                            actor_user_id=user_id,
+                            ip_address=normalize_ip_for_inet(ip_address),
+                            request_id=request_id[:64] if request_id else None,
+                            recorded_at=now,
+                        )
+                    )
+                    audit_repo = self._audit_repo_factory(uow.session)
+                    await audit_repo.add_entry(
+                        AuditLogModel(
+                            id=uuid4(),
+                            actor_user_id=user_id,
+                            actor_role="CUSTOMER",
+                            action="MARKETING_CONSENT_UPDATED",
+                            entity_type="customer_notification_preference",
+                            entity_id=pref.id,
+                            before_state={"marketing_email_consent": prev_marketing},
+                            after_state={
+                                "marketing_email_consent": payload.marketing_opt_in,
+                                "marketing_consent_source": "PROFILE_UPDATE",
+                            },
+                            ip_address=normalize_ip_for_inet(ip_address),
+                            request_id=request_id[:64] if request_id else None,
+                            created_at=now,
+                        )
+                    )
 
             await uow.commit()
             return _to_profile_response(user, profile)
@@ -279,6 +340,50 @@ class CustomerService:
             )
             await auth_repo.revoke_all_user_refresh_tokens(user.id, revoked_at=now)
             await customer_repo.delete_user_device_tokens(user.id)
+
+            if isinstance(uow.session, AsyncSession):
+                from app.modules.notifications.models import (
+                    MarketingConsentHistoryModel,
+                    NotificationModel,
+                )
+                from app.modules.notifications.repository import (
+                    SqlAlchemyCustomerNotificationRepository,
+                )
+
+                nrepo = SqlAlchemyCustomerNotificationRepository(uow.session)
+                pref = await nrepo.ensure_preference(
+                    profile.id,
+                    now=now,
+                    default_marketing_consent=bool(before_state["marketing_opt_in"]),
+                    for_update=True,
+                )
+                pref.transactional_email_enabled = False
+                if pref.marketing_email_consent:
+                    await nrepo.add_consent_history(
+                        MarketingConsentHistoryModel(
+                            id=uuid4(),
+                            customer_id=profile.id,
+                            consent_granted=False,
+                            source="GDPR_ANONYMIZATION",
+                            actor_user_id=user.id,
+                            ip_address=normalize_ip_for_inet(ip_address),
+                            request_id=request_id[:64] if request_id else None,
+                            recorded_at=now,
+                        )
+                    )
+                pref.marketing_email_consent = False
+                pref.marketing_consent_withdrawn_at = now
+                pref.marketing_consent_source = "GDPR_ANONYMIZATION"
+                pref.updated_at = now
+                await uow.session.execute(
+                    update(NotificationModel)
+                    .where(NotificationModel.customer_id == profile.id)
+                    .values(
+                        recipient_domain="anonymized.local",
+                        last_error=None,
+                        updated_at=now,
+                    )
+                )
 
             await audit_repo.add_entry(
                 AuditLogModel(

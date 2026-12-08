@@ -61,6 +61,10 @@ EXPECTED_TABLES = {
     "loyalty_program_configs",
     "loyalty_accounts",
     "loyalty_transactions",
+    "customer_notification_preferences",
+    "marketing_consent_history",
+    "notifications",
+    "notification_delivery_attempts",
 }
 
 
@@ -112,7 +116,20 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0011_loyalty_and_rewards"
+            assert revision == "0012_customer_engagement"
+
+            engagement_triggers = set(
+                (
+                    await conn.scalars(
+                        text(
+                            "SELECT tgname FROM pg_trigger "
+                            "WHERE NOT tgisinternal "
+                            "AND tgrelid = 'marketing_consent_history'::regclass"
+                        )
+                    )
+                ).all()
+            )
+            assert "trg_marketing_consent_history_immutable" in engagement_triggers
 
             loyalty_triggers = set(
                 (
@@ -356,7 +373,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
 
         async with engine.connect() as conn:
             revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_step_down == "0010_refund_requests_and_returns"
+            assert revision_step_down == "0011_loyalty_and_rewards"
             tables_after_step_down = set(
                 (
                     await conn.scalars(
@@ -365,9 +382,10 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                 ).all()
             )
             assert {
-                "loyalty_program_configs",
-                "loyalty_accounts",
-                "loyalty_transactions",
+                "customer_notification_preferences",
+                "marketing_consent_history",
+                "notifications",
+                "notification_delivery_attempts",
             }.isdisjoint(tables_after_step_down)
 
         # Verify clean downgrade removes all schema objects, indexes, trigger, and function
@@ -433,7 +451,8 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                             "AND p.proname IN ("
                             "'prevent_audit_logs_mutation', "
                             "'enforce_return_inspection_exact_qty', "
-                            "'prevent_loyalty_transactions_mutation'"
+                            "'prevent_loyalty_transactions_mutation', "
+                            "'prevent_marketing_consent_history_mutation'"
                             ")"
                         )
                     )
@@ -454,6 +473,6 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0011_loyalty_and_rewards"
+            assert revision_reup == "0012_customer_engagement"
     finally:
         await engine.dispose()

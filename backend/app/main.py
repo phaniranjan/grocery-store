@@ -23,6 +23,7 @@ from app.api.v1.deliveries import admin_router as deliveries_admin_v1_router
 from app.api.v1.inventory import admin_router as inventory_admin_v1_router
 from app.api.v1.loyalty import admin_router as loyalty_admin_v1_router
 from app.api.v1.loyalty import router as loyalty_v1_router
+from app.api.v1.notifications import admin_router as notifications_admin_v1_router
 from app.api.v1.notifications import router as notifications_v1_router
 from app.api.v1.orders import admin_router as orders_admin_v1_router
 from app.api.v1.orders import router as orders_v1_router
@@ -141,6 +142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(loyalty_v1_router)
     app.include_router(loyalty_admin_v1_router)
     app.include_router(notifications_v1_router)
+    app.include_router(notifications_admin_v1_router)
     app.include_router(webhooks_v1_router)
     return app
 

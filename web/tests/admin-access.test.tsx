@@ -91,6 +91,7 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
     expect(within(pickerNav).queryByRole("link", { name: /catalogue/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /purchasing/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /promotions/i })).not.toBeInTheDocument();
+    expect(within(pickerNav).queryByRole("link", { name: /notifications/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /refunds/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /reports/i })).not.toBeInTheDocument();
     expect(within(pickerNav).queryByRole("link", { name: /staff management/i })).not.toBeInTheDocument();
@@ -109,6 +110,7 @@ describe("Admin portal RBAC, navigation, and protected pages", () => {
     expect(within(managerNav).getByRole("link", { name: /catalogue/i })).toHaveAttribute("href", "/admin/catalogue");
     expect(within(managerNav).getByRole("link", { name: /purchasing/i })).toHaveAttribute("href", "/admin/purchasing");
     expect(within(managerNav).getByRole("link", { name: /promotions/i })).toHaveAttribute("href", "/admin/promotions");
+    expect(within(managerNav).getByRole("link", { name: /notifications/i })).toHaveAttribute("href", "/admin/notifications");
     expect(within(managerNav).getByRole("link", { name: /refunds/i })).toHaveAttribute("href", "/admin/refunds");
     expect(within(managerNav).getByRole("link", { name: /reports/i })).toHaveAttribute("href", "/admin/reports");
     expect(within(managerNav).queryByRole("link", { name: /staff management/i })).not.toBeInTheDocument();

@@ -28,6 +28,7 @@ def test_ci_selector_references_existing_integration_and_e2e_files() -> None:
         select_tests.INVENTORY_PURCHASING_L2,
         select_tests.FULFILMENT_SLOTS_L2,
         select_tests.CATALOGUE_MEDIA_L2,
+        select_tests.ENGAGEMENT_NOTIFICATIONS_L2,
     ):
         for rel in group:
             assert (backend_dir / rel).is_file(), f"Missing L2 target {rel}"
@@ -39,6 +40,7 @@ def test_ci_selector_references_existing_integration_and_e2e_files() -> None:
         select_tests.INVENTORY_PURCHASING_L3,
         select_tests.FULFILMENT_SLOTS_L3,
         select_tests.CATALOGUE_MEDIA_L3,
+        select_tests.ENGAGEMENT_NOTIFICATIONS_L3,
     ):
         for rel in group:
             assert (e2e_dir / rel).is_file(), f"Missing L3 spec {rel}"
@@ -152,3 +154,38 @@ def test_ci_selector_enforces_critical_domain_mappings_and_model_migrations() ->
     assert ui_only.run_l3_e2e is True
     assert ui_only.l3_e2e_specs == ("specs/smoke.spec.ts",)
     assert ui_only.l3_shard_count == 1
+
+
+@pytest.mark.unit
+def test_ci_selector_classifies_engagement_notifications_and_escalations() -> None:
+    backend_service_plan = select_tests.build_plan(["backend/app/modules/notifications/service.py"])
+    assert backend_service_plan.run_l1_backend is True
+    assert backend_service_plan.run_l2_integration is True
+    assert (
+        "tests/integration/test_notifications_engagement_postgres.py"
+        in backend_service_plan.l2_pytest_targets
+    )
+    assert "tests/integration/test_outbox_postgres.py" in backend_service_plan.l2_pytest_targets
+    assert "specs/notifications-engagement.spec.ts" in backend_service_plan.l3_e2e_specs
+
+    web_notifications_plan = select_tests.build_plan(
+        ["web/src/components/storefront/account-notifications-workspace.tsx"]
+    )
+    assert web_notifications_plan.run_l1_web is True
+    assert web_notifications_plan.run_l2_integration is True
+    assert web_notifications_plan.run_l3_e2e is True
+    assert "specs/notifications-engagement.spec.ts" in web_notifications_plan.l3_e2e_specs
+
+    e2e_plan = select_tests.build_plan(["e2e/specs/notifications-engagement.spec.ts"])
+    assert e2e_plan.run_l3_e2e is True
+    assert "specs/notifications-engagement.spec.ts" in e2e_plan.l3_e2e_specs
+
+    for shared_path in (
+        "backend/alembic/versions/20261208_0012_customer_engagement_and_notifications.py",
+        "backend/app/main.py",
+        "backend/app/core/config.py",
+        "web/src/lib/api/generated/schema.d.ts",
+    ):
+        escalated = select_tests.build_plan([shared_path])
+        assert escalated.l2_full is True, shared_path
+        assert escalated.l3_full is True, shared_path

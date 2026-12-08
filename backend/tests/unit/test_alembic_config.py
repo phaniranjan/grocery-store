@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0011_loyalty_and_rewards"]
+    assert heads == ["0012_customer_engagement"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -66,4 +66,9 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "CREATE TABLE loyalty_accounts" in sql_output
     assert "CREATE TABLE loyalty_transactions" in sql_output
     assert "CREATE TRIGGER trg_loyalty_transactions_immutable" in sql_output
+    assert "CREATE TABLE customer_notification_preferences" in sql_output
+    assert "CREATE TABLE marketing_consent_history" in sql_output
+    assert "CREATE TABLE notifications" in sql_output
+    assert "CREATE TABLE notification_delivery_attempts" in sql_output
+    assert "CREATE TRIGGER trg_marketing_consent_history_immutable" in sql_output
     assert "CREATE TRIGGER trg_audit_logs_immutable" in sql_output

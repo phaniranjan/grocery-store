@@ -939,4 +939,30 @@ class StripeReconciliationService:
                     created_at=locked_now,
                 )
             )
+            if target.reason not in (
+                "EXPIRY_RACE_AUTO_REFUND",
+                "ORDER_CANCELLED",
+                "PICKING_ADJUSTMENT",
+            ):
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"manual_refund:{target.id}",
+                        payload={
+                            "event": "ORDER_MANUAL_REFUND",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "refund_amount": f"{target.amount:.2f}",
+                            "stripe_refund_id": stripe_refund_id,
+                            "reason": target.reason,
+                        },
+                        next_retry_at=locked_now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=locked_now,
+                    )
+                )
         return True

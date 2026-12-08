@@ -635,6 +635,7 @@ class PaymentLifecycleService:
                     payment_intent_id=pi_id,
                     target_status=target_status,
                     now=now,
+                    emit_action_required=(event_type == "payment_intent.requires_action"),
                 )
                 event_row.status = WebhookEventStatus.PROCESSED.value
                 event_row.processed_at = now
@@ -851,6 +852,28 @@ class PaymentLifecycleService:
 
             confirmed_order_number = order.order_number
             confirmed_total = quantize_eur(order.total_amount)
+            if pi_status == "requires_action":
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=(
+                            f"payment_action_required:{order.id}:{snapshot.payment_intent_id}"
+                        ),
+                        payload={
+                            "event": "PAYMENT_ACTION_REQUIRED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "payment_intent_id": snapshot.payment_intent_id,
+                        },
+                        next_retry_at=phase3_now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=phase3_now,
+                    )
+                )
             await uow.commit()
 
         return OrderPaymentSessionResponse(
@@ -1683,6 +1706,7 @@ class PaymentLifecycleService:
         payment_intent_id: str,
         target_status: str,
         now: datetime,
+        emit_action_required: bool = False,
     ) -> None:
         if order.status != OrderStatus.PENDING_PAYMENT.value:
             return
@@ -1702,6 +1726,26 @@ class PaymentLifecycleService:
                     updated_at=now,
                 )
             )
+            if emit_action_required:
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"payment_action_required:{order.id}:{payment_intent_id}",
+                        payload={
+                            "event": "PAYMENT_ACTION_REQUIRED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "payment_intent_id": payment_intent_id,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=now,
+                    )
+                )
         elif payment.status not in _TERMINAL_OR_SETTLED_PAYMENT_STATUSES:
             if payment.stripe_payment_intent_id != payment_intent_id:
                 raise ConflictError(
@@ -1710,6 +1754,26 @@ class PaymentLifecycleService:
                 )
             payment.status = target_status
             payment.updated_at = now
+            if emit_action_required:
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"payment_action_required:{order.id}:{payment_intent_id}",
+                        payload={
+                            "event": "PAYMENT_ACTION_REQUIRED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "payment_intent_id": payment_intent_id,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=now,
+                    )
+                )
 
     async def _reconcile_pending_refunds_on_charge_event(
         self,
@@ -1817,6 +1881,48 @@ class PaymentLifecycleService:
                             "refund_id": str(entry.id),
                             "stripe_refund_id": matched.stripe_refund_id,
                         },
+                        created_at=now,
+                    )
+                )
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"refund_request_completed:{synced_req_id}",
+                        payload={
+                            "event": "REFUND_REQUEST_COMPLETED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "refund_amount": f"{entry.amount:.2f}",
+                            "stripe_refund_id": matched.stripe_refund_id,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=now,
+                    )
+                )
+            elif entry.reason not in (_EXPIRY_RACE_REASON, "ORDER_CANCELLED", "PICKING_ADJUSTMENT"):
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"manual_refund:{entry.id}",
+                        payload={
+                            "event": "ORDER_MANUAL_REFUND",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "refund_amount": f"{entry.amount:.2f}",
+                            "stripe_refund_id": matched.stripe_refund_id,
+                            "reason": entry.reason,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
                         created_at=now,
                     )
                 )
@@ -2170,6 +2276,53 @@ class PaymentLifecycleService:
                                 "refund_id": str(target_refund.id),
                                 "stripe_refund_id": refund_result.stripe_refund_id,
                             },
+                            created_at=now,
+                        )
+                    )
+                    if order is not None:
+                        await repo.enqueue_outbox_job_idempotent(
+                            OutboxJobModel(
+                                id=uuid4(),
+                                job_type="SEND_EMAIL",
+                                dedupe_key=f"refund_request_completed:{synced_req_id}",
+                                payload={
+                                    "event": "REFUND_REQUEST_COMPLETED",
+                                    "order_id": str(order.id),
+                                    "order_number": order.order_number,
+                                    "customer_id": str(order.customer_id),
+                                    "refund_amount": f"{target_refund.amount:.2f}",
+                                    "stripe_refund_id": refund_result.stripe_refund_id,
+                                },
+                                next_retry_at=now,
+                                status="PENDING",
+                                attempts=0,
+                                max_attempts=5,
+                                created_at=now,
+                            )
+                        )
+                elif order is not None and target_refund.reason not in (
+                    _EXPIRY_RACE_REASON,
+                    "ORDER_CANCELLED",
+                    "PICKING_ADJUSTMENT",
+                ):
+                    await repo.enqueue_outbox_job_idempotent(
+                        OutboxJobModel(
+                            id=uuid4(),
+                            job_type="SEND_EMAIL",
+                            dedupe_key=f"manual_refund:{target_refund.id}",
+                            payload={
+                                "event": "ORDER_MANUAL_REFUND",
+                                "order_id": str(order.id),
+                                "order_number": order.order_number,
+                                "customer_id": str(order.customer_id),
+                                "refund_amount": f"{target_refund.amount:.2f}",
+                                "stripe_refund_id": refund_result.stripe_refund_id,
+                                "reason": target_refund.reason,
+                            },
+                            next_retry_at=now,
+                            status="PENDING",
+                            attempts=0,
+                            max_attempts=5,
                             created_at=now,
                         )
                     )

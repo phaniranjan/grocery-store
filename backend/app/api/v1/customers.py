@@ -38,11 +38,19 @@ async def get_my_profile(
     summary="Update authenticated customer profile",
 )
 async def update_my_profile(
+    request: Request,
     payload: UpdateCustomerProfileRequest,
     current_user: Annotated[AuthenticatedUserResponse, Depends(get_current_user)],
     customer_service: Annotated[CustomerService, Depends(get_customer_service)],
 ) -> CustomerProfileResponse:
-    return await customer_service.update_my_profile(current_user.id, payload)
+    ip_address = request.client.host if request.client is not None else None
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    return await customer_service.update_my_profile(
+        current_user.id,
+        payload,
+        ip_address=ip_address,
+        request_id=request_id,
+    )
 
 
 @router.delete(

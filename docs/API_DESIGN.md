@@ -213,3 +213,15 @@
 | `GET` | `/api/v1/admin/loyalty/customers` | `STORE_MANAGER`+ | Search/list customer loyalty accounts and balances (`q`, `limit`, `offset`) |
 | `GET` | `/api/v1/admin/loyalty/customers/{customer_id}` | `STORE_MANAGER`+ | Inspect a customer's loyalty balance and paginated transaction history |
 | `POST` | `/api/v1/admin/loyalty/customers/{customer_id}/adjustments` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): issue audited manual point credit or debit with mandatory reason (`ADMIN_ADJUSTMENT`) |
+
+### 3.14 Customer Engagement & Notifications (`notifications`) — Increment 3G.10
+
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/notifications/preferences` | `CUSTOMER` | Retrieve customer's transactional/marketing email preferences, consent timestamps, consent source, and future push placeholder (`push_notifications_supported: false`) |
+| `PATCH` | `/api/v1/notifications/preferences` | `CUSTOMER` | Update customer notification preferences; marketing consent changes append `marketing_consent_history` and `MARKETING_CONSENT_UPDATED` audit log entries |
+| `POST` | `/api/v1/notifications/consent` | `CUSTOMER` | Grant or withdraw explicit marketing email consent with source attribution while leaving transactional notifications active |
+| `GET` | `/api/v1/notifications/history` | `CUSTOMER` | Paginated history of the authenticated customer's notifications (`category`, `status`, masked `recipient_hint`, order reference, customer-safe summary omitting internal `last_error`) |
+| `GET` | `/api/v1/admin/notifications` | `STORE_MANAGER`+ | Operational view of notification records filtered by category, status, event type, or query (`PICKER_STAFF` receives `403`) |
+| `GET` | `/api/v1/admin/notifications/{notification_id}` | `STORE_MANAGER`+ | Inspect detailed notification delivery state, `last_error`, outbox job status, and `notification_delivery_attempts` timeline |
+| `POST` | `/api/v1/admin/notifications/{notification_id}/retry` | `STORE_MANAGER`+ | Safely re-queue a failed/dead-lettered notification through `outbox_jobs` (`PENDING`), re-checking marketing consent before send |

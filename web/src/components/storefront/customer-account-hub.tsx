@@ -273,6 +273,12 @@ export function CustomerAccountHub({
           >
             My Orders
           </Link>
+          <Link
+            href="/account/notifications"
+            className="inline-flex min-h-10 items-center justify-center rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-50"
+          >
+            Notification Preferences
+          </Link>
           <Button
             type="button"
             variant="secondary"
