@@ -599,3 +599,185 @@ export async function handlePublicMediaGet(
     },
   });
 }
+
+function parsePositiveInt(raw: string | null, fallback: number): number {
+  if (!raw) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return fallback;
+  }
+  return parsed;
+}
+
+export async function handleAdminEnrichmentsGet(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  const url = new URL(request.url);
+  const statusFilter = url.searchParams.get("status")?.trim() || undefined;
+  const provider = url.searchParams.get("provider")?.trim() || undefined;
+  const marketRelevance = url.searchParams.get("market_relevance")?.trim() || undefined;
+  const productId = url.searchParams.get("product_id")?.trim() || undefined;
+  if (productId && !UUID_PATTERN.test(productId)) {
+    return jsonBffError(400, "INVALID_PRODUCT_ID", "Invalid product identifier.");
+  }
+  const search = url.searchParams.get("search")?.trim() || undefined;
+  const page = parsePositiveInt(url.searchParams.get("page"), 1);
+  const pageSize = Math.min(parsePositiveInt(url.searchParams.get("page_size"), 20), 100);
+
+  return runAuthorizedAction({
+    cookieValue,
+    deps,
+    allowedRoles: MANAGER_ROLES,
+    unavailableMsg: "Unable to load catalogue enrichment queue right now.",
+    fn: ({ client, accessToken }) =>
+      unwrapApiResult(
+        client.GET("/api/v1/admin/catalogue/enrichments", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          params: {
+            query: {
+              ...(statusFilter ? { status: statusFilter as never } : {}),
+              ...(provider ? { provider } : {}),
+              ...(marketRelevance ? { market_relevance: marketRelevance as never } : {}),
+              ...(productId ? { product_id: productId } : {}),
+              ...(search ? { search } : {}),
+              page,
+              page_size: pageSize,
+            },
+          },
+        }),
+      ),
+  });
+}
+
+export async function handleAdminEnrichmentsPost(
+  request: Request,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  const idemHeader = request.headers.get("Idempotency-Key")?.trim();
+  return runAuthorizedJsonMutation({
+    request,
+    cookieValue,
+    deps,
+    allowedRoles: MANAGER_ROLES,
+    unavailableMsg: "Unable to stage catalogue enrichment right now.",
+    successStatus: 201,
+    fn: ({ client, accessToken, body }) =>
+      unwrapApiResult(
+        client.POST("/api/v1/admin/catalogue/enrichments", {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            ...(idemHeader ? { "Idempotency-Key": idemHeader } : {}),
+          },
+          body: body as never,
+        }),
+      ),
+  });
+}
+
+export async function handleAdminEnrichmentDetailGet(
+  enrichmentId: string,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!UUID_PATTERN.test(enrichmentId)) {
+    return jsonBffError(400, "INVALID_ENRICHMENT_ID", "Invalid enrichment identifier.");
+  }
+  return runAuthorizedAction({
+    cookieValue,
+    deps,
+    allowedRoles: MANAGER_ROLES,
+    unavailableMsg: "Unable to load catalogue enrichment detail right now.",
+    fn: ({ client, accessToken }) =>
+      unwrapApiResult(
+        client.GET("/api/v1/admin/catalogue/enrichments/{enrichment_id}", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          params: { path: { enrichment_id: enrichmentId } },
+        }),
+      ),
+  });
+}
+
+export async function handleAdminEnrichmentReviewPost(
+  request: Request,
+  enrichmentId: string,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  return runAuthorizedJsonMutation({
+    request,
+    cookieValue,
+    deps,
+    allowedRoles: MANAGER_ROLES,
+    unavailableMsg: "Unable to submit enrichment review decisions right now.",
+    resourceId: enrichmentId,
+    resourceErrorCode: "INVALID_ENRICHMENT_ID",
+    resourceErrorMessage: "Invalid enrichment identifier.",
+    fn: ({ client, accessToken, body }) =>
+      unwrapApiResult(
+        client.POST("/api/v1/admin/catalogue/enrichments/{enrichment_id}/review", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          params: { path: { enrichment_id: enrichmentId } },
+          body: body as never,
+        }),
+      ),
+  });
+}
+
+export async function handleAdminEnrichmentRejectPost(
+  request: Request,
+  enrichmentId: string,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!validateSameOriginRequest(request)) {
+    return jsonBffError(403, "CSRF_ORIGIN_MISMATCH", "Cross-origin requests are not allowed.");
+  }
+  if (!UUID_PATTERN.test(enrichmentId)) {
+    return jsonBffError(400, "INVALID_ENRICHMENT_ID", "Invalid enrichment identifier.");
+  }
+  return runAuthorizedAction({
+    cookieValue,
+    deps,
+    allowedRoles: MANAGER_ROLES,
+    unavailableMsg: "Unable to reject remaining enrichment fields right now.",
+    fn: ({ client, accessToken }) =>
+      unwrapApiResult(
+        client.POST("/api/v1/admin/catalogue/enrichments/{enrichment_id}/reject", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          params: { path: { enrichment_id: enrichmentId } },
+        }),
+      ),
+  });
+}
+
+export async function handleAdminEnrichmentRetryPost(
+  request: Request,
+  enrichmentId: string,
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps = {},
+): Promise<Response> {
+  if (!validateSameOriginRequest(request)) {
+    return jsonBffError(403, "CSRF_ORIGIN_MISMATCH", "Cross-origin requests are not allowed.");
+  }
+  if (!UUID_PATTERN.test(enrichmentId)) {
+    return jsonBffError(400, "INVALID_ENRICHMENT_ID", "Invalid enrichment identifier.");
+  }
+  return runAuthorizedAction({
+    cookieValue,
+    deps,
+    allowedRoles: MANAGER_ROLES,
+    unavailableMsg: "Unable to retry failed enrichment right now.",
+    fn: ({ client, accessToken }) =>
+      unwrapApiResult(
+        client.POST("/api/v1/admin/catalogue/enrichments/{enrichment_id}/retry", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          params: { path: { enrichment_id: enrichmentId } },
+        }),
+      ),
+  });
+}

@@ -10,6 +10,7 @@ import {
   parseBffError,
 } from "@/components/admin/catalogue/admin-catalogue-helpers";
 import { CategoryFormModal } from "@/components/admin/catalogue/category-form-modal";
+import { CatalogueEnrichmentPanel } from "@/components/admin/catalogue/catalogue-enrichment-panel";
 import { ProductFormModal } from "@/components/admin/catalogue/product-form-modal";
 import { ProductImageModal } from "@/components/admin/catalogue/product-image-modal";
 import { ProductPriceVatModal } from "@/components/admin/catalogue/product-price-vat-modal";
@@ -27,7 +28,7 @@ import type {
 } from "@/lib/admin-catalogue/types";
 import { isSystemAdminRole, type AuthenticatedUser } from "@/lib/auth/roles";
 
-type ActiveTab = "products" | "categories" | "vat";
+type ActiveTab = "products" | "categories" | "vat" | "enrichment";
 type VisibilityFilter = "all" | "active" | "hidden";
 const PAGE_SIZE = 20;
 
@@ -287,6 +288,19 @@ export function AdminCatalogueWorkspace({ user }: AdminCatalogueWorkspaceProps) 
             }`}
           >
             VAT Categories ({taxCategories.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "enrichment"}
+            onClick={() => setActiveTab("enrichment")}
+            className={`min-h-10 rounded-lg px-4 py-2 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 ${
+              activeTab === "enrichment"
+                ? "border-b-2 border-brand-900 bg-brand-600 text-white shadow-sm"
+                : "border border-stone-300 bg-white text-stone-800 hover:bg-stone-50"
+            }`}
+          >
+            Enrichment Review
           </button>
         </div>
 
@@ -718,6 +732,15 @@ export function AdminCatalogueWorkspace({ user }: AdminCatalogueWorkspaceProps) 
               </table>
             </div>
           </div>
+        ) : null}
+
+        {activeTab === "enrichment" ? (
+          <CatalogueEnrichmentPanel
+            products={products}
+            onSessionExpired={handleSessionExpired}
+            onCatalogUpdated={() => void loadProducts()}
+            onStatusNotice={(msg) => setStatusNotice(msg)}
+          />
         ) : null}
       </Card>
 

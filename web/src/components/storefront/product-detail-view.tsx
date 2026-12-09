@@ -13,6 +13,76 @@ import {
 } from "@/components/storefront/catalogue-helpers";
 import type { CategoryTreeNode, StorefrontProduct } from "@/lib/catalogue/types";
 
+const NUTRITION_LABELS: Record<string, { label: string; unit: string }> = {
+  energy_kj: { label: "Energy (kJ)", unit: "kJ" },
+  energy_kcal: { label: "Energy (kcal)", unit: "kcal" },
+  fat_g: { label: "Fat", unit: "g" },
+  saturated_fat_g: { label: "of which saturates", unit: "g" },
+  carbohydrates_g: { label: "Carbohydrate", unit: "g" },
+  sugars_g: { label: "of which sugars", unit: "g" },
+  fiber_g: { label: "Fibre", unit: "g" },
+  proteins_g: { label: "Protein", unit: "g" },
+  salt_g: { label: "Salt", unit: "g" },
+  sodium_g: { label: "Sodium", unit: "g" },
+};
+
+function NutritionTable({ nutritionInfo }: { nutritionInfo: Record<string, unknown> }) {
+  const basis = typeof nutritionInfo.source_basis === "string" ? nutritionInfo.source_basis : "100g";
+  const servingSize =
+    typeof nutritionInfo.serving_size === "string" ? nutritionInfo.serving_size : null;
+  const per100 = nutritionInfo.per_100 as Record<string, unknown>;
+  const rows = Object.entries(per100).filter(
+    ([, val]) => typeof val === "string" || typeof val === "number",
+  );
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="rounded-xl border border-stone-200 p-4 text-sm">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="font-bold text-stone-900">Nutrition</h2>
+        <span className="text-xs text-stone-500">
+          Per {basis}
+          {servingSize ? ` · Serving: ${servingSize}` : ""}
+        </span>
+      </div>
+      <div className="mt-2 overflow-x-auto">
+        <table className="w-full border-collapse text-left text-xs">
+          <caption className="sr-only">Nutritional values per {basis}</caption>
+          <thead>
+            <tr className="border-b border-stone-200 text-stone-500">
+              <th scope="col" className="py-1.5 pr-4 font-semibold">
+                Nutrient
+              </th>
+              <th scope="col" className="py-1.5 text-right font-semibold">
+                Per {basis}
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-stone-100">
+            {rows.map(([key, rawVal]) => {
+              const meta = NUTRITION_LABELS[key];
+              const displayLabel = meta?.label ?? key.replace(/_/g, " ");
+              const formattedValue = meta ? `${rawVal} ${meta.unit}` : String(rawVal);
+              return (
+                <tr key={key}>
+                  <th scope="row" className="py-1.5 pr-4 font-normal text-stone-700">
+                    {displayLabel}
+                  </th>
+                  <td className="py-1.5 text-right font-mono font-medium text-stone-900">
+                    {formattedValue}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export function ProductDetailView({
   product,
   categories,
@@ -118,6 +188,22 @@ export function ProductDetailView({
               <h2 className="text-sm font-bold text-stone-900">Product description</h2>
               <p className="mt-1.5 text-sm leading-relaxed text-stone-700">{product.description}</p>
             </div>
+          ) : null}
+
+          {product.ingredients_text ? (
+            <div>
+              <h2 className="text-sm font-bold text-stone-900">Ingredients</h2>
+              <p className="mt-1.5 text-sm leading-relaxed text-stone-700">
+                {product.ingredients_text}
+              </p>
+            </div>
+          ) : null}
+
+          {product.nutrition_info &&
+          typeof product.nutrition_info === "object" &&
+          product.nutrition_info.per_100 &&
+          typeof product.nutrition_info.per_100 === "object" ? (
+            <NutritionTable nutritionInfo={product.nutrition_info} />
           ) : null}
 
           {product.dietary_tags.length > 0 ? (
