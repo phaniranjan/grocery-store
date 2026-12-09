@@ -73,6 +73,8 @@ class CatalogueEnrichmentRepository(Protocol):
 
     async def add_media_asset(self, asset: CatalogueMediaAssetModel) -> None: ...
 
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None: ...
+
     async def purge_expired_raw_snapshots(self, *, cutoff: datetime, batch_size: int) -> int: ...
 
     async def filter_existing_media_storage_keys(self, keys: Sequence[str]) -> set[str]: ...
@@ -244,6 +246,10 @@ class SqlAlchemyCatalogueEnrichmentRepository:
 
     async def add_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
         self._session.add(asset)
+        await self._session.flush()
+
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
+        await self._session.delete(asset)
         await self._session.flush()
 
     async def purge_expired_raw_snapshots(self, *, cutoff: datetime, batch_size: int) -> int:

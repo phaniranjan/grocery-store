@@ -1,8 +1,10 @@
 """Domain service orchestrating staged catalogue enrichment, optimistic review, and audits."""
 
+import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +21,10 @@ from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel, normalize_ip_for_inet, truncate_request_id
 from app.modules.audit.repository import AuditLogRepository, SqlAlchemyAuditLogRepository
 from app.modules.catalogue.enrichment.barcode import barcodes_match, normalize_and_validate_barcode
+from app.modules.catalogue.enrichment.media_ingestion import (
+    ExternalImageDownloader,
+    ValidatedExternalImage,
+)
 from app.modules.catalogue.enrichment.models_domain import (
     OFF_DATABASE_ATTRIBUTION,
     OFF_DATABASE_LICENSE,
@@ -56,7 +62,14 @@ from app.modules.catalogue.enrichment.schemas import (
     ReviewEnrichmentRequest,
     TriggerEnrichmentRequest,
 )
-from app.modules.catalogue.models import ProductModel
+from app.modules.catalogue.models import CatalogueMediaAssetModel, ProductModel
+from app.modules.catalogue.storage import (
+    MediaStorageProvider,
+    StoredMediaObject,
+    generate_product_image_storage_key,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -127,41 +140,12 @@ def _compute_parent_status(fields: list[CatalogueEnrichmentFieldModel]) -> Enric
     return EnrichmentStatus.PENDING
 
 
-class DownloadedImageArtifact(Protocol):
-    """Pre-committed stored image metadata handed from external I/O phase to DB approval Tx."""
-
-    @property
-    def storage_provider(self) -> str: ...
-
-    @property
-    def storage_key(self) -> str: ...
-
-    @property
-    def content_type(self) -> str: ...
-
-    @property
-    def size_bytes(self) -> int: ...
-
-    @property
-    def sha256_checksum(self) -> str: ...
-
-    @property
-    def public_url(self) -> str: ...
-
-    @property
-    def source_provider(self) -> str: ...
-
-    @property
-    def source_external_id(self) -> str: ...
-
-    @property
-    def source_license(self) -> str: ...
-
-    @property
-    def source_attribution(self) -> str: ...
-
-    @property
-    def source_url(self) -> str: ...
+@dataclass(frozen=True, slots=True)
+class _PreparedExternalImage:
+    stored: StoredMediaObject
+    validated: ValidatedExternalImage
+    source_provider: str
+    source_external_id: str
 
 
 class CatalogueEnrichmentService:
@@ -178,6 +162,9 @@ class CatalogueEnrichmentService:
         audit_repo_factory: Callable[[AsyncSession], AuditLogRepository] = (
             SqlAlchemyAuditLogRepository
         ),
+        media_storage: MediaStorageProvider | None = None,
+        image_downloader: ExternalImageDownloader | None = None,
+        allow_external_images: bool = False,
         snapshot_retention_days: int = 30,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
@@ -185,6 +172,9 @@ class CatalogueEnrichmentService:
         self._provider = provider
         self._repo_factory = repo_factory
         self._audit_repo_factory = audit_repo_factory
+        self._media_storage = media_storage
+        self._image_downloader = image_downloader
+        self._allow_external_images = allow_external_images
         self._snapshot_retention_days = snapshot_retention_days
         self._clock = clock
 
@@ -411,174 +401,372 @@ class CatalogueEnrichmentService:
         ip_address: str | None,
         request_id: str | None,
     ) -> CatalogueEnrichmentDetailResponse:
-        """Review selected enrichment fields transactionally with optimistic concurrency."""
-        reviewed_at = self._clock()
-        async with self._uow_factory() as uow:
-            repo = self._repo_factory(uow.session)
-            audit_repo = self._audit_repo_factory(uow.session)
+        """Review selected enrichment fields with decoupled media I/O and optimistic locking."""
+        image_spec: tuple[UUID, str, str, str, str | None, str | None] | None = None
+        requests_image_approve = any(
+            d.field_name == EnrichableFieldName.IMAGE and d.decision == "APPROVE"
+            for d in payload.decisions
+        )
 
-            enrichment = await repo.get_enrichment_by_id(enrichment_id)
-            if enrichment is None:
-                raise NotFoundError(
-                    "Catalogue enrichment record not found.",
-                    code="ENRICHMENT_NOT_FOUND",
-                )
-            if enrichment.product_id is None:
-                raise ConflictError(
-                    "Unlinked enrichment cannot be approved without an internal product.",
-                    code="ENRICHMENT_PRODUCT_REQUIRED",
-                )
-
-            locked_product = await repo.get_product_by_id(enrichment.product_id, for_update=True)
-            locked_enrichment = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
-            if locked_enrichment is None:
-                raise NotFoundError(
-                    "Catalogue enrichment record not found.",
-                    code="ENRICHMENT_NOT_FOUND",
-                )
-            if locked_product is None:
-                raise NotFoundError("Target product not found.", code="PRODUCT_NOT_FOUND")
-            if locked_enrichment.status in {
-                EnrichmentStatus.FAILED.value,
-                EnrichmentStatus.SUPERSEDED.value,
-            }:
-                raise ConflictError(
-                    f"Cannot review enrichment in '{locked_enrichment.status}' status.",
-                    code="INVALID_ENRICHMENT_STATE",
-                )
-
-            fields = await repo.list_fields_for_enrichment(enrichment_id, for_update=True)
-            fields_by_name = {f.field_name: f for f in fields}
-
-            decisions_to_apply: list[tuple[CatalogueEnrichmentFieldModel, str]] = []
-            for decision in payload.decisions:
-                field_row = fields_by_name.get(decision.field_name.value)
-                if field_row is None:
-                    raise ValidationDomainError(
-                        f"Field '{decision.field_name.value}' is not present in enrichment.",
-                        code="ENRICHMENT_FIELD_NOT_FOUND",
+        # Phase 1 (Tx1): validate review eligibility & image provenance cleanly before external I/O.
+        if requests_image_approve:
+            async with self._uow_factory() as uow:
+                repo = self._repo_factory(uow.session)
+                enrichment = await repo.get_enrichment_by_id(enrichment_id)
+                if enrichment is None:
+                    raise NotFoundError(
+                        "Catalogue enrichment record not found.",
+                        code="ENRICHMENT_NOT_FOUND",
                     )
-
-                target_review = (
-                    EnrichmentFieldReviewStatus.APPROVED.value
-                    if decision.decision == "APPROVE"
-                    else EnrichmentFieldReviewStatus.REJECTED.value
-                )
-                if field_row.review_status == target_review:
-                    # Idempotent replay for already-decided field
-                    continue
-                if field_row.review_status in {
-                    EnrichmentFieldReviewStatus.APPROVED.value,
-                    EnrichmentFieldReviewStatus.REJECTED.value,
+                if enrichment.product_id is None:
+                    raise ConflictError(
+                        "Unlinked enrichment cannot be approved without an internal product.",
+                        code="ENRICHMENT_PRODUCT_REQUIRED",
+                    )
+                if enrichment.status in {
+                    EnrichmentStatus.FAILED.value,
+                    EnrichmentStatus.SUPERSEDED.value,
                 }:
                     raise ConflictError(
-                        f"Field '{field_row.field_name}' already has terminal decision "
-                        f"'{field_row.review_status}'.",
-                        code="CONFLICTING_FIELD_DECISION",
+                        f"Cannot review enrichment in '{enrichment.status}' status.",
+                        code="INVALID_ENRICHMENT_STATE",
                     )
 
-                if decision.decision == "APPROVE":
-                    if field_row.validation_status != EnrichmentFieldValidationStatus.VALID.value:
-                        raise ValidationDomainError(
-                            f"Field '{field_row.field_name}' has validation status "
-                            f"'{field_row.validation_status}' and cannot be approved.",
-                            code="UNAPPROVABLE_ENRICHMENT_FIELD",
-                        )
-                    if decision.field_name == EnrichableFieldName.IMAGE:
-                        raise ValidationDomainError(
-                            "Image approval requires decoupled media ingestion pipeline.",
-                            code="IMAGE_INGESTION_REQUIRED",
-                        )
+                product = await repo.get_product_by_id(enrichment.product_id)
+                if product is None:
+                    raise NotFoundError("Target product not found.", code="PRODUCT_NOT_FOUND")
+                fields = await repo.list_fields_for_enrichment(enrichment_id)
+                fields_by_name = {f.field_name: f for f in fields}
 
-                decisions_to_apply.append((field_row, decision.decision))
-
-            if not decisions_to_apply:
-                return self._build_detail_response(locked_enrichment, locked_product, fields)
-
-            # Optimistic concurrency guard: compare live internal fields against staged snapshot.
-            live_field_map = _snapshot_from_product(locked_product).to_field_map()
-            stale_fields: list[str] = []
-            for field_row, action in decisions_to_apply:
-                if action != "APPROVE":
-                    continue
-                enum_key = EnrichableFieldName(field_row.field_name)
-                if live_field_map[enum_key] != field_row.existing_value:
-                    stale_fields.append(field_row.field_name)
-
-            if stale_fields:
-                await uow.rollback()
-                raise ConflictError(
-                    "Live product fields changed after enrichment staging; refresh enrichment "
-                    "before approving.",
-                    code="STALE_ENRICHMENT_DATA",
-                    details=[{"stale_field": field_name} for field_name in sorted(stale_fields)],
-                )
-
-            field_audit_summaries: list[dict[str, Any]] = []
-            applied_any = False
-
-            for field_row, action in decisions_to_apply:
-                if action == "APPROVE":
-                    self._apply_non_image_field(
-                        locked_product,
-                        EnrichableFieldName(field_row.field_name),
-                        field_row.proposed_value,
+                decisions_precheck = self._validate_decisions(fields_by_name, payload.decisions)
+                live_precheck = _snapshot_from_product(product).to_field_map()
+                stale_precheck = [
+                    row.field_name
+                    for row, action in decisions_precheck
+                    if action == "APPROVE"
+                    and live_precheck[EnrichableFieldName(row.field_name)] != row.existing_value
+                ]
+                if stale_precheck:
+                    raise ConflictError(
+                        "Live product fields changed after enrichment staging; refresh enrichment "
+                        "before approving.",
+                        code="STALE_ENRICHMENT_DATA",
+                        details=[{"stale_field": name} for name in sorted(stale_precheck)],
                     )
-                    field_row.review_status = EnrichmentFieldReviewStatus.APPROVED.value
-                    field_row.applied_at = reviewed_at
-                    applied_any = True
-                else:
-                    field_row.review_status = EnrichmentFieldReviewStatus.REJECTED.value
 
-                field_row.reviewed_by_user_id = actor_user_id
-                field_row.reviewed_at = reviewed_at
-                field_audit_summaries.append(
-                    {
-                        "field_name": field_row.field_name,
-                        "decision": action,
-                        "before_value": _compact_audit_value(field_row.existing_value),
-                        "after_value": _compact_audit_value(
-                            field_row.proposed_value
-                            if action == "APPROVE"
-                            else field_row.existing_value
-                        ),
-                    }
-                )
+                for row, action in decisions_precheck:
+                    if action == "APPROVE" and row.field_name == EnrichableFieldName.IMAGE.value:
+                        if (
+                            not self._allow_external_images
+                            or self._image_downloader is None
+                            or self._media_storage is None
+                        ):
+                            raise ValidationDomainError(
+                                "External image ingestion is disabled by store configuration.",
+                                code="EXTERNAL_IMAGE_INGESTION_DISABLED",
+                            )
+                        meta = row.field_metadata or {}
+                        source_url = str(meta.get("source_url") or "").strip()
+                        if not source_url and isinstance(row.proposed_value, dict):
+                            source_url = str(row.proposed_value.get("source_url") or "").strip()
+                        source_license = (
+                            str(meta.get("source_license")).strip()
+                            if meta.get("source_license")
+                            else None
+                        )
+                        source_attribution = (
+                            str(meta.get("source_attribution")).strip()
+                            if meta.get("source_attribution")
+                            else None
+                        )
+                        image_spec = (
+                            product.id,
+                            enrichment.provider,
+                            enrichment.provider_product_id,
+                            source_url,
+                            source_license,
+                            source_attribution,
+                        )
+                        break
 
-            if applied_any:
-                locked_product.updated_at = reviewed_at
-
-            previous_status = locked_enrichment.status
-            locked_enrichment.status = _compute_parent_status(fields).value
-            locked_enrichment.reviewed_at = reviewed_at
-            locked_enrichment.reviewed_by_user_id = actor_user_id
-            locked_enrichment.updated_at = reviewed_at
-
-            await audit_repo.add_entry(
-                AuditLogModel(
-                    id=uuid4(),
-                    actor_user_id=actor_user_id,
-                    actor_role=actor_role.value,
-                    action="CATALOGUE_ENRICHMENT_REVIEWED",
-                    entity_type="catalogue_enrichment",
-                    entity_id=locked_enrichment.id,
-                    before_state={"status": previous_status},
-                    after_state={
-                        "enrichment_id": str(locked_enrichment.id),
-                        "product_id": str(locked_product.id),
-                        "provider": locked_enrichment.provider,
-                        "provider_product_id": locked_enrichment.provider_product_id,
-                        "barcode": locked_enrichment.barcode,
-                        "status": locked_enrichment.status,
-                        "decisions": field_audit_summaries,
-                    },
-                    ip_address=normalize_ip_for_inet(ip_address),
-                    request_id=truncate_request_id(request_id),
-                    created_at=reviewed_at,
-                )
+        # Phase 2 (No DB transaction open): SSRF-checked download, magic-byte sniff, and upload.
+        prepared_image: _PreparedExternalImage | None = None
+        if image_spec is not None:
+            assert self._image_downloader is not None
+            assert self._media_storage is not None
+            prod_id, src_provider, src_ext_id, src_url, src_lic, src_attr = image_spec
+            downloaded = await self._image_downloader.download_and_validate(
+                source_url=src_url,
+                source_license=src_lic,
+                source_attribution=src_attr,
             )
-            await uow.commit()
-            return self._build_detail_response(locked_enrichment, locked_product, fields)
+            storage_key = generate_product_image_storage_key(prod_id, downloaded.extension)
+            stored = await self._media_storage.put_bytes(
+                storage_key=storage_key,
+                data=downloaded.content,
+                content_type=downloaded.content_type,
+            )
+            prepared_image = _PreparedExternalImage(
+                stored=stored,
+                validated=downloaded,
+                source_provider=src_provider,
+                source_external_id=src_ext_id,
+            )
+
+        # Phase 3 (Tx2): lock rows, verify optimistic concurrency, commit, or compensate on fail.
+        reviewed_at = self._clock()
+        old_storage_key_to_retire: str | None = None
+        try:
+            async with self._uow_factory() as uow:
+                repo = self._repo_factory(uow.session)
+                audit_repo = self._audit_repo_factory(uow.session)
+
+                enrichment = await repo.get_enrichment_by_id(enrichment_id)
+                if enrichment is None:
+                    raise NotFoundError(
+                        "Catalogue enrichment record not found.",
+                        code="ENRICHMENT_NOT_FOUND",
+                    )
+                if enrichment.product_id is None:
+                    raise ConflictError(
+                        "Unlinked enrichment cannot be approved without an internal product.",
+                        code="ENRICHMENT_PRODUCT_REQUIRED",
+                    )
+
+                locked_product = await repo.get_product_by_id(
+                    enrichment.product_id, for_update=True
+                )
+                locked_enrichment = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
+                if locked_enrichment is None:
+                    raise NotFoundError(
+                        "Catalogue enrichment record not found.",
+                        code="ENRICHMENT_NOT_FOUND",
+                    )
+                if locked_product is None:
+                    raise NotFoundError("Target product not found.", code="PRODUCT_NOT_FOUND")
+                if locked_enrichment.status in {
+                    EnrichmentStatus.FAILED.value,
+                    EnrichmentStatus.SUPERSEDED.value,
+                }:
+                    raise ConflictError(
+                        f"Cannot review enrichment in '{locked_enrichment.status}' status.",
+                        code="INVALID_ENRICHMENT_STATE",
+                    )
+
+                fields = await repo.list_fields_for_enrichment(enrichment_id, for_update=True)
+                fields_by_name = {f.field_name: f for f in fields}
+                decisions_to_apply = self._validate_decisions(fields_by_name, payload.decisions)
+
+                if not decisions_to_apply:
+                    if prepared_image is not None and self._media_storage is not None:
+                        await self._compensate_uploaded_image(prepared_image.stored.storage_key)
+                    return self._build_detail_response(locked_enrichment, locked_product, fields)
+
+                # Optimistic concurrency guard inside Tx2 lock
+                live_field_map = _snapshot_from_product(locked_product).to_field_map()
+                stale_fields = [
+                    field_row.field_name
+                    for field_row, action in decisions_to_apply
+                    if action == "APPROVE"
+                    and live_field_map[EnrichableFieldName(field_row.field_name)]
+                    != field_row.existing_value
+                ]
+                if stale_fields:
+                    await uow.rollback()
+                    raise ConflictError(
+                        "Live product fields changed after enrichment staging; refresh enrichment "
+                        "before approving.",
+                        code="STALE_ENRICHMENT_DATA",
+                        details=[
+                            {"stale_field": field_name} for field_name in sorted(stale_fields)
+                        ],
+                    )
+
+                field_audit_summaries: list[dict[str, Any]] = []
+                applied_any = False
+
+                for field_row, action in decisions_to_apply:
+                    if action == "APPROVE":
+                        if field_row.field_name == EnrichableFieldName.IMAGE.value:
+                            if prepared_image is None:
+                                raise ValidationDomainError(
+                                    "External image ingestion is disabled by store configuration.",
+                                    code="EXTERNAL_IMAGE_INGESTION_DISABLED",
+                                )
+                            old_asset = (
+                                await repo.get_media_asset_by_id(locked_product.image_media_id)
+                                if locked_product.image_media_id is not None
+                                else None
+                            )
+                            new_asset = CatalogueMediaAssetModel(
+                                id=uuid4(),
+                                product_id=locked_product.id,
+                                storage_provider=prepared_image.stored.provider,
+                                storage_key=prepared_image.stored.storage_key,
+                                original_filename=prepared_image.validated.original_filename,
+                                content_type=prepared_image.stored.content_type,
+                                size_bytes=prepared_image.stored.size_bytes,
+                                sha256_checksum=prepared_image.stored.sha256_checksum,
+                                public_url=prepared_image.stored.public_url,
+                                uploaded_by_user_id=actor_user_id,
+                                created_at=reviewed_at,
+                                source_provider=prepared_image.source_provider,
+                                source_external_id=prepared_image.source_external_id,
+                                source_license=prepared_image.validated.source_license,
+                                source_attribution=prepared_image.validated.source_attribution,
+                                source_url=prepared_image.validated.source_url,
+                            )
+                            await repo.add_media_asset(new_asset)
+                            locked_product.image_media_id = new_asset.id
+                            locked_product.image_url = prepared_image.stored.public_url
+                            if (
+                                old_asset is not None
+                                and old_asset.storage_key != new_asset.storage_key
+                            ):
+                                old_storage_key_to_retire = old_asset.storage_key
+                                await repo.delete_media_asset(old_asset)
+                            audit_after: Any = {
+                                "media_asset_id": str(new_asset.id),
+                                "source_license": new_asset.source_license,
+                                "source_attribution": new_asset.source_attribution,
+                                "sha256_checksum": new_asset.sha256_checksum,
+                            }
+                        else:
+                            self._apply_non_image_field(
+                                locked_product,
+                                EnrichableFieldName(field_row.field_name),
+                                field_row.proposed_value,
+                            )
+                            audit_after = _compact_audit_value(field_row.proposed_value)
+                        field_row.review_status = EnrichmentFieldReviewStatus.APPROVED.value
+                        field_row.applied_at = reviewed_at
+                        applied_any = True
+                    else:
+                        field_row.review_status = EnrichmentFieldReviewStatus.REJECTED.value
+                        audit_after = _compact_audit_value(field_row.existing_value)
+
+                    field_row.reviewed_by_user_id = actor_user_id
+                    field_row.reviewed_at = reviewed_at
+                    field_audit_summaries.append(
+                        {
+                            "field_name": field_row.field_name,
+                            "decision": action,
+                            "before_value": _compact_audit_value(field_row.existing_value),
+                            "after_value": audit_after,
+                        }
+                    )
+
+                if applied_any:
+                    locked_product.updated_at = reviewed_at
+
+                previous_status = locked_enrichment.status
+                locked_enrichment.status = _compute_parent_status(fields).value
+                locked_enrichment.reviewed_at = reviewed_at
+                locked_enrichment.reviewed_by_user_id = actor_user_id
+                locked_enrichment.updated_at = reviewed_at
+
+                await audit_repo.add_entry(
+                    AuditLogModel(
+                        id=uuid4(),
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role.value,
+                        action="CATALOGUE_ENRICHMENT_REVIEWED",
+                        entity_type="catalogue_enrichment",
+                        entity_id=locked_enrichment.id,
+                        before_state={"status": previous_status},
+                        after_state={
+                            "enrichment_id": str(locked_enrichment.id),
+                            "product_id": str(locked_product.id),
+                            "provider": locked_enrichment.provider,
+                            "provider_product_id": locked_enrichment.provider_product_id,
+                            "barcode": locked_enrichment.barcode,
+                            "status": locked_enrichment.status,
+                            "decisions": field_audit_summaries,
+                        },
+                        ip_address=normalize_ip_for_inet(ip_address),
+                        request_id=truncate_request_id(request_id),
+                        created_at=reviewed_at,
+                    )
+                )
+                await uow.commit()
+                response = self._build_detail_response(locked_enrichment, locked_product, fields)
+        except Exception:
+            if prepared_image is not None:
+                await self._compensate_uploaded_image(prepared_image.stored.storage_key)
+            raise
+
+        if old_storage_key_to_retire and self._media_storage is not None:
+            try:
+                await self._media_storage.delete_object(old_storage_key_to_retire)
+            except Exception:
+                logger.warning(
+                    "catalogue.enrichment.old_media_cleanup_failed",
+                    extra={"storage_key": old_storage_key_to_retire},
+                )
+
+        return response
+
+    async def _compensate_uploaded_image(self, storage_key: str) -> None:
+        if self._media_storage is None:
+            return
+        try:
+            await self._media_storage.delete_object(storage_key)
+        except Exception:
+            logger.warning(
+                "catalogue.enrichment.compensation_delete_failed",
+                extra={"storage_key": storage_key},
+            )
+
+    def _validate_decisions(
+        self,
+        fields_by_name: dict[str, CatalogueEnrichmentFieldModel],
+        decisions: list[EnrichmentFieldReviewDecision],
+    ) -> list[tuple[CatalogueEnrichmentFieldModel, str]]:
+        decisions_to_apply: list[tuple[CatalogueEnrichmentFieldModel, str]] = []
+        for decision in decisions:
+            field_row = fields_by_name.get(decision.field_name.value)
+            if field_row is None:
+                raise ValidationDomainError(
+                    f"Field '{decision.field_name.value}' is not present in enrichment.",
+                    code="ENRICHMENT_FIELD_NOT_FOUND",
+                )
+
+            target_review = (
+                EnrichmentFieldReviewStatus.APPROVED.value
+                if decision.decision == "APPROVE"
+                else EnrichmentFieldReviewStatus.REJECTED.value
+            )
+            if field_row.review_status == target_review:
+                continue
+            if field_row.review_status in {
+                EnrichmentFieldReviewStatus.APPROVED.value,
+                EnrichmentFieldReviewStatus.REJECTED.value,
+            }:
+                raise ConflictError(
+                    f"Field '{field_row.field_name}' already has terminal decision "
+                    f"'{field_row.review_status}'.",
+                    code="CONFLICTING_FIELD_DECISION",
+                )
+
+            if decision.decision == "APPROVE":
+                if field_row.validation_status != EnrichmentFieldValidationStatus.VALID.value:
+                    raise ValidationDomainError(
+                        f"Field '{field_row.field_name}' has validation status "
+                        f"'{field_row.validation_status}' and cannot be approved.",
+                        code="UNAPPROVABLE_ENRICHMENT_FIELD",
+                    )
+                if decision.field_name == EnrichableFieldName.IMAGE and (
+                    not self._allow_external_images
+                    or self._image_downloader is None
+                    or self._media_storage is None
+                ):
+                    raise ValidationDomainError(
+                        "External image ingestion is disabled by store configuration.",
+                        code="EXTERNAL_IMAGE_INGESTION_DISABLED",
+                    )
+
+            decisions_to_apply.append((field_row, decision.decision))
+        return decisions_to_apply
 
     async def reject_pending_enrichment(
         self,

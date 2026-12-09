@@ -6,8 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import Settings
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.auth.rate_limiter import PostgresSlidingWindowRateLimiter
+from app.modules.catalogue.enrichment.media_ingestion import SafeExternalImageDownloader
 from app.modules.catalogue.enrichment.provider import OpenFoodFactsProvider
 from app.modules.catalogue.enrichment.service import CatalogueEnrichmentService
+from app.modules.catalogue.storage import LocalMediaStorageProvider
 
 
 def _parse_csv_set(raw: str) -> frozenset[str]:
@@ -19,7 +21,7 @@ def build_catalogue_enrichment_service(
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> CatalogueEnrichmentService:
-    """Construct a CatalogueEnrichmentService with multi-instance rate limiting."""
+    """Construct a CatalogueEnrichmentService with multi-instance rate limiting and media I/O."""
     uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
     rate_limiter = PostgresSlidingWindowRateLimiter(
         uow_factory=uow_factory,
@@ -27,6 +29,8 @@ def build_catalogue_enrichment_service(
         window_seconds=settings.openfoodfacts_rate_limit_window_seconds,
         error_message="External catalogue enrichment rate limit exceeded. Try again later.",
     )
+    allowed_hosts = _parse_csv_set(settings.catalogue_enrichment_allowed_image_hosts)
+    allowed_licenses = _parse_csv_set(settings.catalogue_enrichment_allowed_image_licenses)
     provider = OpenFoodFactsProvider(
         base_url=settings.openfoodfacts_base_url,
         user_agent=settings.openfoodfacts_user_agent,
@@ -34,13 +38,24 @@ def build_catalogue_enrichment_service(
         max_retries=settings.openfoodfacts_max_retries,
         max_response_bytes=settings.openfoodfacts_max_response_bytes,
         allow_external_images=settings.catalogue_enrichment_allow_external_images,
-        allowed_image_hosts=_parse_csv_set(settings.catalogue_enrichment_allowed_image_hosts),
-        allowed_image_licenses=_parse_csv_set(settings.catalogue_enrichment_allowed_image_licenses),
+        allowed_image_hosts=allowed_hosts,
+        allowed_image_licenses=allowed_licenses,
         rate_limiter=rate_limiter,
+    )
+    media_storage = LocalMediaStorageProvider(settings.media_local_root or None)
+    image_downloader = SafeExternalImageDownloader(
+        allowed_hosts=allowed_hosts,
+        allowed_licenses=allowed_licenses,
+        max_bytes=settings.media_max_upload_bytes,
+        timeout_seconds=settings.openfoodfacts_timeout_seconds,
+        user_agent=settings.openfoodfacts_user_agent,
     )
     return CatalogueEnrichmentService(
         uow_factory=uow_factory,
         provider=provider,
+        media_storage=media_storage,
+        image_downloader=image_downloader,
+        allow_external_images=settings.catalogue_enrichment_allow_external_images,
         snapshot_retention_days=settings.catalogue_enrichment_snapshot_retention_days,
     )
 

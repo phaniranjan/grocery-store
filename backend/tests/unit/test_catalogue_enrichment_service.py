@@ -185,6 +185,9 @@ class _MemoryEnrichmentRepo:
     async def add_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
         self._state.media_assets[asset.id] = asset
 
+    async def delete_media_asset(self, asset: CatalogueMediaAssetModel) -> None:
+        self._state.media_assets.pop(asset.id, None)
+
     async def purge_expired_raw_snapshots(self, *, cutoff: datetime, batch_size: int) -> int:
         _ = (cutoff, batch_size)
         return 0
