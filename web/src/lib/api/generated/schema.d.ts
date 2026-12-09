@@ -296,6 +296,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List notification delivery statuses and operational queue counts */
+        get: operations["list_admin_notifications_api_v1_admin_notifications_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/notifications/{notification_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect a notification's delivery attempts and linked outbox job state */
+        get: operations["get_admin_notification_detail_api_v1_admin_notifications__notification_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/notifications/{notification_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Safely requeue a failed or dead-lettered notification for delivery */
+        post: operations["retry_admin_notification_api_v1_admin_notifications__notification_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/orders": {
         parameters: {
             query?: never;
@@ -1504,6 +1555,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications/consent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record explicit customer marketing consent or withdrawal */
+        post: operations["record_marketing_consent_api_v1_notifications_consent_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications/devices": {
         parameters: {
             query?: never;
@@ -1536,6 +1604,41 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List authenticated customer's notification history */
+        get: operations["list_customer_notification_history_api_v1_notifications_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Retrieve authenticated customer notification preferences and marketing consent */
+        get: operations["get_notification_preferences_api_v1_notifications_preferences_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update email notification preference and/or marketing consent */
+        patch: operations["update_notification_preferences_api_v1_notifications_preferences_patch"];
         trace?: never;
     };
     "/api/v1/orders": {
@@ -2039,6 +2142,173 @@ export interface components {
             status: components["schemas"]["RefundStatus"];
             /** Stripe Refund Id */
             stripe_refund_id: string | null;
+        };
+        /**
+         * AdminNotificationAttemptResponse
+         * @description Operational view of one delivery attempt against an outbound notification.
+         */
+        AdminNotificationAttemptResponse: {
+            /** Attempt Number */
+            attempt_number: number;
+            /**
+             * Attempted At
+             * Format: date-time
+             */
+            attempted_at: string;
+            /** Error Message */
+            error_message?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Provider Name */
+            provider_name: string;
+            status: components["schemas"]["DeliveryAttemptStatus"];
+        };
+        /**
+         * AdminNotificationDetailResponse
+         * @description Full manager inspection payload including delivery attempts and outbox state.
+         */
+        AdminNotificationDetailResponse: {
+            /** Attempts */
+            attempts: number;
+            /** Can Retry */
+            can_retry: boolean;
+            category: components["schemas"]["NotificationCategory"];
+            channel: components["schemas"]["NotificationChannel"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Customer Id */
+            customer_id?: string | null;
+            /** Delivery Attempts */
+            delivery_attempts?: components["schemas"]["AdminNotificationAttemptResponse"][];
+            /** Event Type */
+            event_type: string;
+            /** Failed At */
+            failed_at?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Last Error */
+            last_error?: string | null;
+            /** Order Id */
+            order_id?: string | null;
+            /** Order Number */
+            order_number?: string | null;
+            /** Outbox Attempts */
+            outbox_attempts?: number | null;
+            /** Outbox Job Id */
+            outbox_job_id?: string | null;
+            /** Outbox Max Attempts */
+            outbox_max_attempts?: number | null;
+            /** Outbox Next Retry At */
+            outbox_next_retry_at?: string | null;
+            outbox_status?: components["schemas"]["OutboxJobStatus"] | null;
+            /** Recipient Domain */
+            recipient_domain?: string | null;
+            /** Sent At */
+            sent_at?: string | null;
+            /** Skip Reason */
+            skip_reason?: string | null;
+            status: components["schemas"]["NotificationStatus"];
+            /** Subject */
+            subject: string;
+            /** Summary */
+            summary: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * AdminNotificationListResponse
+         * @description Paginated operational notification list with status counts.
+         */
+        AdminNotificationListResponse: {
+            /** Dead Letter Count */
+            dead_letter_count: number;
+            /** Failed Count */
+            failed_count: number;
+            /** Items */
+            items: components["schemas"]["AdminNotificationSummaryResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Pending Count */
+            pending_count: number;
+            /** Sent Count */
+            sent_count: number;
+            /** Skipped Count */
+            skipped_count: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminNotificationRetryResponse
+         * @description Result returned when a Store Manager+ requeues a failed notification.
+         */
+        AdminNotificationRetryResponse: {
+            notification: components["schemas"]["AdminNotificationDetailResponse"];
+            /** Requeued */
+            requeued: boolean;
+        };
+        /**
+         * AdminNotificationSummaryResponse
+         * @description Manager-facing summary row for notification monitoring and recovery.
+         */
+        AdminNotificationSummaryResponse: {
+            /** Attempts */
+            attempts: number;
+            /** Can Retry */
+            can_retry: boolean;
+            category: components["schemas"]["NotificationCategory"];
+            channel: components["schemas"]["NotificationChannel"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Customer Id */
+            customer_id?: string | null;
+            /** Event Type */
+            event_type: string;
+            /** Failed At */
+            failed_at?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Last Error */
+            last_error?: string | null;
+            /** Order Id */
+            order_id?: string | null;
+            /** Order Number */
+            order_number?: string | null;
+            /** Outbox Job Id */
+            outbox_job_id?: string | null;
+            /** Recipient Domain */
+            recipient_domain?: string | null;
+            /** Sent At */
+            sent_at?: string | null;
+            /** Skip Reason */
+            skip_reason?: string | null;
+            status: components["schemas"]["NotificationStatus"];
+            /** Subject */
+            subject: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /**
          * AdminOrderStatusTransitionRequest
@@ -3082,6 +3352,51 @@ export interface components {
             line_2: string | null;
         };
         /**
+         * CustomerNotificationHistoryResponse
+         * @description Paginated customer notification history.
+         */
+        CustomerNotificationHistoryResponse: {
+            /** Items */
+            items: components["schemas"]["CustomerNotificationItemResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * CustomerNotificationItemResponse
+         * @description Sanitized customer-visible notification record (omits internal provider errors/PII).
+         */
+        CustomerNotificationItemResponse: {
+            category: components["schemas"]["NotificationCategory"];
+            channel: components["schemas"]["NotificationChannel"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Event Type */
+            event_type: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Order Id */
+            order_id?: string | null;
+            /** Order Number */
+            order_number?: string | null;
+            /** Sent At */
+            sent_at?: string | null;
+            status: components["schemas"]["NotificationStatus"];
+            /** Subject */
+            subject: string;
+            /** Summary */
+            summary: string;
+        };
+        /**
          * CustomerOrderCancelRequest
          * @description Optional cancellation reason submitted when a customer cancels an order before cutoff.
          */
@@ -3256,6 +3571,12 @@ export interface components {
             order_id: string;
             outcome: components["schemas"]["DeliveryAttemptOutcome"];
         };
+        /**
+         * DeliveryAttemptStatus
+         * @description Outcome of a single external provider dispatch attempt.
+         * @enum {string}
+         */
+        DeliveryAttemptStatus: "SUCCEEDED" | "FAILED" | "SKIPPED";
         /**
          * DeliveryCompleteRequest
          * @description Request payload recording drop-off completion or a failed delivery attempt.
@@ -4021,6 +4342,90 @@ export interface components {
          */
         LoyaltyTransactionType: "EARN" | "REDEEM" | "REDEEM_RESTORE" | "EARN_REVERSAL" | "ADMIN_ADJUSTMENT";
         /**
+         * MarketingConsentActionRequest
+         * @description Explicit opt-in or withdrawal request for customer marketing emails.
+         */
+        MarketingConsentActionRequest: {
+            /** Consent Granted */
+            consent_granted: boolean;
+            /**
+             * Source
+             * @default NOTIFICATIONS_PAGE
+             */
+            source: string;
+        };
+        /**
+         * MarketingConsentHistoryItemResponse
+         * @description Immutable audit entry recording a customer's marketing consent change.
+         */
+        MarketingConsentHistoryItemResponse: {
+            /** Consent Granted */
+            consent_granted: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Source */
+            source: string;
+        };
+        /**
+         * NotificationCategory
+         * @description Strict separation between transactional and marketing customer communications.
+         * @enum {string}
+         */
+        NotificationCategory: "TRANSACTIONAL" | "MARKETING";
+        /**
+         * NotificationChannel
+         * @description Supported customer notification delivery channels.
+         * @enum {string}
+         */
+        NotificationChannel: "EMAIL";
+        /**
+         * NotificationPreferencesResponse
+         * @description Customer's separated transactional preference and marketing consent state.
+         */
+        NotificationPreferencesResponse: {
+            /** Consent History */
+            consent_history?: components["schemas"]["MarketingConsentHistoryItemResponse"][];
+            /**
+             * Customer Id
+             * Format: uuid
+             */
+            customer_id: string;
+            /** Marketing Consent Granted At */
+            marketing_consent_granted_at?: string | null;
+            /** Marketing Consent Source */
+            marketing_consent_source?: string | null;
+            /** Marketing Consent Withdrawn At */
+            marketing_consent_withdrawn_at?: string | null;
+            /** Marketing Email Consent */
+            marketing_email_consent: boolean;
+            /**
+             * Push Notifications Supported
+             * @default false
+             */
+            push_notifications_supported: boolean;
+            /** Transactional Email Enabled */
+            transactional_email_enabled: boolean;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * NotificationStatus
+         * @description Delivery lifecycle state for persisted notification records.
+         * @enum {string}
+         */
+        NotificationStatus: "PENDING" | "SENT" | "FAILED" | "DEAD_LETTER" | "SKIPPED";
+        /**
          * OrderDetailResponse
          * @description Full order aggregate detail including line items, fulfilment, history, and payment.
          */
@@ -4425,6 +4830,12 @@ export interface components {
             /** Version */
             version: number;
         };
+        /**
+         * OutboxJobStatus
+         * @description Outbox job lifecycle states matching outbox_jobs.status check constraint.
+         * @enum {string}
+         */
+        OutboxJobStatus: "PENDING" | "PROCESSING" | "SENT" | "DEAD_LETTER";
         /**
          * PasswordResetConfirmRequest
          * @description Single-use password-reset confirmation payload.
@@ -6232,6 +6643,18 @@ export interface components {
             phone?: string | null;
         };
         /**
+         * UpdateNotificationPreferencesRequest
+         * @description Partial update payload for a customer's email preferences and marketing consent.
+         */
+        UpdateNotificationPreferencesRequest: {
+            /** Consent Source */
+            consent_source?: string | null;
+            /** Marketing Email Consent */
+            marketing_email_consent?: boolean | null;
+            /** Transactional Email Enabled */
+            transactional_email_enabled?: boolean | null;
+        };
+        /**
          * UserRole
          * @description Role-based access control levels defined in the platform architecture.
          * @enum {string}
@@ -6981,6 +7404,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LoyaltyTransactionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_notifications_api_v1_admin_notifications_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["NotificationStatus"] | null;
+                category?: components["schemas"]["NotificationCategory"] | null;
+                event_type?: string | null;
+                order_id?: string | null;
+                customer_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminNotificationListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_notification_detail_api_v1_admin_notifications__notification_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notification_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminNotificationDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_admin_notification_api_v1_admin_notifications__notification_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notification_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminNotificationRetryResponse"];
                 };
             };
             /** @description Validation Error */
@@ -9815,6 +10337,39 @@ export interface operations {
             };
         };
     };
+    record_marketing_consent_api_v1_notifications_consent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketingConsentActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationPreferencesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     register_device_token_api_v1_notifications_devices_post: {
         parameters: {
             query?: never;
@@ -9865,6 +10420,92 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_customer_notification_history_api_v1_notifications_history_get: {
+        parameters: {
+            query?: {
+                category?: components["schemas"]["NotificationCategory"] | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerNotificationHistoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_notification_preferences_api_v1_notifications_preferences_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationPreferencesResponse"];
+                };
+            };
+        };
+    };
+    update_notification_preferences_api_v1_notifications_preferences_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateNotificationPreferencesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationPreferencesResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

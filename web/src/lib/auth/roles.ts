@@ -125,6 +125,14 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
     implemented: true,
   },
   {
+    id: "notifications",
+    label: "Notifications",
+    href: "/admin/notifications",
+    description: "Transactional and marketing email delivery status, failures, and retries",
+    allowedRoles: MANAGER_ROLES,
+    implemented: true,
+  },
+  {
     id: "refunds",
     label: "Refunds",
     href: "/admin/refunds",

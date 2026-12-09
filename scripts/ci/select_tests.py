@@ -124,6 +124,17 @@ CATALOGUE_MEDIA_L3 = (
     "specs/customer-journey-gaps.spec.ts",
 )
 
+ENGAGEMENT_NOTIFICATIONS_L2 = (
+    "tests/integration/test_notifications_engagement_postgres.py",
+    "tests/integration/test_outbox_postgres.py",
+    "tests/integration/test_customers_postgres.py",
+)
+ENGAGEMENT_NOTIFICATIONS_L3 = (
+    "specs/smoke.spec.ts",
+    "specs/notifications-engagement.spec.ts",
+    "specs/admin-foundation-rbac.spec.ts",
+)
+
 FULL_ESCALATION_PREFIXES = (
     "backend/app/core/",
     "backend/app/db/",
@@ -299,6 +310,21 @@ def _match_domain(path: str) -> tuple[set[str], set[str], list[str], bool]:
         l2.update(FINANCIAL_L2)
         l3.update(FINANCIAL_L3)
         domains.append("financial_checkout")
+
+    if (
+        path.startswith("backend/app/modules/notifications/")
+        or path == "backend/app/api/v1/notifications.py"
+        or path.startswith("web/src/lib/notifications/")
+        or path.startswith("web/src/app/api/notifications/")
+        or path.startswith("web/src/app/api/admin/notifications/")
+        or path.startswith("web/src/app/(storefront)/account/notifications/")
+        or path.startswith("web/src/app/(admin)/admin/notifications/")
+        or path == "web/src/components/storefront/account-notifications-workspace.tsx"
+        or path.startswith("web/src/components/admin/notifications/")
+    ):
+        l2.update(ENGAGEMENT_NOTIFICATIONS_L2)
+        l3.update(ENGAGEMENT_NOTIFICATIONS_L3)
+        domains.append("engagement_notifications")
 
     if (
         path.startswith("backend/app/modules/orders/")

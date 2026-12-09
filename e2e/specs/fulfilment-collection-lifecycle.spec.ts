@@ -159,7 +159,7 @@ test.describe("3D.3: Fulfilment Lifecycle — Click & Collect Staging, Handover 
       );
       expect(customerEmails).toHaveLength(4);
       const subjects = customerEmails.map((m) => m.subject);
-      expect(subjects).toContain(`Order ${order.order_number} confirmed`);
+      expect(subjects).toContain(`Payment received & order ${order.order_number} confirmed`);
       expect(subjects).toContain(`Order ${order.order_number} has been packed`);
       expect(subjects).toContain(`Order ${order.order_number} is ready for collection`);
       expect(subjects).toContain(`Order ${order.order_number} collected`);

@@ -500,7 +500,7 @@ class ReturnsRefundsService:
             profile = await repo.get_customer_profile_by_user_id(user_id)
             if profile is None:
                 raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
-            _, req = await self._lock_order_then_refund_request(repo, request_id)
+            order, req = await self._lock_order_then_refund_request(repo, request_id)
             if req.customer_id != profile.id:
                 raise NotFoundError("Refund request not found.", code="REFUND_REQUEST_NOT_FOUND")
             if req.status != RefundRequestStatus.REQUESTED.value:
@@ -530,6 +530,25 @@ class ReturnsRefundsService:
                     after_state={"status": req.status, "resolution_note": req.resolution_note},
                     ip_address=ip_address,
                     request_id=request_id_hdr,
+                    created_at=now,
+                )
+            )
+            await repo.enqueue_outbox_job_idempotent(
+                OutboxJobModel(
+                    id=uuid4(),
+                    job_type="SEND_EMAIL",
+                    dedupe_key=f"refund_request_cancelled:{req.id}",
+                    payload={
+                        "event": "REFUND_REQUEST_CANCELLED",
+                        "order_id": str(order.id),
+                        "order_number": order.order_number,
+                        "customer_id": str(order.customer_id),
+                        "request_number": req.request_number,
+                    },
+                    next_retry_at=now,
+                    status="PENDING",
+                    attempts=0,
+                    max_attempts=5,
                     created_at=now,
                 )
             )
@@ -623,7 +642,7 @@ class ReturnsRefundsService:
         now = self._now_fn()
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
-            _, req = await self._lock_order_then_refund_request(repo, request_id)
+            order, req = await self._lock_order_then_refund_request(repo, request_id)
             validate_refund_request_transition(req.status, RefundRequestStatus.UNDER_REVIEW)
 
             prev = req.status
@@ -653,6 +672,25 @@ class ReturnsRefundsService:
                     },
                     ip_address=ip_address,
                     request_id=req_trace_id,
+                    created_at=now,
+                )
+            )
+            await repo.enqueue_outbox_job_idempotent(
+                OutboxJobModel(
+                    id=uuid4(),
+                    job_type="SEND_EMAIL",
+                    dedupe_key=f"refund_request_under_review:{req.id}",
+                    payload={
+                        "event": "REFUND_REQUEST_UNDER_REVIEW",
+                        "order_id": str(order.id),
+                        "order_number": order.order_number,
+                        "customer_id": str(order.customer_id),
+                        "request_number": req.request_number,
+                    },
+                    next_retry_at=now,
+                    status="PENDING",
+                    attempts=0,
+                    max_attempts=5,
                     created_at=now,
                 )
             )
@@ -1500,6 +1538,27 @@ class ReturnsRefundsService:
                     target_refund.stripe_refund_id = stripe_result.stripe_refund_id
                     target_refund.locked_by = None
                     target_refund.lease_expires_at = None
+                if order is not None:
+                    await repo.enqueue_outbox_job_idempotent(
+                        OutboxJobModel(
+                            id=uuid4(),
+                            job_type="SEND_EMAIL",
+                            dedupe_key=f"refund_request_approved:{req.id}",
+                            payload={
+                                "event": "REFUND_REQUEST_APPROVED",
+                                "order_id": str(order.id),
+                                "order_number": order.order_number,
+                                "customer_id": str(order.customer_id),
+                                "request_number": req.request_number,
+                                "refund_amount": f"{task.amount_eur:.2f}",
+                            },
+                            next_retry_at=now,
+                            status="PENDING",
+                            attempts=0,
+                            max_attempts=5,
+                            created_at=now,
+                        )
+                    )
                 if idem is not None and idem.status == IdempotencyStatus.IN_PROGRESS.value:
                     idem.response_status = 202
                 resp = await self._hydrate_refund_request(repo, req)
@@ -1935,6 +1994,27 @@ class ReturnsRefundsService:
                     created_at=now,
                 )
             )
+            order = await repo.get_order_by_id(ret.order_id)
+            if order is not None:
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"return_cancelled:{ret.id}",
+                        payload={
+                            "event": "RETURN_CANCELLED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "return_number": ret.return_number,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=now,
+                    )
+                )
             result = await self._hydrate_return(repo, ret)
             await uow.commit()
             return result
@@ -2077,6 +2157,27 @@ class ReturnsRefundsService:
                     created_at=now,
                 )
             )
+            order = await repo.get_order_by_id(ret.order_id)
+            if order is not None:
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"return_rejected:{ret.id}",
+                        payload={
+                            "event": "RETURN_REJECTED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "return_number": ret.return_number,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=now,
+                    )
+                )
             result = await self._hydrate_return(repo, ret)
             await uow.commit()
             return result
@@ -2204,6 +2305,27 @@ class ReturnsRefundsService:
                     created_at=now,
                 )
             )
+            order = await repo.get_order_by_id(ret.order_id)
+            if order is not None:
+                await repo.enqueue_outbox_job_idempotent(
+                    OutboxJobModel(
+                        id=uuid4(),
+                        job_type="SEND_EMAIL",
+                        dedupe_key=f"return_received:{ret.id}",
+                        payload={
+                            "event": "RETURN_RECEIVED",
+                            "order_id": str(order.id),
+                            "order_number": order.order_number,
+                            "customer_id": str(order.customer_id),
+                            "return_number": ret.return_number,
+                        },
+                        next_retry_at=now,
+                        status="PENDING",
+                        attempts=0,
+                        max_attempts=5,
+                        created_at=now,
+                    )
+                )
             resp = await self._hydrate_return(repo, ret)
             await self._complete_idempotency(
                 repo,

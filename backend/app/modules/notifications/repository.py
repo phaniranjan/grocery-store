@@ -7,14 +7,25 @@ from sqlalchemy import CursorResult, case, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.modules.audit.models import AuditLogModel
 from app.modules.auth.models import UserModel
 from app.modules.customers.models import CustomerProfileModel
-from app.modules.notifications.models import DeviceTokenModel, OutboxJobModel
+from app.modules.notifications.models import (
+    CustomerNotificationPreferenceModel,
+    DeviceTokenModel,
+    MarketingConsentHistoryModel,
+    NotificationChannel,
+    NotificationDeliveryAttemptModel,
+    NotificationModel,
+    NotificationStatus,
+    OutboxJobModel,
+)
 from app.modules.notifications.schemas import (
     OutboxHealthMetrics,
     OutboxJobStatus,
     OutboxReapResult,
 )
+from app.modules.orders.models import OrderModel
 
 
 class OutboxRepository(Protocol):
@@ -56,6 +67,99 @@ class OutboxWorkerRepository(OutboxRepository, Protocol):
     async def get_customer_email(self, customer_id: UUID) -> tuple[str, bool] | None: ...
 
     async def get_user_email(self, user_id: UUID) -> tuple[str, bool] | None: ...
+
+
+class CustomerNotificationRepository(Protocol):
+    """Persistence contract for preferences, consent history, notification records, and attempts."""
+
+    async def get_customer_profile_by_user_id(
+        self, user_id: UUID, *, for_update: bool = False
+    ) -> CustomerProfileModel | None: ...
+
+    async def get_customer_profile_by_id(
+        self, customer_id: UUID, *, for_update: bool = False
+    ) -> CustomerProfileModel | None: ...
+
+    async def get_user_by_id(self, user_id: UUID) -> UserModel | None: ...
+
+    async def order_exists(self, order_id: UUID) -> bool: ...
+
+    async def get_preference_by_customer_id(
+        self, customer_id: UUID, *, for_update: bool = False
+    ) -> CustomerNotificationPreferenceModel | None: ...
+
+    async def ensure_preference(
+        self,
+        customer_id: UUID,
+        *,
+        now: datetime,
+        default_marketing_consent: bool = False,
+        for_update: bool = False,
+    ) -> CustomerNotificationPreferenceModel: ...
+
+    async def list_consent_history(
+        self, customer_id: UUID, *, limit: int = 25
+    ) -> list[MarketingConsentHistoryModel]: ...
+
+    async def add_consent_history(
+        self, entry: MarketingConsentHistoryModel
+    ) -> MarketingConsentHistoryModel: ...
+
+    async def add_audit_log(self, entry: AuditLogModel) -> None: ...
+
+    async def get_or_create_notification_for_outbox(
+        self,
+        *,
+        idempotency_key: str,
+        notification: NotificationModel,
+    ) -> NotificationModel: ...
+
+    async def get_notification_by_id(
+        self, notification_id: UUID, *, for_update: bool = False
+    ) -> NotificationModel | None: ...
+
+    async def get_notification_by_outbox_job_id(
+        self, outbox_job_id: UUID, *, for_update: bool = False
+    ) -> NotificationModel | None: ...
+
+    async def add_delivery_attempt(
+        self, attempt: NotificationDeliveryAttemptModel
+    ) -> NotificationDeliveryAttemptModel: ...
+
+    async def list_delivery_attempts(
+        self, notification_id: UUID
+    ) -> list[NotificationDeliveryAttemptModel]: ...
+
+    async def list_notifications_for_customer(
+        self,
+        customer_id: UUID,
+        *,
+        category: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[NotificationModel], int]: ...
+
+    async def list_admin_notifications(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        event_type: str | None = None,
+        order_id: UUID | None = None,
+        customer_id: UUID | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> tuple[list[NotificationModel], int, dict[str, int]]: ...
+
+    async def get_outbox_job_by_id(
+        self, job_id: UUID, *, for_update: bool = False
+    ) -> OutboxJobModel | None: ...
+
+    async def enqueue_outbox_job(self, job: OutboxJobModel) -> bool: ...
+
+    async def mark_dead_letter_for_outbox_job(
+        self, outbox_job_id: UUID, *, now: datetime, reason: str
+    ) -> None: ...
 
 
 class DeviceTokenRepository(Protocol):
@@ -203,6 +307,9 @@ class SqlAlchemyOutboxRepository:
         if job.attempts >= job.max_attempts:
             job.status = OutboxJobStatus.DEAD_LETTER.value
             job.dead_lettered_at = now
+            await self._sync_notification_dead_letter(
+                [job.id], now=now, error_message=job.last_error
+            )
             await self._session.flush()
             return "DEAD_LETTER"
 
@@ -226,6 +333,7 @@ class SqlAlchemyOutboxRepository:
         stuck_jobs = list((await self._session.scalars(stmt)).all())
         reclaimed = 0
         dead_lettered = 0
+        dead_letter_ids: list[UUID] = []
         for job in stuck_jobs:
             job.attempts += 1
             job.locked_by = None
@@ -236,17 +344,50 @@ class SqlAlchemyOutboxRepository:
                 job.dead_lettered_at = now
                 job.last_error = job.last_error or "Worker lease expired after max attempts."
                 dead_lettered += 1
+                dead_letter_ids.append(job.id)
             else:
                 job.status = OutboxJobStatus.PENDING.value
                 job.next_retry_at = now
                 job.last_error = "Worker lease expired; reclaimed for retry."
                 reclaimed += 1
+        if dead_letter_ids:
+            await self._sync_notification_dead_letter(
+                dead_letter_ids,
+                now=now,
+                error_message="Worker lease expired after max attempts.",
+            )
         if stuck_jobs:
             await self._session.flush()
         return OutboxReapResult(
             reclaimed_to_pending=reclaimed,
             moved_to_dead_letter=dead_lettered,
         )
+
+    async def _sync_notification_dead_letter(
+        self,
+        job_ids: list[UUID],
+        *,
+        now: datetime,
+        error_message: str,
+    ) -> None:
+        if not job_ids:
+            return
+        stmt = (
+            update(NotificationModel)
+            .where(
+                NotificationModel.outbox_job_id.in_(job_ids),
+                NotificationModel.status.in_(
+                    [NotificationStatus.PENDING.value, NotificationStatus.FAILED.value]
+                ),
+            )
+            .values(
+                status=NotificationStatus.DEAD_LETTER.value,
+                last_error=error_message[:2000],
+                failed_at=now,
+                updated_at=now,
+            )
+        )
+        await self._session.execute(stmt)
 
     async def get_health_metrics(self, *, now: datetime) -> OutboxHealthMetrics:
         """Return aggregate status counts and expired-lease count for monitoring."""
@@ -321,6 +462,345 @@ class SqlAlchemyOutboxRepository:
             return None
         email, is_active = row
         return str(email), bool(is_active and not str(email).endswith("@anonymized.local"))
+
+
+class SqlAlchemyCustomerNotificationRepository:
+    """Async SQLAlchemy repository for customer preferences, consent history, and notifications."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_customer_profile_by_user_id(
+        self, user_id: UUID, *, for_update: bool = False
+    ) -> CustomerProfileModel | None:
+        stmt = select(CustomerProfileModel).where(CustomerProfileModel.user_id == user_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def get_customer_profile_by_id(
+        self, customer_id: UUID, *, for_update: bool = False
+    ) -> CustomerProfileModel | None:
+        stmt = select(CustomerProfileModel).where(CustomerProfileModel.id == customer_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def get_user_by_id(self, user_id: UUID) -> UserModel | None:
+        stmt = select(UserModel).where(UserModel.id == user_id)
+        return (await self._session.scalars(stmt)).first()
+
+    async def order_exists(self, order_id: UUID) -> bool:
+        stmt = select(OrderModel.id).where(OrderModel.id == order_id)
+        return (await self._session.scalar(stmt)) is not None
+
+    async def get_preference_by_customer_id(
+        self, customer_id: UUID, *, for_update: bool = False
+    ) -> CustomerNotificationPreferenceModel | None:
+        stmt = select(CustomerNotificationPreferenceModel).where(
+            CustomerNotificationPreferenceModel.customer_id == customer_id
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def ensure_preference(
+        self,
+        customer_id: UUID,
+        *,
+        now: datetime,
+        default_marketing_consent: bool = False,
+        for_update: bool = False,
+    ) -> CustomerNotificationPreferenceModel:
+        existing = await self.get_preference_by_customer_id(customer_id, for_update=for_update)
+        if existing is not None:
+            return existing
+
+        dialect_name = self._session.bind.dialect.name if self._session.bind else ""
+        if dialect_name == "postgresql":
+            stmt = (
+                pg_insert(CustomerNotificationPreferenceModel)
+                .values(
+                    customer_id=customer_id,
+                    transactional_email_enabled=True,
+                    marketing_email_consent=default_marketing_consent,
+                    marketing_consent_granted_at=None,
+                    marketing_consent_withdrawn_at=None,
+                    marketing_consent_source=(
+                        "LEGACY_PROFILE" if default_marketing_consent else None
+                    ),
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[CustomerNotificationPreferenceModel.customer_id]
+                )
+            )
+            await self._session.execute(stmt)
+        else:
+            self._session.add(
+                CustomerNotificationPreferenceModel(
+                    customer_id=customer_id,
+                    transactional_email_enabled=True,
+                    marketing_email_consent=default_marketing_consent,
+                    marketing_consent_granted_at=None,
+                    marketing_consent_withdrawn_at=None,
+                    marketing_consent_source=(
+                        "LEGACY_PROFILE" if default_marketing_consent else None
+                    ),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await self._session.flush()
+
+        resolved = await self.get_preference_by_customer_id(customer_id, for_update=for_update)
+        assert resolved is not None
+        return resolved
+
+    async def list_consent_history(
+        self, customer_id: UUID, *, limit: int = 25
+    ) -> list[MarketingConsentHistoryModel]:
+        stmt = (
+            select(MarketingConsentHistoryModel)
+            .where(MarketingConsentHistoryModel.customer_id == customer_id)
+            .order_by(
+                MarketingConsentHistoryModel.recorded_at.desc(),
+                MarketingConsentHistoryModel.id.desc(),
+            )
+            .limit(limit)
+        )
+        return list((await self._session.scalars(stmt)).all())
+
+    async def add_consent_history(
+        self, entry: MarketingConsentHistoryModel
+    ) -> MarketingConsentHistoryModel:
+        self._session.add(entry)
+        await self._session.flush()
+        return entry
+
+    async def add_audit_log(self, entry: AuditLogModel) -> None:
+        self._session.add(entry)
+
+    async def get_or_create_notification_for_outbox(
+        self,
+        *,
+        idempotency_key: str,
+        notification: NotificationModel,
+    ) -> NotificationModel:
+        stmt = (
+            select(NotificationModel)
+            .where(NotificationModel.idempotency_key == idempotency_key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        existing = (await self._session.scalars(stmt)).first()
+        if existing is not None:
+            return existing
+
+        dialect_name = self._session.bind.dialect.name if self._session.bind else ""
+        if dialect_name == "postgresql":
+            ins = (
+                pg_insert(NotificationModel)
+                .values(
+                    id=notification.id,
+                    customer_id=notification.customer_id,
+                    user_id=notification.user_id,
+                    outbox_job_id=notification.outbox_job_id,
+                    category=notification.category,
+                    channel=notification.channel or NotificationChannel.EMAIL.value,
+                    event_type=notification.event_type,
+                    idempotency_key=idempotency_key,
+                    order_id=notification.order_id,
+                    order_number=notification.order_number,
+                    recipient_domain=notification.recipient_domain,
+                    subject=notification.subject,
+                    summary=notification.summary,
+                    status=notification.status or NotificationStatus.PENDING.value,
+                    skip_reason=notification.skip_reason,
+                    attempts=notification.attempts or 0,
+                    last_error=notification.last_error,
+                    sent_at=notification.sent_at,
+                    failed_at=notification.failed_at,
+                    created_at=notification.created_at,
+                    updated_at=notification.updated_at,
+                )
+                .on_conflict_do_nothing(index_elements=[NotificationModel.idempotency_key])
+            )
+            await self._session.execute(ins)
+        else:
+            self._session.add(notification)
+            await self._session.flush()
+
+        resolved = (await self._session.scalars(stmt)).first()
+        assert resolved is not None
+        return resolved
+
+    async def get_notification_by_id(
+        self, notification_id: UUID, *, for_update: bool = False
+    ) -> NotificationModel | None:
+        stmt = select(NotificationModel).where(NotificationModel.id == notification_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def get_notification_by_outbox_job_id(
+        self, outbox_job_id: UUID, *, for_update: bool = False
+    ) -> NotificationModel | None:
+        stmt = select(NotificationModel).where(NotificationModel.outbox_job_id == outbox_job_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def add_delivery_attempt(
+        self, attempt: NotificationDeliveryAttemptModel
+    ) -> NotificationDeliveryAttemptModel:
+        self._session.add(attempt)
+        await self._session.flush()
+        return attempt
+
+    async def list_delivery_attempts(
+        self, notification_id: UUID
+    ) -> list[NotificationDeliveryAttemptModel]:
+        stmt = (
+            select(NotificationDeliveryAttemptModel)
+            .where(NotificationDeliveryAttemptModel.notification_id == notification_id)
+            .order_by(
+                NotificationDeliveryAttemptModel.attempt_number.asc(),
+                NotificationDeliveryAttemptModel.attempted_at.asc(),
+            )
+        )
+        return list((await self._session.scalars(stmt)).all())
+
+    async def list_notifications_for_customer(
+        self,
+        customer_id: UUID,
+        *,
+        category: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[NotificationModel], int]:
+        filters = [NotificationModel.customer_id == customer_id]
+        if category is not None:
+            filters.append(NotificationModel.category == category)
+
+        total = int(
+            await self._session.scalar(select(func.count(NotificationModel.id)).where(*filters))
+            or 0
+        )
+        rows = list(
+            (
+                await self._session.scalars(
+                    select(NotificationModel)
+                    .where(*filters)
+                    .order_by(NotificationModel.created_at.desc(), NotificationModel.id.desc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+            ).all()
+        )
+        return rows, total
+
+    async def list_admin_notifications(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        event_type: str | None = None,
+        order_id: UUID | None = None,
+        customer_id: UUID | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> tuple[list[NotificationModel], int, dict[str, int]]:
+        filters = []
+        if status is not None:
+            filters.append(NotificationModel.status == status)
+        if category is not None:
+            filters.append(NotificationModel.category == category)
+        if event_type is not None:
+            filters.append(NotificationModel.event_type == event_type)
+        if order_id is not None:
+            filters.append(NotificationModel.order_id == order_id)
+        if customer_id is not None:
+            filters.append(NotificationModel.customer_id == customer_id)
+
+        total = int(
+            await self._session.scalar(select(func.count(NotificationModel.id)).where(*filters))
+            or 0
+        )
+        rows = list(
+            (
+                await self._session.scalars(
+                    select(NotificationModel)
+                    .where(*filters)
+                    .order_by(NotificationModel.created_at.desc(), NotificationModel.id.desc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+            ).all()
+        )
+        counts_stmt = select(
+            func.coalesce(
+                func.sum(
+                    case((NotificationModel.status == NotificationStatus.PENDING.value, 1), else_=0)
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case((NotificationModel.status == NotificationStatus.SENT.value, 1), else_=0)
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case((NotificationModel.status == NotificationStatus.FAILED.value, 1), else_=0)
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (NotificationModel.status == NotificationStatus.DEAD_LETTER.value, 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case((NotificationModel.status == NotificationStatus.SKIPPED.value, 1), else_=0)
+                ),
+                0,
+            ),
+        )
+        counts_row = (await self._session.execute(counts_stmt)).one()
+        counts = {
+            "PENDING": int(counts_row[0]),
+            "SENT": int(counts_row[1]),
+            "FAILED": int(counts_row[2]),
+            "DEAD_LETTER": int(counts_row[3]),
+            "SKIPPED": int(counts_row[4]),
+        }
+        return rows, total, counts
+
+    async def get_outbox_job_by_id(
+        self, job_id: UUID, *, for_update: bool = False
+    ) -> OutboxJobModel | None:
+        stmt = select(OutboxJobModel).where(OutboxJobModel.id == job_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.scalars(stmt)).first()
+
+    async def enqueue_outbox_job(self, job: OutboxJobModel) -> bool:
+        return await SqlAlchemyOutboxRepository(self._session).enqueue_idempotent(job)
+
+    async def mark_dead_letter_for_outbox_job(
+        self, outbox_job_id: UUID, *, now: datetime, reason: str
+    ) -> None:
+        await SqlAlchemyOutboxRepository(self._session)._sync_notification_dead_letter(
+            [outbox_job_id], now=now, error_message=reason
+        )
 
 
 class SqlAlchemyDeviceTokenRepository:

@@ -688,6 +688,17 @@ CREATE TABLE return_items (
 -- `enforce_return_inspection_exact_qty()`) enforce that once `return_requests.status = 'INSPECTED'`,
 -- every item satisfies `restockable_qty + damaged_qty + disposed_qty = received_qty`, and that
 -- non-`INSPECTED` returns retain zero breakdown quantities (`SQLSTATE 23514`).
+
+-- Increment 3G.10 (Migration `0012_customer_engagement` revising `0011_loyalty_and_rewards`):
+-- Adds customer engagement & notification tables:
+--   - `customer_notification_preferences` (1:1 per customer; `transactional_email_enabled`,
+--     `marketing_email_consent` default FALSE, `consent_granted_at`, `consent_withdrawn_at`,
+--     `consent_source`, `push_notifications_supported` FALSE placeholder)
+--   - `marketing_consent_history` (append-only consent transition ledger protected by
+--     PostgreSQL trigger `trg_marketing_consent_history_immutable`)
+--   - `notifications` (persisted intent before provider call, `uq_notifications_idempotency_key`,
+--     category/channel/status/attempts CHECK constraints, `outbox_job_id` link, `last_error`)
+--   - `notification_delivery_attempts` (immutable per-attempt dispatch log linked to `notifications`)
 ```
 
 ---
@@ -701,3 +712,8 @@ CREATE TABLE return_items (
 5. **Explicit Tax Configuration Guard**: `store_settings.delivery_vat_mode` and `store_settings.vat_rounding_mode` default to `NULL` with `tax_config_confirmed = FALSE`. Checkout is blocked until an administrator confirms accountant-approved settings (`OQ-03`, `OQ-04`).
 6. **Append-Only Audit Trail**: In production, the application PostgreSQL role is granted `SELECT, INSERT` only on `audit_logs` (no `UPDATE` or `DELETE` privileges), enforced alongside a `BEFORE UPDATE OR DELETE` PostgreSQL trigger rejecting mutations. Role provisioning and `SELECT, INSERT`-only privilege grants for `audit_logs` must be enforced by deployment/IaC rather than Alembic schema migrations.
 7. **6-Year Financial Retention vs. GDPR**: `orders`, `order_items`, `payments`, and `refunds` use `ON DELETE RESTRICT` referencing `customer_profiles`, allowing PII fields to be scrubbed in `users`/`customer_profiles`/`customer_addresses` without destroying tax/VAT accounting history.
+8. **Notification Privacy, Legacy Backfill & GDPR Scrubbing Retention Policy**:
+   - **Legacy Backfill (`0012_customer_engagement`)**: Existing `customer_profiles` backfill `customer_notification_preferences` without fabricating timestamps (`marketing_consent_granted_at = NULL`, `marketing_consent_source = 'LEGACY_PROFILE'` when opted in, `NULL` otherwise) and insert **zero** synthetic `marketing_consent_history` action rows.
+   - **`marketing_consent_history`**: Remains append-only (`BEFORE DELETE` always rejected); `trg_marketing_consent_history_immutable` permits `UPDATE` **solely** after `customer_profiles.anonymized_at IS NOT NULL` and strictly to erase identifying metadata (`ip_address = NULL`, `actor_user_id = NULL`, `request_id = NULL`) while preserving immutable consent evidence (`id`, `customer_id`, `consent_granted`, `source`, `recorded_at`).
+   - **`notifications` & `notification_delivery_attempts`**: Retain non-PII operational telemetry (`event_type`, `category`, `order_id`, `order_number`, `status`, `attempts`, timestamps, `provider_name`) while erasing/redacting personal or identifying content on GDPR anonymization (`user_id = NULL`, `recipient_domain = NULL`, `subject = '[REDACTED]'`, `summary = '[REDACTED]'`, `notifications.last_error = NULL`, `notification_delivery_attempts.error_message = NULL`). Live error sanitization also redacts email addresses at capture time.
+   - **`outbox_jobs.payload`**: Strips PII/secret keys (`email`, `to_email`, `encrypted_reset_token`, `pickup_code`, `fcm_tokens`, `driver_name`, `reason`, `resolution_note`, `subject`, `body`, `summary`) and clears `last_error` on GDPR anonymization.

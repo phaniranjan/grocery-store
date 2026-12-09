@@ -3,7 +3,14 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.modules.notifications.models import (
+    DeliveryAttemptStatus,
+    NotificationCategory,
+    NotificationChannel,
+    NotificationStatus,
+)
 
 
 class DevicePlatform(StrEnum):
@@ -59,6 +66,174 @@ class DeviceTokenResponse(BaseModel):
     platform: DevicePlatform
     is_active: bool
     last_seen_at: datetime
+
+
+class MarketingConsentHistoryItemResponse(BaseModel):
+    """Immutable audit entry recording a customer's marketing consent change."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    consent_granted: bool
+    source: str
+    recorded_at: datetime
+
+
+class NotificationPreferencesResponse(BaseModel):
+    """Customer's separated transactional preference and marketing consent state."""
+
+    customer_id: UUID
+    transactional_email_enabled: bool
+    marketing_email_consent: bool
+    marketing_consent_granted_at: datetime | None = None
+    marketing_consent_withdrawn_at: datetime | None = None
+    marketing_consent_source: str | None = None
+    push_notifications_supported: bool = False
+    updated_at: datetime
+    consent_history: list[MarketingConsentHistoryItemResponse] = Field(default_factory=list)
+
+
+def _normalize_consent_source(raw: str | None, *, default: str = "NOTIFICATIONS_PAGE") -> str:
+    if raw is None:
+        return default
+    cleaned = raw.strip().upper().replace(" ", "_")
+    if not cleaned:
+        return default
+    allowed_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    if any(ch not in allowed_chars for ch in cleaned):
+        raise ValueError(
+            "consent_source may only contain alphanumeric, underscore, or hyphen chars."
+        )
+    return cleaned[:64]
+
+
+class UpdateNotificationPreferencesRequest(BaseModel):
+    """Partial update payload for a customer's email preferences and marketing consent."""
+
+    transactional_email_enabled: bool | None = None
+    marketing_email_consent: bool | None = None
+    consent_source: str | None = Field(default=None, max_length=64)
+
+    @field_validator("consent_source")
+    @classmethod
+    def validate_consent_source(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_consent_source(value)
+
+    @model_validator(mode="after")
+    def require_at_least_one_setting(self) -> "UpdateNotificationPreferencesRequest":
+        if self.transactional_email_enabled is None and self.marketing_email_consent is None:
+            raise ValueError("At least one notification preference field must be provided.")
+        return self
+
+
+class MarketingConsentActionRequest(BaseModel):
+    """Explicit opt-in or withdrawal request for customer marketing emails."""
+
+    consent_granted: bool
+    source: str = Field(default="NOTIFICATIONS_PAGE", min_length=1, max_length=64)
+
+    @field_validator("source")
+    @classmethod
+    def validate_source(cls, value: str) -> str:
+        return _normalize_consent_source(value)
+
+
+class CustomerNotificationItemResponse(BaseModel):
+    """Sanitized customer-visible notification record (omits internal provider errors/PII)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    category: NotificationCategory
+    channel: NotificationChannel
+    event_type: str
+    order_id: UUID | None = None
+    order_number: str | None = None
+    subject: str
+    summary: str
+    status: NotificationStatus
+    sent_at: datetime | None = None
+    created_at: datetime
+
+
+class CustomerNotificationHistoryResponse(BaseModel):
+    """Paginated customer notification history."""
+
+    items: list[CustomerNotificationItemResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminNotificationAttemptResponse(BaseModel):
+    """Operational view of one delivery attempt against an outbound notification."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    attempt_number: int
+    provider_name: str
+    status: DeliveryAttemptStatus
+    error_message: str | None = None
+    attempted_at: datetime
+
+
+class AdminNotificationSummaryResponse(BaseModel):
+    """Manager-facing summary row for notification monitoring and recovery."""
+
+    id: UUID
+    customer_id: UUID | None = None
+    outbox_job_id: UUID | None = None
+    category: NotificationCategory
+    channel: NotificationChannel
+    event_type: str
+    order_id: UUID | None = None
+    order_number: str | None = None
+    recipient_domain: str | None = None
+    subject: str
+    status: NotificationStatus
+    skip_reason: str | None = None
+    attempts: int
+    last_error: str | None = None
+    sent_at: datetime | None = None
+    failed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    can_retry: bool
+
+
+class AdminNotificationDetailResponse(AdminNotificationSummaryResponse):
+    """Full manager inspection payload including delivery attempts and outbox state."""
+
+    summary: str
+    delivery_attempts: list[AdminNotificationAttemptResponse] = Field(default_factory=list)
+    outbox_status: OutboxJobStatus | None = None
+    outbox_attempts: int | None = None
+    outbox_max_attempts: int | None = None
+    outbox_next_retry_at: datetime | None = None
+
+
+class AdminNotificationListResponse(BaseModel):
+    """Paginated operational notification list with status counts."""
+
+    items: list[AdminNotificationSummaryResponse]
+    total: int
+    limit: int
+    offset: int
+    pending_count: int
+    sent_count: int
+    failed_count: int
+    dead_letter_count: int
+    skipped_count: int
+
+
+class AdminNotificationRetryResponse(BaseModel):
+    """Result returned when a Store Manager+ requeues a failed notification."""
+
+    notification: AdminNotificationDetailResponse
+    requeued: bool
 
 
 @dataclass(frozen=True, slots=True)

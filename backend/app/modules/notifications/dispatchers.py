@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import logging
 import time
@@ -16,6 +17,7 @@ import jwt
 
 from app.core.exceptions import AuthenticationError
 from app.core.security import decrypt_outbox_secret
+from app.modules.notifications.models import NotificationCategory
 from app.modules.notifications.schemas import OutboxJobType
 
 logger = logging.getLogger(__name__)
@@ -31,15 +33,19 @@ class OutboxDispatchError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class RenderedEmail:
-    """Rendered transactional email subject and bodies."""
+    """Rendered email subject, bodies, safe summary, and category metadata."""
 
     subject: str
     body_text: str
     body_html: str | None = None
+    summary: str = ""
+    category: NotificationCategory = NotificationCategory.TRANSACTIONAL
+    event_type: str = "NOTIFICATION"
+    order_number: str | None = None
 
 
 class EmailDispatcher(Protocol):
-    """Outbound transactional email transport contract."""
+    """Outbound transactional/marketing email provider contract."""
 
     async def send_email(
         self,
@@ -66,13 +72,105 @@ class PushDispatcher(Protocol):
         ...
 
 
+_MARKETING_EVENTS = frozenset(
+    {
+        "PROMOTIONAL_OFFER",
+        "SPECIAL_CAMPAIGN",
+        "LOYALTY_ANNOUNCEMENT",
+        "MARKETING_CAMPAIGN",
+    }
+)
+
+
+def classify_outbox_email_category(job_type: str, payload: dict[str, Any]) -> NotificationCategory:
+    """Classify an email job into strict TRANSACTIONAL vs MARKETING categories."""
+    if job_type == OutboxJobType.EMAIL_PASSWORD_RESET.value:
+        return NotificationCategory.TRANSACTIONAL
+    raw_cat = str(payload.get("category") or "").strip().upper()
+    if raw_cat == NotificationCategory.MARKETING.value:
+        return NotificationCategory.MARKETING
+    event = str(payload.get("event") or "").strip().upper()
+    if event in _MARKETING_EVENTS or event.startswith("MARKETING_"):
+        return NotificationCategory.MARKETING
+    return NotificationCategory.TRANSACTIONAL
+
+
+def _build_branded_email_html(
+    *,
+    subject: str,
+    body_text: str,
+    category: NotificationCategory,
+    order_number: str | None = None,
+) -> str:
+    """Render responsive, store-branded HTML clearly distinguishing transactional vs marketing."""
+    is_marketing = category == NotificationCategory.MARKETING
+    badge_label = (
+        "Promotional & Rewards Offer" if is_marketing else "Transactional Account & Order Update"
+    )
+    badge_bg = "#fef3c7" if is_marketing else "#dcfce7"
+    badge_fg = "#92400e" if is_marketing else "#166534"
+    footer_note = (
+        "You are receiving this promotional email because you opted in to marketing "
+        "updates. You can withdraw marketing consent at any time in Account -> Notifications."
+        if is_marketing
+        else "This is an operational notification regarding your Grocery Store account or order."
+    )
+    escaped_subject = html.escape(subject)
+    escaped_paragraphs = "".join(
+        f'<p style="margin:0 0 12px 0;font-size:15px;line-height:1.55;color:#1c1917;">'
+        f"{html.escape(line)}</p>"
+        for line in body_text.splitlines()
+        if line.strip()
+    )
+    order_chip = (
+        f'<p style="margin:0 0 14px 0;font-size:13px;font-weight:600;color:#44403c;">'
+        f"Order reference: {html.escape(order_number)}</p>"
+        if order_number
+        else ""
+    )
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en">'
+        '<head><meta charset="utf-8" />'
+        '<meta name="viewport" content="width=device-width,initial-scale=1" />'
+        f"<title>{escaped_subject}</title></head>"
+        '<body style="margin:0;padding:0;background-color:#f5f5f4;'
+        'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="padding:20px 12px;">'
+        '<tr><td align="center">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="max-width:600px;background-color:#ffffff;border:1px solid #e7e5e4;'
+        'border-radius:12px;overflow:hidden;">'
+        '<tr><td style="background-color:#166534;padding:18px 24px;">'
+        '<p style="margin:0;font-size:18px;font-weight:700;color:#ffffff;">Grocery Store</p>'
+        "</td></tr>"
+        '<tr><td style="padding:24px;">'
+        f'<span style="display:inline-block;padding:4px 10px;border-radius:9999px;'
+        f"background-color:{badge_bg};color:{badge_fg};font-size:12px;font-weight:600;"
+        f'margin-bottom:14px;">{html.escape(badge_label)}</span>'
+        f'<h1 style="margin:0 0 12px 0;font-size:20px;line-height:1.3;color:#1c1917;">'
+        f"{escaped_subject}</h1>"
+        f"{order_chip}"
+        f"{escaped_paragraphs}"
+        "</td></tr>"
+        '<tr><td style="background-color:#fafaf9;border-top:1px solid #e7e5e4;'
+        'padding:16px 24px;">'
+        f'<p style="margin:0;font-size:12px;line-height:1.5;color:#57534e;">'
+        f"{html.escape(footer_note)}</p>"
+        "</td></tr>"
+        "</table></td></tr></table></body></html>"
+    )
+
+
 def render_outbox_email(
     job_type: str,
     payload: dict[str, Any],
     *,
     outbox_encryption_key: str,
 ) -> RenderedEmail:
-    """Render subject and plain-text body for supported email outbox payloads."""
+    """Render subject, plain text, responsive HTML, and safe summary for email outbox jobs."""
+    category = classify_outbox_email_category(job_type, payload)
     if job_type == OutboxJobType.EMAIL_PASSWORD_RESET.value:
         user_id = str(payload.get("user_id") or "")
         encrypted_token = str(payload.get("encrypted_reset_token") or "")
@@ -88,86 +186,110 @@ def render_outbox_email(
                 "Unable to decrypt password reset token payload.",
                 permanent=True,
             ) from exc
+        subject = "Reset your Grocery Store password"
         body = (
             "A password reset was requested for your Grocery Store account.\n\n"
             f"Reset token: {raw_token}\n"
             f"Expires at: {expires_at}\n\n"
             "If you did not request this, you can safely ignore this email."
         )
-        return RenderedEmail(subject="Reset your Grocery Store password", body_text=body)
+        return RenderedEmail(
+            subject=subject,
+            body_text=body,
+            body_html=_build_branded_email_html(
+                subject=subject,
+                body_text=(
+                    "A password reset was requested for your Grocery Store account.\n"
+                    "Use your single-use reset token from the email body "
+                    f"(expires at {expires_at})."
+                ),
+                category=NotificationCategory.TRANSACTIONAL,
+            ),
+            summary="Password reset instructions were dispatched to your account email.",
+            category=NotificationCategory.TRANSACTIONAL,
+            event_type=OutboxJobType.EMAIL_PASSWORD_RESET.value,
+        )
 
     event = str(payload.get("event") or "NOTIFICATION")
-    order_number = str(payload.get("order_number") or "")
+    order_number = str(payload.get("order_number") or "").strip() or None
+    order_ref = order_number or ""
     builders: dict[str, tuple[str, str]] = {
         "ORDER_CONFIRMED": (
-            f"Order {order_number} confirmed",
+            f"Payment received & order {order_ref} confirmed",
             (
-                f"Thank you! Order {order_number} is confirmed for EUR "
+                f"Thank you! Payment succeeded and order {order_ref} is confirmed for EUR "
                 f"{payload.get('total_amount', '0.00')}."
             ),
         ),
-        "ORDER_PACKED": (
-            f"Order {order_number} has been packed",
+        "PAYMENT_ACTION_REQUIRED": (
+            f"Action required to complete payment for order {order_ref}",
             (
-                f"Your order {order_number} is packed. "
+                f"Your bank requires additional verification to complete payment for order "
+                f"{order_ref}. Please return to your order page to finish authentication."
+            ),
+        ),
+        "ORDER_PACKED": (
+            f"Order {order_ref} has been packed",
+            (
+                f"Your order {order_ref} is packed. "
                 f"Adjustment refund: EUR {payload.get('adjustment_refund_amount', '0.00')}."
             ),
         ),
         "ORDER_ADJUSTMENT_REFUND": (
-            f"Refund processed for order {order_number}",
+            f"Refund processed for order {order_ref}",
             (
                 f"A partial refund of EUR {payload.get('refund_amount', '0.00')} was issued "
-                f"for order {order_number} (ref: {payload.get('stripe_refund_id', '')})."
+                f"for order {order_ref} (ref: {payload.get('stripe_refund_id', '')})."
             ),
         ),
         "ORDER_MANUAL_REFUND": (
-            f"Refund processed for order {order_number}",
+            f"Refund processed for order {order_ref}",
             (
                 f"A refund of EUR {payload.get('refund_amount', '0.00')} was issued "
-                f"for order {order_number} (ref: {payload.get('stripe_refund_id', '')})."
+                f"for order {order_ref} (ref: {payload.get('stripe_refund_id', '')})."
             ),
         ),
         "ORDER_CANCELLED": (
-            f"Order {order_number} cancelled",
+            f"Order {order_ref} cancelled",
             (
-                f"Your order {order_number} has been cancelled. "
+                f"Your order {order_ref} has been cancelled. "
                 f"Refund amount: EUR {payload.get('refund_amount', '0.00')}."
             ),
         ),
         "ORDER_OUT_FOR_DELIVERY": (
-            f"Order {order_number} is out for delivery",
+            f"Order {order_ref} is out for delivery",
             (
-                f"Your order {order_number} is out for delivery with "
+                f"Your order {order_ref} is out for delivery with "
                 f"{payload.get('driver_name', 'our driver')} "
                 f"(attempt #{payload.get('attempt_number', 1)})."
             ),
         ),
         "ORDER_DELIVERED": (
-            f"Order {order_number} delivered",
-            f"Your order {order_number} has been delivered.",
+            f"Order {order_ref} delivered",
+            f"Your order {order_ref} has been delivered.",
         ),
         "DELIVERY_FAILED": (
-            f"Delivery attempt update for order {order_number}",
+            f"Delivery attempt update for order {order_ref}",
             (
-                f"Delivery attempt #{payload.get('attempt_number', 1)} for order {order_number} "
+                f"Delivery attempt #{payload.get('attempt_number', 1)} for order {order_ref} "
                 f"did not complete: {payload.get('reason', 'Delivery unsuccessful')}."
             ),
         ),
         "ORDER_READY_FOR_COLLECTION": (
-            f"Order {order_number} is ready for collection",
+            f"Order {order_ref} is ready for collection",
             (
-                f"Your order {order_number} is ready in zone {payload.get('staging_zone', '')}. "
+                f"Your order {order_ref} is ready in zone {payload.get('staging_zone', '')}. "
                 f"Present pickup code {payload.get('pickup_code', '')} at collection desk."
             ),
         ),
         "ORDER_COLLECTED": (
-            f"Order {order_number} collected",
-            f"Your Click & Collect order {order_number} has been handed over. Thank you!",
+            f"Order {order_ref} collected",
+            f"Your Click & Collect order {order_ref} has been handed over. Thank you!",
         ),
         "EXPIRY_RACE_AUTO_REFUND": (
-            f"Automatic refund for expired order {order_number}",
+            f"Automatic refund for expired order {order_ref}",
             (
-                f"Payment arrived after reservation expiry for order {order_number}. "
+                f"Payment arrived after reservation expiry for order {order_ref}. "
                 f"An automatic refund of EUR {payload.get('refund_amount', '0.00')} was initiated."
             ),
         ),
@@ -181,47 +303,140 @@ def render_outbox_email(
                 f"{payload.get('ledger_net_eur', '0.00')})."
             ),
         ),
-        "REFUND_REQUEST_COMPLETED": (
-            f"Refund approved for order {order_number}",
+        "REFUND_REQUEST_UNDER_REVIEW": (
+            f"Refund request in review for order {order_ref}",
             (
-                f"Your refund request {payload.get('request_number', '')} for order {order_number} "
+                f"Your refund request {payload.get('request_number', '')} for order {order_ref} "
+                "is now under review by our store team."
+            ),
+        ),
+        "REFUND_REQUEST_APPROVED": (
+            f"Refund request approved for order {order_ref}",
+            (
+                f"Your refund request {payload.get('request_number', '')} for order {order_ref} "
+                f"was approved for EUR {payload.get('refund_amount', '0.00')} "
+                "and payment is processing."
+            ),
+        ),
+        "REFUND_REQUEST_COMPLETED": (
+            f"Refund approved for order {order_ref}",
+            (
+                f"Your refund request {payload.get('request_number', '')} for order {order_ref} "
                 f"has been refunded for EUR {payload.get('refund_amount', '0.00')} "
                 f"(ref: {payload.get('stripe_refund_id', '')})."
             ),
         ),
         "REFUND_REQUEST_REJECTED": (
-            f"Refund request update for order {order_number}",
+            f"Refund request update for order {order_ref}",
             (
-                f"Your refund request {payload.get('request_number', '')} for order {order_number} "
+                f"Your refund request {payload.get('request_number', '')} for order {order_ref} "
                 f"was not approved: {payload.get('resolution_note', 'Outside policy')}."
             ),
         ),
-        "RETURN_AUTHORIZED": (
-            f"Return authorized for order {order_number}",
+        "REFUND_REQUEST_CANCELLED": (
+            f"Refund request cancelled for order {order_ref}",
             (
-                f"Your return {payload.get('return_number', '')} for order {order_number} "
+                f"Your refund request {payload.get('request_number', '')} for order {order_ref} "
+                "has been cancelled."
+            ),
+        ),
+        "RETURN_AUTHORIZED": (
+            f"Return authorized for order {order_ref}",
+            (
+                f"Your return {payload.get('return_number', '')} for order {order_ref} "
                 f"has been authorized via {payload.get('return_method', '')}."
             ),
         ),
-        "RETURN_INSPECTED": (
-            f"Return inspected for order {order_number}",
+        "RETURN_REJECTED": (
+            f"Return request update for order {order_ref}",
             (
-                f"Your return {payload.get('return_number', '')} for order {order_number} "
+                f"Your return {payload.get('return_number', '')} for order {order_ref} "
+                f"was not approved."
+            ),
+        ),
+        "RETURN_RECEIVED": (
+            f"Return received for order {order_ref}",
+            (
+                f"We have received your return {payload.get('return_number', '')} for order "
+                f"{order_ref} and scheduled inspection."
+            ),
+        ),
+        "RETURN_INSPECTED": (
+            f"Return inspected for order {order_ref}",
+            (
+                f"Your return {payload.get('return_number', '')} for order {order_ref} "
                 f"has been received and inspected."
             ),
+        ),
+        "RETURN_CANCELLED": (
+            f"Return cancelled for order {order_ref}",
+            (
+                f"Your return {payload.get('return_number', '')} for order {order_ref} "
+                "has been cancelled."
+            ),
+        ),
+        "PROMOTIONAL_OFFER": (
+            str(payload.get("subject") or "Latest Grocery Store offers"),
+            str(payload.get("body") or "Explore our latest seasonal grocery offers and savings."),
+        ),
+        "LOYALTY_ANNOUNCEMENT": (
+            str(payload.get("subject") or "Grocery Store Loyalty & Rewards update"),
+            str(
+                payload.get("body")
+                or "Check your loyalty wallet for the latest points and rewards opportunities."
+            ),
+        ),
+        "SPECIAL_CAMPAIGN": (
+            str(payload.get("subject") or "Grocery Store seasonal campaign"),
+            str(payload.get("body") or "Seasonal highlights from Grocery Store."),
         ),
     }
     if event in builders:
         subject, text = builders[event]
-        return RenderedEmail(subject=subject, body_text=text)
+        safe_summary = text
+        if event == "ORDER_READY_FOR_COLLECTION":
+            # Keep secret pickup code out of history log summary while preserving email content
+            safe_summary = (
+                f"Your order {order_ref} is ready in zone {payload.get('staging_zone', '')} "
+                "for collection."
+            )
+        return RenderedEmail(
+            subject=subject,
+            body_text=text,
+            body_html=_build_branded_email_html(
+                subject=subject,
+                body_text=text,
+                category=category,
+                order_number=order_number,
+            ),
+            summary=safe_summary,
+            category=category,
+            event_type=event,
+            order_number=order_number,
+        )
 
     custom_subject = str(payload.get("subject") or f"Store notification ({event})")
-    custom_body = str(payload.get("body") or json.dumps(payload, default=str))
-    return RenderedEmail(subject=custom_subject, body_text=custom_body)
+    custom_body = str(payload.get("body") or payload.get("summary") or f"Notification for {event}.")
+    return RenderedEmail(
+        subject=custom_subject,
+        body_text=custom_body,
+        body_html=_build_branded_email_html(
+            subject=custom_subject,
+            body_text=custom_body,
+            category=category,
+            order_number=order_number,
+        ),
+        summary=custom_body[:400],
+        category=category,
+        event_type=event,
+        order_number=order_number,
+    )
 
 
 class LoggingEmailDispatcher:
-    """Development/test email dispatcher that emits safe structured logs without PII secrets."""
+    """Development/test email provider that emits safe structured logs without PII secrets."""
+
+    provider_name = "logging"
 
     async def send_email(
         self,
@@ -315,6 +530,8 @@ def _sign_aws_v4(
 
 class SesEmailDispatcher:
     """AWS SES v2 outbound email dispatcher signed with AWS SigV4 over httpx."""
+
+    provider_name = "ses"
 
     def __init__(
         self,

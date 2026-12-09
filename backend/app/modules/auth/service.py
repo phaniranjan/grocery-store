@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.core.exceptions import AuthenticationError, ConflictError
@@ -34,7 +35,11 @@ from app.modules.customers.repository import (
     CustomerProfileRepository,
     SqlAlchemyCustomerProfileRepository,
 )
-from app.modules.notifications.models import OutboxJobModel
+from app.modules.notifications.models import (
+    CustomerNotificationPreferenceModel,
+    MarketingConsentHistoryModel,
+    OutboxJobModel,
+)
 from app.modules.notifications.repository import OutboxRepository, SqlAlchemyOutboxRepository
 
 
@@ -163,6 +168,33 @@ class AuthService:
                 updated_at=now,
             )
             await customer_repo.add_profile(profile)
+            if isinstance(uow.session, AsyncSession):
+                uow.session.add(
+                    CustomerNotificationPreferenceModel(
+                        id=uuid4(),
+                        customer_id=profile.id,
+                        transactional_email_enabled=True,
+                        marketing_email_consent=bool(payload.marketing_opt_in),
+                        marketing_consent_granted_at=now if payload.marketing_opt_in else None,
+                        marketing_consent_withdrawn_at=None,
+                        marketing_consent_source=(
+                            "REGISTRATION" if payload.marketing_opt_in else None
+                        ),
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                if payload.marketing_opt_in:
+                    uow.session.add(
+                        MarketingConsentHistoryModel(
+                            id=uuid4(),
+                            customer_id=profile.id,
+                            consent_granted=True,
+                            source="REGISTRATION",
+                            actor_user_id=user.id,
+                            recorded_at=now,
+                        )
+                    )
 
             response, _ = await self._issue_tokens_for_user(auth_repo, user, now)
             await uow.commit()
