@@ -1,11 +1,21 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile, status
 
 from app.modules.auth.dependencies import require_store_manager
 from app.modules.auth.schemas import AuthenticatedUserResponse
 from app.modules.catalogue.dependencies import get_catalogue_service
+from app.modules.catalogue.enrichment.dependencies import get_catalogue_enrichment_service
+from app.modules.catalogue.enrichment.models_domain import EnrichmentStatus, MarketRelevance
+from app.modules.catalogue.enrichment.schemas import (
+    CatalogueEnrichmentDetailResponse,
+    CatalogueEnrichmentListQuery,
+    CatalogueEnrichmentListResponse,
+    ReviewEnrichmentRequest,
+    TriggerEnrichmentRequest,
+)
+from app.modules.catalogue.enrichment.service import CatalogueEnrichmentService
 from app.modules.catalogue.schemas import (
     CategoryCreateRequest,
     CategoryResponse,
@@ -313,6 +323,153 @@ async def delete_product_image(
     ip_address, request_id = _extract_request_context(request)
     return await catalogue_service.delete_product_image(
         product_id,
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        ip_address=ip_address,
+        request_id=request_id,
+    )
+
+
+@admin_router.post(
+    "/catalogue/enrichments",
+    response_model=CatalogueEnrichmentDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Fetch external product metadata and stage field-level enrichment proposals",
+)
+async def trigger_catalogue_enrichment(
+    request: Request,
+    payload: TriggerEnrichmentRequest,
+    current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    enrichment_service: Annotated[
+        CatalogueEnrichmentService, Depends(get_catalogue_enrichment_service)
+    ],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> CatalogueEnrichmentDetailResponse:
+    ip_address, request_id = _extract_request_context(request)
+    return await enrichment_service.trigger_enrichment(
+        payload,
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        ip_address=ip_address,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+    )
+
+
+@admin_router.get(
+    "/catalogue/enrichments",
+    response_model=CatalogueEnrichmentListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List paginated catalogue enrichment records",
+)
+async def list_catalogue_enrichments(
+    _current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    enrichment_service: Annotated[
+        CatalogueEnrichmentService, Depends(get_catalogue_enrichment_service)
+    ],
+    status_filter: Annotated[EnrichmentStatus | None, Query(alias="status")] = None,
+    provider: Annotated[str | None, Query(max_length=64)] = None,
+    market_relevance: Annotated[MarketRelevance | None, Query()] = None,
+    product_id: Annotated[UUID | None, Query()] = None,
+    search: Annotated[str | None, Query(max_length=120)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> CatalogueEnrichmentListResponse:
+    query = CatalogueEnrichmentListQuery(
+        status=status_filter,
+        provider=provider,
+        market_relevance=market_relevance,
+        product_id=product_id,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    return await enrichment_service.list_enrichments(query)
+
+
+@admin_router.get(
+    "/catalogue/enrichments/{enrichment_id}",
+    response_model=CatalogueEnrichmentDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve a staged enrichment record with field-level comparison details",
+)
+async def get_catalogue_enrichment_detail(
+    enrichment_id: UUID,
+    _current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    enrichment_service: Annotated[
+        CatalogueEnrichmentService, Depends(get_catalogue_enrichment_service)
+    ],
+) -> CatalogueEnrichmentDetailResponse:
+    return await enrichment_service.get_enrichment_detail(enrichment_id)
+
+
+@admin_router.post(
+    "/catalogue/enrichments/{enrichment_id}/review",
+    response_model=CatalogueEnrichmentDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Approve or reject individual staged enrichment fields transactionally",
+)
+async def review_catalogue_enrichment(
+    request: Request,
+    enrichment_id: UUID,
+    payload: ReviewEnrichmentRequest,
+    current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    enrichment_service: Annotated[
+        CatalogueEnrichmentService, Depends(get_catalogue_enrichment_service)
+    ],
+) -> CatalogueEnrichmentDetailResponse:
+    ip_address, request_id = _extract_request_context(request)
+    return await enrichment_service.review_enrichment(
+        enrichment_id,
+        payload,
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        ip_address=ip_address,
+        request_id=request_id,
+    )
+
+
+@admin_router.post(
+    "/catalogue/enrichments/{enrichment_id}/reject",
+    response_model=CatalogueEnrichmentDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Reject all remaining pending fields on a staged enrichment record",
+)
+async def reject_pending_catalogue_enrichment(
+    request: Request,
+    enrichment_id: UUID,
+    current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    enrichment_service: Annotated[
+        CatalogueEnrichmentService, Depends(get_catalogue_enrichment_service)
+    ],
+) -> CatalogueEnrichmentDetailResponse:
+    ip_address, request_id = _extract_request_context(request)
+    return await enrichment_service.reject_pending_enrichment(
+        enrichment_id,
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        ip_address=ip_address,
+        request_id=request_id,
+    )
+
+
+@admin_router.post(
+    "/catalogue/enrichments/{enrichment_id}/retry",
+    response_model=CatalogueEnrichmentDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retry a failed external catalogue enrichment lookup",
+)
+async def retry_catalogue_enrichment(
+    request: Request,
+    enrichment_id: UUID,
+    current_user: Annotated[AuthenticatedUserResponse, Depends(require_store_manager)],
+    enrichment_service: Annotated[
+        CatalogueEnrichmentService, Depends(get_catalogue_enrichment_service)
+    ],
+) -> CatalogueEnrichmentDetailResponse:
+    ip_address, request_id = _extract_request_context(request)
+    return await enrichment_service.retry_enrichment(
+        enrichment_id,
         actor_user_id=current_user.id,
         actor_role=current_user.role,
         ip_address=ip_address,

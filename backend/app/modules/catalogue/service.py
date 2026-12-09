@@ -90,6 +90,8 @@ def _to_product_response(
         deposit_amount_eur=product.deposit_amount_eur,
         allergens=list(product.allergens),
         dietary_tags=list(product.dietary_tags),
+        ingredients_text=product.ingredients_text,
+        nutrition_info=product.nutrition_info,
         image_url=product.image_url,
         is_age_restricted=product.is_age_restricted,
         is_active=product.is_active,
