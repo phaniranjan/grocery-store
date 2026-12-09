@@ -395,7 +395,11 @@ export function AccountNotificationsWorkspace() {
                   <div>
                     <dt className="text-stone-500">Last granted</dt>
                     <dd className="font-medium text-stone-800">
-                      {formatDateTime(prefs.marketing_consent_granted_at)}
+                      {prefs.marketing_consent_granted_at
+                        ? formatDateTime(prefs.marketing_consent_granted_at)
+                        : prefs.marketing_consent_source === "LEGACY_PROFILE"
+                          ? "Unknown (legacy profile)"
+                          : "—"}
                     </dd>
                   </div>
                   <div>

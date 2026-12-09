@@ -476,3 +476,112 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert revision_reup == "0012_customer_engagement"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_alembic_0012_legacy_consent_migration_preserves_unknown_grant_time(
+    clean_alembic_db: None,
+) -> None:
+    """Verify migration 0012 backfills legacy profiles without fabricating timestamps."""
+    engine = create_db_engine(Settings())
+    opted_in_user_id = uuid4()
+    opted_in_profile_id = uuid4()
+    opted_out_user_id = uuid4()
+    opted_out_profile_id = uuid4()
+    try:
+        _run_alembic("upgrade", "0011_loyalty_and_rewards")
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO users (
+                        id, email, password_hash, role, is_active, created_at, updated_at
+                    )
+                    VALUES
+                      (:u1, 'legacy-in@test.ie', 'hash', 'CUSTOMER', TRUE,
+                       '2025-05-01T10:00:00+00:00', '2026-01-15T12:00:00+00:00'),
+                      (:u2, 'legacy-out@test.ie', 'hash', 'CUSTOMER', TRUE,
+                       '2025-06-01T10:00:00+00:00', '2026-02-01T12:00:00+00:00')
+                    """
+                ),
+                {"u1": opted_in_user_id, "u2": opted_out_user_id},
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO customer_profiles (
+                        id, user_id, first_name, last_name, phone,
+                        default_substitution_pref, marketing_opt_in, created_at, updated_at
+                    )
+                    VALUES
+                      (:p1, :u1, 'Legacy', 'OptedIn', '+353870000001',
+                       'ALLOW_SIMILAR', TRUE,
+                       '2025-05-01T10:00:00+00:00', '2026-01-15T12:00:00+00:00'),
+                      (:p2, :u2, 'Legacy', 'OptedOut', '+353870000002',
+                       'ALLOW_SIMILAR', FALSE,
+                       '2025-06-01T10:00:00+00:00', '2026-02-01T12:00:00+00:00')
+                    """
+                ),
+                {
+                    "p1": opted_in_profile_id,
+                    "u1": opted_in_user_id,
+                    "p2": opted_out_profile_id,
+                    "u2": opted_out_user_id,
+                },
+            )
+
+        _run_alembic("upgrade", "head")
+
+        async with engine.connect() as conn:
+            pref_in = (
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT transactional_email_enabled, marketing_email_consent, "
+                            "marketing_consent_granted_at, marketing_consent_withdrawn_at, "
+                            "marketing_consent_source "
+                            "FROM customer_notification_preferences WHERE customer_id = :cid"
+                        ),
+                        {"cid": opted_in_profile_id},
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            assert pref_in["transactional_email_enabled"] is True
+            assert pref_in["marketing_email_consent"] is True
+            assert pref_in["marketing_consent_granted_at"] is None
+            assert pref_in["marketing_consent_withdrawn_at"] is None
+            assert pref_in["marketing_consent_source"] == "LEGACY_PROFILE"
+
+            pref_out = (
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT transactional_email_enabled, marketing_email_consent, "
+                            "marketing_consent_granted_at, marketing_consent_withdrawn_at, "
+                            "marketing_consent_source "
+                            "FROM customer_notification_preferences WHERE customer_id = :cid"
+                        ),
+                        {"cid": opted_out_profile_id},
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            assert pref_out["transactional_email_enabled"] is True
+            assert pref_out["marketing_email_consent"] is False
+            assert pref_out["marketing_consent_granted_at"] is None
+            assert pref_out["marketing_consent_withdrawn_at"] is None
+            assert pref_out["marketing_consent_source"] is None
+
+            fabricated_history_count = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM marketing_consent_history WHERE customer_id IN (:p1, :p2)"
+                ),
+                {"p1": opted_in_profile_id, "p2": opted_out_profile_id},
+            )
+            assert fabricated_history_count == 0
+    finally:
+        await engine.dispose()

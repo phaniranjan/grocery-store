@@ -524,7 +524,7 @@ class SqlAlchemyCustomerNotificationRepository:
                     customer_id=customer_id,
                     transactional_email_enabled=True,
                     marketing_email_consent=default_marketing_consent,
-                    marketing_consent_granted_at=now if default_marketing_consent else None,
+                    marketing_consent_granted_at=None,
                     marketing_consent_withdrawn_at=None,
                     marketing_consent_source=(
                         "LEGACY_PROFILE" if default_marketing_consent else None
@@ -543,7 +543,7 @@ class SqlAlchemyCustomerNotificationRepository:
                     customer_id=customer_id,
                     transactional_email_enabled=True,
                     marketing_email_consent=default_marketing_consent,
-                    marketing_consent_granted_at=now if default_marketing_consent else None,
+                    marketing_consent_granted_at=None,
                     marketing_consent_withdrawn_at=None,
                     marketing_consent_source=(
                         "LEGACY_PROFILE" if default_marketing_consent else None

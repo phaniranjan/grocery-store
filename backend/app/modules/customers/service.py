@@ -142,14 +142,14 @@ class CustomerService:
                     for_update=True,
                 )
                 consent_changed = pref.marketing_email_consent != payload.marketing_opt_in
-                pref.marketing_email_consent = payload.marketing_opt_in
-                pref.marketing_consent_source = "PROFILE_UPDATE"
-                pref.updated_at = now
-                if payload.marketing_opt_in:
-                    pref.marketing_consent_granted_at = now
-                else:
-                    pref.marketing_consent_withdrawn_at = now
                 if consent_changed:
+                    pref.marketing_email_consent = payload.marketing_opt_in
+                    pref.marketing_consent_source = "PROFILE_UPDATE"
+                    pref.updated_at = now
+                    if payload.marketing_opt_in:
+                        pref.marketing_consent_granted_at = now
+                    else:
+                        pref.marketing_consent_withdrawn_at = now
                     await nrepo.add_consent_history(
                         MarketingConsentHistoryModel(
                             id=uuid4(),
@@ -342,13 +342,21 @@ class CustomerService:
             await customer_repo.delete_user_device_tokens(user.id)
 
             if isinstance(uow.session, AsyncSession):
+                from sqlalchemy import or_, select
+
                 from app.modules.notifications.models import (
                     MarketingConsentHistoryModel,
+                    NotificationDeliveryAttemptModel,
                     NotificationModel,
+                    OutboxJobModel,
                 )
                 from app.modules.notifications.repository import (
                     SqlAlchemyCustomerNotificationRepository,
                 )
+
+                # Flush anonymized_at before updating marketing_consent_history so the
+                # append-only trigger permits GDPR erasure of IP/actor/request metadata.
+                await uow.session.flush()
 
                 nrepo = SqlAlchemyCustomerNotificationRepository(uow.session)
                 pref = await nrepo.ensure_preference(
@@ -365,25 +373,87 @@ class CustomerService:
                             customer_id=profile.id,
                             consent_granted=False,
                             source="GDPR_ANONYMIZATION",
-                            actor_user_id=user.id,
-                            ip_address=normalize_ip_for_inet(ip_address),
-                            request_id=request_id[:64] if request_id else None,
+                            actor_user_id=None,
+                            ip_address=None,
+                            request_id=None,
                             recorded_at=now,
                         )
                     )
+                    pref.marketing_consent_withdrawn_at = now
+                    pref.marketing_consent_source = "GDPR_ANONYMIZATION"
                 pref.marketing_email_consent = False
-                pref.marketing_consent_withdrawn_at = now
-                pref.marketing_consent_source = "GDPR_ANONYMIZATION"
                 pref.updated_at = now
+
+                # Preserve immutable consent evidence while erasing IP/actor/request metadata.
+                await uow.session.execute(
+                    update(MarketingConsentHistoryModel)
+                    .where(MarketingConsentHistoryModel.customer_id == profile.id)
+                    .values(
+                        ip_address=None,
+                        actor_user_id=None,
+                        request_id=None,
+                    )
+                )
+
+                notif_ids_subq = select(NotificationModel.id).where(
+                    or_(
+                        NotificationModel.customer_id == profile.id,
+                        NotificationModel.user_id == user.id,
+                    )
+                )
+                await uow.session.execute(
+                    update(NotificationDeliveryAttemptModel)
+                    .where(NotificationDeliveryAttemptModel.notification_id.in_(notif_ids_subq))
+                    .values(error_message=None)
+                )
                 await uow.session.execute(
                     update(NotificationModel)
-                    .where(NotificationModel.customer_id == profile.id)
+                    .where(
+                        or_(
+                            NotificationModel.customer_id == profile.id,
+                            NotificationModel.user_id == user.id,
+                        )
+                    )
                     .values(
-                        recipient_domain="anonymized.local",
+                        user_id=None,
+                        recipient_domain=None,
+                        subject="[REDACTED]",
+                        summary="[REDACTED]",
                         last_error=None,
                         updated_at=now,
                     )
                 )
+
+                outbox_stmt = (
+                    select(OutboxJobModel)
+                    .where(
+                        or_(
+                            OutboxJobModel.payload["customer_id"].astext == str(profile.id),
+                            OutboxJobModel.payload["user_id"].astext == str(user.id),
+                        )
+                    )
+                    .with_for_update()
+                )
+                outbox_jobs = list((await uow.session.scalars(outbox_stmt)).all())
+                pii_payload_keys = (
+                    "email",
+                    "to_email",
+                    "encrypted_reset_token",
+                    "pickup_code",
+                    "fcm_tokens",
+                    "driver_name",
+                    "reason",
+                    "resolution_note",
+                    "subject",
+                    "body",
+                    "summary",
+                )
+                for job in outbox_jobs:
+                    cleaned_payload = dict(job.payload)
+                    for key in pii_payload_keys:
+                        cleaned_payload.pop(key, None)
+                    job.payload = cleaned_payload
+                    job.last_error = None
 
             await audit_repo.add_entry(
                 AuditLogModel(

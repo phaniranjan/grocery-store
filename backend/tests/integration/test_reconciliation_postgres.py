@@ -354,6 +354,14 @@ async def test_postgres_reconciliation_concurrency_safe_pending_and_outbox_recov
             mail for mail in email_dispatcher.sent if mail["to_email"] == "finance@store.ie"
         ]
         assert len(finance_alerts) == 1
+        customer_emails = [
+            mail for mail in email_dispatcher.sent if mail["to_email"] != "finance@store.ie"
+        ]
+        assert len(customer_emails) == 2
+        assert any("confirmed" in mail["subject"].lower() for mail in customer_emails)
+        assert any(
+            mail["subject"].startswith("Refund processed for order ") for mail in customer_emails
+        )
 
         day2_start = datetime(2026, 12, 4, 0, 0, tzinfo=UTC)
         day2_end = datetime(2026, 12, 5, 0, 0, tzinfo=UTC)

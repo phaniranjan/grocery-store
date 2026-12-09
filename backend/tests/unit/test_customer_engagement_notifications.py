@@ -533,3 +533,218 @@ async def test_outbox_duplicate_replay_idempotency_and_transient_retry_recovery(
     # Missing profile fails cleanly with NotFoundError
     with pytest.raises(NotFoundError):
         await svc.get_customer_preferences(uuid4())
+
+
+@pytest.mark.unit
+async def test_repeated_consent_submissions_and_unrelated_updates_preserve_timestamps() -> None:
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    state = _EngagementMemoryState(now)
+    user_id, _customer_id = _seed_customer(state, marketing_opt_in=False)
+
+    svc = CustomerNotificationService(
+        uow_factory=lambda: _MemoryEngagementUoW(state),
+        repo_factory=lambda _s: _MemoryCustomerNotificationRepo(state),
+        now_fn=lambda: state.now,
+    )
+
+    # Initial transition: False -> True sets granted_at & source and appends 1 history row
+    t1 = now + timedelta(minutes=5)
+    state.now = t1
+    granted = await svc.record_marketing_consent(
+        user_id,
+        MarketingConsentActionRequest(consent_granted=True, source="checkout"),
+    )
+    assert granted.marketing_email_consent is True
+    assert granted.marketing_consent_granted_at == t1
+    assert granted.marketing_consent_withdrawn_at is None
+    assert granted.marketing_consent_source == "CHECKOUT"
+    assert len(granted.consent_history) == 1
+
+    # Repeated opt-in (True -> True) with different source must NOT overwrite granted_at or source
+    t2 = now + timedelta(minutes=15)
+    state.now = t2
+    repeated_in = await svc.record_marketing_consent(
+        user_id,
+        MarketingConsentActionRequest(consent_granted=True, source="notifications_page"),
+    )
+    assert repeated_in.marketing_consent_granted_at == t1
+    assert repeated_in.marketing_consent_withdrawn_at is None
+    assert repeated_in.marketing_consent_source == "CHECKOUT"
+    assert len(repeated_in.consent_history) == 1
+    assert len(state.audit_logs) == 1
+
+    # Unrelated transactional-only update must NOT touch consent timestamps, source, or history
+    t3 = now + timedelta(minutes=25)
+    state.now = t3
+    tx_only = await svc.update_customer_preferences(
+        user_id,
+        UpdateNotificationPreferencesRequest(
+            transactional_email_enabled=False,
+            consent_source="notifications_page",
+        ),
+    )
+    assert tx_only.transactional_email_enabled is False
+    assert tx_only.marketing_consent_granted_at == t1
+    assert tx_only.marketing_consent_withdrawn_at is None
+    assert tx_only.marketing_consent_source == "CHECKOUT"
+    assert len(tx_only.consent_history) == 1
+
+    # Transition True -> False sets withdrawn_at, preserves granted_at, and appends 2nd history row
+    t4 = now + timedelta(minutes=35)
+    state.now = t4
+    withdrawn = await svc.update_customer_preferences(
+        user_id,
+        UpdateNotificationPreferencesRequest(
+            marketing_email_consent=False,
+            consent_source="notifications_page",
+        ),
+    )
+    assert withdrawn.marketing_email_consent is False
+    assert withdrawn.marketing_consent_granted_at == t1
+    assert withdrawn.marketing_consent_withdrawn_at == t4
+    assert withdrawn.marketing_consent_source == "NOTIFICATIONS_PAGE"
+    assert len(withdrawn.consent_history) == 2
+
+    # Repeated opt-out (False -> False) must NOT overwrite withdrawn_at or source or append history
+    t5 = now + timedelta(minutes=45)
+    state.now = t5
+    repeated_out = await svc.update_customer_preferences(
+        user_id,
+        UpdateNotificationPreferencesRequest(
+            transactional_email_enabled=True,
+            marketing_email_consent=False,
+            consent_source="email_footer",
+        ),
+    )
+    assert repeated_out.transactional_email_enabled is True
+    assert repeated_out.marketing_consent_granted_at == t1
+    assert repeated_out.marketing_consent_withdrawn_at == t4
+    assert repeated_out.marketing_consent_source == "NOTIFICATIONS_PAGE"
+    assert len(repeated_out.consent_history) == 2
+
+
+@pytest.mark.unit
+async def test_delivery_error_sanitizes_recipient_email_and_tx2_crash_recovers_at_least_once() -> (
+    None
+):
+    now = datetime(2026, 12, 8, 13, 0, tzinfo=UTC)
+    state = _EngagementMemoryState(now)
+    _user_id, customer_id = _seed_customer(state)
+
+    class _EmailEchoFailingProvider:
+        provider_name = "echo_fail_once"
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.accepted: list[tuple[str, str]] = []
+
+        async def send_email(
+            self,
+            *,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            body_html: str | None = None,
+        ) -> None:
+            del body_text, body_html
+            self.calls += 1
+            if self.calls == 1:
+                raise OutboxDispatchError(
+                    f"550 Address blacklisted for {to_email} / contact support@other.ie"
+                )
+            self.accepted.append((to_email, subject))
+
+    provider = _EmailEchoFailingProvider()
+
+    class _FailingSecondCommitUoW(_MemoryEngagementUoW):
+        fail_commit = False
+
+        async def commit(self) -> None:
+            if type(self).fail_commit:
+                type(self).fail_commit = False
+                raise RuntimeError("Simulated DB connection drop during Tx2 outcome commit")
+            await super().commit()
+
+    def _uow_factory() -> _MemoryEngagementUoW:
+        return _FailingSecondCommitUoW(state)
+
+    processor = OutboxProcessorService(
+        uow_factory=_uow_factory,
+        email_dispatcher=provider,
+        push_dispatcher=LoggingPushDispatcher(),
+        outbox_encryption_key="unit-test-key-32-chars-minimum-len",
+        outbox_repo_factory=lambda _s: _MemoryOutboxRepo(state),
+        device_repo_factory=lambda _s: _MemoryDeviceTokenRepo(state),
+        notification_repo_factory=lambda _s: _MemoryCustomerNotificationRepo(state),
+        now_fn=lambda: state.now,
+        jitter_fn=lambda _d: 0.0,
+    )
+
+    job = OutboxJobModel(
+        id=uuid4(),
+        job_type="SEND_EMAIL",
+        dedupe_key=f"order_confirmed:{uuid4()}",
+        payload={
+            "event": "ORDER_CONFIRMED",
+            "order_id": str(uuid4()),
+            "order_number": "GC-2026-ATLEAST1",
+            "customer_id": str(customer_id),
+            "total_amount": "24.50",
+        },
+        status=OutboxJobStatus.PENDING.value,
+        attempts=0,
+        max_attempts=5,
+        next_retry_at=now,
+        created_at=now,
+    )
+    await _MemoryOutboxRepo(state).enqueue_idempotent(job)
+
+    # 1. Provider echoes email address on failure -> persisted error must redact emails
+    tick1 = await processor.process_next_batch(worker_id="w1")
+    assert tick1.retried == 1
+    notif = next(iter(state.notifications.values()))
+    assert notif.last_error is not None
+    assert "shopper@grocerystore.ie" not in notif.last_error
+    assert "[REDACTED_EMAIL]" in notif.last_error
+    assert state.attempts[0].error_message == notif.last_error
+
+    # 2. Next attempt: provider accepts email, but Tx2 outcome commit fails before persisting SENT.
+    state.now = now + timedelta(minutes=1)
+    notif.status = NotificationStatus.PENDING.value
+    # Simulate fail on Tx2 outcome commit: Tx1 (2nd commit in tick) is allowed, Tx2 (3rd) fails!
+    commit_count = [0]
+    original_commit = _MemoryEngagementUoW.commit
+
+    async def _targeted_commit(self: _MemoryEngagementUoW) -> None:
+        commit_count[0] += 1
+        # Commit order in tick: 1=claim, 2=Tx1 authorize, 3=Tx2 notification outcome (FAIL!)
+        if commit_count[0] == 3:
+            # Mirror PostgreSQL transaction rollback of in-memory ORM mutations from Tx2.
+            notif.status = NotificationStatus.PENDING.value
+            notif.sent_at = None
+            notif.attempts = 1
+            if (
+                state.attempts
+                and state.attempts[-1].status == DeliveryAttemptStatus.SUCCEEDED.value
+            ):
+                state.attempts.pop()
+            raise RuntimeError("Simulated DB failure recording Tx2 outcome")
+        await original_commit(self)
+
+    _FailingSecondCommitUoW.commit = _targeted_commit  # type: ignore[method-assign]
+    try:
+        tick2 = await processor.process_next_batch(worker_id="w1")
+    finally:
+        _FailingSecondCommitUoW.commit = original_commit  # type: ignore[method-assign]
+
+    assert tick2.retried == 1
+    assert len(provider.accepted) == 1  # External provider already accepted email once!
+    assert job.status == OutboxJobStatus.PENDING.value
+    assert notif.status == NotificationStatus.PENDING.value
+
+    # 3. Recovery retry executes again -> at-least-once delivery sends 2nd time and records SENT.
+    state.now = now + timedelta(minutes=5)
+    tick3 = await processor.process_next_batch(worker_id="w1")
+    assert tick3.sent == 1
+    assert len(provider.accepted) == 2
+    assert notif.status == NotificationStatus.SENT.value

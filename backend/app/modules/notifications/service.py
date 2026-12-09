@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -60,6 +61,7 @@ from app.modules.notifications.schemas import (
 logger = logging.getLogger(__name__)
 
 _MAX_JITTER_SECONDS = 5.0
+_EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
 def calculate_retry_delay_seconds(
@@ -90,8 +92,13 @@ def _extract_email_domain(email: str | None) -> str | None:
     return domain[:120] if domain else None
 
 
-def _sanitize_error_message(raw: str) -> str:
-    return " ".join(raw.split())[:1000]
+def _sanitize_error_message(raw: str, *, recipient: str | None = None) -> str:
+    """Normalize whitespace, redact email addresses, and bound length before DB persistence."""
+    cleaned = " ".join(raw.split())
+    if recipient:
+        cleaned = cleaned.replace(recipient, "[REDACTED_EMAIL]")
+    cleaned = _EMAIL_IN_TEXT_RE.sub("[REDACTED_EMAIL]", cleaned)
+    return cleaned[:1000]
 
 
 def _to_preferences_response(
@@ -289,34 +296,33 @@ class CustomerNotificationService:
             if transactional_email_enabled is not None:
                 pref.transactional_email_enabled = transactional_email_enabled
 
-            consent_changed = False
-            if marketing_email_consent is not None:
-                consent_changed = pref.marketing_email_consent != marketing_email_consent
+            consent_changed = (
+                marketing_email_consent is not None
+                and pref.marketing_email_consent != marketing_email_consent
+            )
+            if consent_changed:
+                assert marketing_email_consent is not None
                 pref.marketing_email_consent = marketing_email_consent
                 profile.marketing_opt_in = marketing_email_consent
                 profile.updated_at = now
                 if marketing_email_consent:
                     pref.marketing_consent_granted_at = now
-                    pref.marketing_consent_source = source
                 else:
                     pref.marketing_consent_withdrawn_at = now
-                    pref.marketing_consent_source = source
-
-                if consent_changed:
-                    await repo.add_consent_history(
-                        MarketingConsentHistoryModel(
-                            id=uuid4(),
-                            customer_id=profile.id,
-                            consent_granted=marketing_email_consent,
-                            source=source,
-                            actor_user_id=user_id,
-                            ip_address=cleaned_ip,
-                            request_id=cleaned_req_id,
-                            recorded_at=now,
-                        )
+                pref.marketing_consent_source = source
+                await repo.add_consent_history(
+                    MarketingConsentHistoryModel(
+                        id=uuid4(),
+                        customer_id=profile.id,
+                        consent_granted=marketing_email_consent,
+                        source=source,
+                        actor_user_id=user_id,
+                        ip_address=cleaned_ip,
+                        request_id=cleaned_req_id,
+                        recorded_at=now,
                     )
+                )
 
-            pref.updated_at = now
             after_state = {
                 "transactional_email_enabled": pref.transactional_email_enabled,
                 "marketing_email_consent": pref.marketing_email_consent,
@@ -324,6 +330,7 @@ class CustomerNotificationService:
             }
 
             if before_state != after_state:
+                pref.updated_at = now
                 await repo.add_audit_log(
                     AuditLogModel(
                         id=uuid4(),
@@ -695,14 +702,14 @@ class OutboxProcessorService:
                 outcome = await self._record_failure(
                     job,
                     worker_id=worker_id,
-                    error_message=str(exc),
+                    error_message=_sanitize_error_message(str(exc)),
                 )
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.exception("outbox.job.unexpected_error", extra={"job_id": str(job.id)})
                 outcome = await self._record_failure(
                     job,
                     worker_id=worker_id,
-                    error_message=f"Unexpected error: {exc}",
+                    error_message=_sanitize_error_message(f"Unexpected error: {exc}"),
                 )
             else:
                 outcome = await self._record_success(job.id, worker_id=worker_id)
@@ -843,6 +850,21 @@ class OutboxProcessorService:
         raise OutboxDispatchError(f"Unsupported outbox job_type '{job.job_type}'.", permanent=True)
 
     async def _execute_email_job(self, job: OutboxJobModel) -> None:
+        """Execute one email job using a 3-phase at-least-once dispatch protocol.
+
+        Dispatch authorization cutoff: committing Tx1 after locking ``customer_profiles`` ->
+        ``customer_notification_preferences`` authorizes the attempt and releases all database
+        locks before the external SES/provider HTTP call. Consent withdrawals committed before
+        Tx1 acquires the row lock immediately suppress dispatch (`SKIPPED`); withdrawals after
+        Tx1 commit stop future queued jobs/retries, while an already-authorized in-flight
+        provider call may complete.
+
+        External delivery semantics: because SES HTTP acceptance and database Tx2 cannot
+        participate in one atomic commit, a DB failure or worker crash between SES acceptance
+        and Tx2 commit leaves the notification `PENDING` so lease reaping and retry re-attempt
+        delivery (**at-least-once** external delivery; once Tx2 commits `SENT`, subsequent
+        replays/duplicate workers short-circuit idempotently).
+        """
         rendered = render_outbox_email(
             job.job_type,
             job.payload,
@@ -863,16 +885,17 @@ class OutboxProcessorService:
         notif_id: UUID | None = None
         recipient: str | None = None
 
-        # Short TX 1: Persist notification intent, evaluate idempotency + consent/preferences,
-        # and commit BEFORE calling the external email provider.
+        # Short TX 1 (dispatch authorization cutoff): lock profile -> preference, persist
+        # notification intent, evaluate idempotency + consent/deliverable state, and commit
+        # BEFORE calling the external email provider so no DB lock is held across network I/O.
         async with self._uow_factory() as uow:
             nrepo = self._resolve_notification_repo(uow.session)
             if nrepo is not None and should_persist_notification:
                 now = self._now_fn()
                 profile = (
-                    await nrepo.get_customer_profile_by_id(customer_id)
+                    await nrepo.get_customer_profile_by_id(customer_id, for_update=True)
                     if customer_id is not None
-                    else await nrepo.get_customer_profile_by_user_id(user_id)  # type: ignore[arg-type]
+                    else await nrepo.get_customer_profile_by_user_id(user_id, for_update=True)  # type: ignore[arg-type]
                 )
                 resolved_customer_id = profile.id if profile is not None else customer_id
                 resolved_user_id = profile.user_id if profile is not None else user_id
@@ -943,6 +966,7 @@ class OutboxProcessorService:
                         profile.id,
                         now=now,
                         default_marketing_consent=bool(profile.marketing_opt_in),
+                        for_update=True,
                     )
                     if rendered.category == NotificationCategory.MARKETING:
                         if not (pref.marketing_email_consent and profile.marketing_opt_in):
@@ -1009,7 +1033,7 @@ class OutboxProcessorService:
                 provider_name=provider_name,
                 succeeded=False,
                 exhausted=exhausted,
-                error_message=_sanitize_error_message(str(exc)),
+                error_message=_sanitize_error_message(str(exc), recipient=recipient),
             )
             raise
 

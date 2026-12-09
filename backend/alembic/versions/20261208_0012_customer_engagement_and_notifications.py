@@ -64,6 +64,9 @@ def upgrade() -> None:
         sa.UniqueConstraint("customer_id", name="uq_customer_notification_preferences_customer_id"),
     )
 
+    # Backfill preferences for pre-0012 profiles without fabricating historical consent grant
+    # timestamps (unknown legacy grant times remain NULL with explicit LEGACY_PROFILE source, and
+    # no synthetic marketing_consent_history rows are fabricated).
     op.execute(
         """
         INSERT INTO customer_notification_preferences (
@@ -82,7 +85,7 @@ def upgrade() -> None:
             cp.id,
             TRUE,
             cp.marketing_opt_in,
-            CASE WHEN cp.marketing_opt_in THEN cp.updated_at ELSE NULL END,
+            NULL,
             NULL,
             CASE WHEN cp.marketing_opt_in THEN 'LEGACY_PROFILE' ELSE NULL END,
             cp.created_at,
@@ -140,6 +143,26 @@ def upgrade() -> None:
         LANGUAGE plpgsql
         AS $$
         BEGIN
+            -- Preserve immutable consent evidence while allowing GDPR erasure of IP/actor
+            -- metadata solely after the owning customer profile has been anonymized.
+            IF TG_OP = 'UPDATE'
+               AND NEW.id = OLD.id
+               AND NEW.customer_id = OLD.customer_id
+               AND NEW.consent_granted = OLD.consent_granted
+               AND NEW.source = OLD.source
+               AND NEW.recorded_at = OLD.recorded_at
+               AND NEW.ip_address IS NULL
+               AND NEW.actor_user_id IS NULL
+               AND NEW.request_id IS NULL
+               AND EXISTS (
+                   SELECT 1
+                   FROM customer_profiles cp
+                   WHERE cp.id = OLD.customer_id
+                     AND cp.anonymized_at IS NOT NULL
+               )
+            THEN
+                RETURN NEW;
+            END IF;
             RAISE EXCEPTION 'marketing_consent_history is append-only; % is prohibited', TG_OP;
         END;
         $$;
