@@ -86,6 +86,20 @@ class Settings(BaseSettings):
     media_storage_backend: Literal["local"] = "local"
     media_local_root: str = ""
     media_max_upload_bytes: int = 5 * 1024 * 1024
+    openfoodfacts_base_url: str = "https://world.openfoodfacts.org"
+    openfoodfacts_user_agent: str = "GroceryStorePlatform/1.0 (catalogue-enrichment)"
+    openfoodfacts_timeout_seconds: float = 8.0
+    openfoodfacts_max_retries: int = 2
+    openfoodfacts_max_response_bytes: int = 512 * 1024
+    openfoodfacts_rate_limit_requests: int = 30
+    openfoodfacts_rate_limit_window_seconds: int = 60
+    catalogue_enrichment_allow_external_images: bool = False
+    catalogue_enrichment_allowed_image_hosts: str = "images.openfoodfacts.org"
+    catalogue_enrichment_allowed_image_licenses: str = (
+        "cc-by-sa-3.0,cc-by-sa-4.0,cc-by-4.0,cc-by-3.0,cc0-1.0,cc0"
+    )
+    catalogue_enrichment_snapshot_retention_days: int = 30
+    catalogue_media_orphan_grace_hours: int = 24
 
     @field_validator("database_url")
     @classmethod
@@ -201,6 +215,22 @@ class Settings(BaseSettings):
                 f"Configured DB pool budget ({per_process} connections * "
                 f"{self.db_expected_process_count} processes = {total_budget}) exceeds "
                 f"DB_POSTGRES_MAX_CONNECTIONS ({self.db_postgres_max_connections})."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_catalogue_enrichment_settings(self) -> "Settings":
+        """Validate Open Food Facts timeout, retry, rate-limit, and retention bounds."""
+        if (
+            self.openfoodfacts_timeout_seconds <= 0
+            or self.openfoodfacts_max_retries < 0
+            or self.openfoodfacts_rate_limit_requests < 1
+            or self.openfoodfacts_rate_limit_window_seconds < 1
+            or self.catalogue_enrichment_snapshot_retention_days < 1
+            or self.catalogue_media_orphan_grace_hours < 1
+        ):
+            raise ValueError(
+                "Catalogue enrichment timeout, rate-limit, and retention bounds must be positive."
             )
         return self
 

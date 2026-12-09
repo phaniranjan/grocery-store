@@ -3,6 +3,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -81,6 +82,8 @@ class MediaStorageProvider(Protocol):
     async def get_bytes(self, storage_key: str) -> RetrievedMediaObject | None: ...
 
     async def delete_object(self, storage_key: str) -> None: ...
+
+    async def list_objects_older_than(self, *, cutoff: datetime, limit: int = 500) -> list[str]: ...
 
 
 def sanitize_original_filename(filename: str | None) -> str | None:
@@ -245,3 +248,26 @@ class LocalMediaStorageProvider:
     async def delete_object(self, storage_key: str) -> None:
         target = self._resolve_target_path(storage_key)
         target.unlink(missing_ok=True)
+
+    async def list_objects_older_than(self, *, cutoff: datetime, limit: int = 500) -> list[str]:
+        if limit < 1:
+            return []
+        products_root = self._root_dir / "products"
+        if not products_root.is_dir():
+            return []
+        cutoff_ts = cutoff.astimezone(UTC).timestamp()
+        stale_keys: list[str] = []
+        for path in products_root.rglob("*"):
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            try:
+                rel_key = path.relative_to(self._root_dir).as_posix()
+                validate_storage_key(rel_key)
+                stat_result = path.stat()
+            except (ValidationDomainError, OSError):
+                continue
+            if stat_result.st_mtime < cutoff_ts:
+                stale_keys.append(rel_key)
+                if len(stale_keys) >= limit:
+                    break
+        return stale_keys

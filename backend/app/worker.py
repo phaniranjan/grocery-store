@@ -15,6 +15,7 @@ from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.auth.maintenance import purge_stale_rate_limit_events
+from app.modules.catalogue.enrichment.maintenance import run_catalogue_enrichment_maintenance
 from app.modules.checkout.dependencies import (
     build_payment_gateway,
     build_reconciliation_gateway,
@@ -99,6 +100,7 @@ class OutboxWorker:
         settings: Settings,
         worker_id: str | None = None,
         rate_limit_cleanup_fn: Callable[[], Awaitable[int]] | None = None,
+        enrichment_cleanup_fn: Callable[[], Awaitable[int]] | None = None,
         heartbeat_path: str | Path | None = None,
         utc_now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -106,6 +108,7 @@ class OutboxWorker:
         self._settings = settings
         self.worker_id = worker_id or build_worker_id()
         self._rate_limit_cleanup_fn = rate_limit_cleanup_fn
+        self._enrichment_cleanup_fn = enrichment_cleanup_fn
         raw_heartbeat = (
             heartbeat_path if heartbeat_path is not None else settings.worker_heartbeat_path
         )
@@ -142,6 +145,8 @@ class OutboxWorker:
             await self._processor.schedule_daily_stripe_reconciliation()
             if self._rate_limit_cleanup_fn is not None:
                 await self._rate_limit_cleanup_fn()
+            if self._enrichment_cleanup_fn is not None:
+                await self._enrichment_cleanup_fn()
         await self._processor.process_next_batch(
             worker_id=self.worker_id,
             batch_size=self._settings.outbox_batch_size,
@@ -201,15 +206,31 @@ class OutboxWorker:
                     last_reconcile_schedule = now_mono
                     last_reconcile_utc_date = now_utc_date
 
-                if self._rate_limit_cleanup_fn is not None and (
+                if (
+                    self._rate_limit_cleanup_fn is not None
+                    or self._enrichment_cleanup_fn is not None
+                ) and (
                     last_cleanup == 0.0
                     or now_mono - last_cleanup >= self._settings.outbox_maintenance_interval_seconds
                 ):
-                    deleted_events = await self._rate_limit_cleanup_fn()
-                    logger.info(
-                        "auth.rate_limit.maintenance_completed",
-                        extra={"worker_id": self.worker_id, "deleted_count": deleted_events},
-                    )
+                    if self._rate_limit_cleanup_fn is not None:
+                        deleted_events = await self._rate_limit_cleanup_fn()
+                        logger.info(
+                            "auth.rate_limit.maintenance_completed",
+                            extra={
+                                "worker_id": self.worker_id,
+                                "deleted_count": deleted_events,
+                            },
+                        )
+                    if self._enrichment_cleanup_fn is not None:
+                        cleaned_enrichment = await self._enrichment_cleanup_fn()
+                        logger.info(
+                            "catalogue.enrichment.maintenance_completed",
+                            extra={
+                                "worker_id": self.worker_id,
+                                "cleaned_count": cleaned_enrichment,
+                            },
+                        )
                     last_cleanup = now_mono
 
                 result = await self._processor.process_next_batch(
@@ -281,6 +302,10 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
         processor=processor,
         settings=resolved,
         rate_limit_cleanup_fn=lambda: purge_stale_rate_limit_events(
+            session_factory=session_factory,
+            settings=resolved,
+        ),
+        enrichment_cleanup_fn=lambda: run_catalogue_enrichment_maintenance(
             session_factory=session_factory,
             settings=resolved,
         ),
