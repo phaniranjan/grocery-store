@@ -225,3 +225,16 @@
 | `GET` | `/api/v1/admin/notifications` | `STORE_MANAGER`+ | Operational view of notification records filtered by category, status, event type, or query (`PICKER_STAFF` receives `403`) |
 | `GET` | `/api/v1/admin/notifications/{notification_id}` | `STORE_MANAGER`+ | Inspect detailed notification delivery state, `last_error`, outbox job status, and `notification_delivery_attempts` timeline |
 | `POST` | `/api/v1/admin/notifications/{notification_id}/retry` | `STORE_MANAGER`+ | Safely re-queue a failed/dead-lettered notification through `outbox_jobs` (`PENDING`), re-checking marketing consent before send |
+
+### 3.15 Irish Catalogue Enrichment (`catalogue.enrichment`) — Increment 3G.11
+
+Customer-facing `GET /api/v1/products` and `GET /api/v1/products/{product_id}` optionally expose `ingredients_text` and `nutrition_info` only after explicit manager approval promotes values onto `products`; unapproved staged records never leak to customers.
+
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/admin/catalogue/enrichments` | `STORE_MANAGER`+ | **Idempotent** (`Idempotency-Key`): resolve product/barcode (`EAN-8`/`UPC-A`/`EAN-13`), fetch external provider metadata outside DB Tx, and stage field-level proposals (`PENDING` or `FAILED` on upstream outage; `404` on unmatched barcode) |
+| `GET` | `/api/v1/admin/catalogue/enrichments` | `STORE_MANAGER`+ | Paginated review queue filtered by `status`, `provider`, `market_relevance`, `product_id`, or `search` (`PICKER_STAFF` receives `403`) |
+| `GET` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}` | `STORE_MANAGER`+ | Retrieve enrichment detail, market/origin metadata, attribution, and field-level differences without exposing raw snapshots |
+| `POST` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}/review` | `STORE_MANAGER`+ | Approve or reject selected fields transactionally with optimistic concurrency (`409 STALE_ENRICHMENT_DATA`), decoupled SSRF-checked image ingestion, and `AuditLog` capture |
+| `POST` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}/reject` | `STORE_MANAGER`+ | Reject all remaining `PENDING` fields on an enrichment without modifying internal catalogue data |
+| `POST` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}/retry` | `STORE_MANAGER`+ | Re-fetch a `FAILED` external provider lookup and transition to `PENDING` on recovery |
