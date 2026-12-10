@@ -197,6 +197,16 @@ async def detect_missing_media_objects(
         async with uow_factory() as uow:
             repo = repo_factory(uow)
             assets = await repo.list_media_assets_older_than(created_before=cutoff, limit=limit)
+            # Extract scalars inside UoW before closing session to avoid DetachedInstanceError.
+            asset_refs = [
+                (
+                    str(asset.id),
+                    str(asset.product_id) if asset.product_id else None,
+                    asset.storage_provider,
+                    asset.storage_key,
+                )
+                for asset in assets
+            ]
     except Exception as exc:
         logger.warning(
             "catalogue.media.missing_check_aborted",
@@ -210,12 +220,12 @@ async def detect_missing_media_objects(
 
     verified = 0
     missing_ids: list[str] = []
-    for asset in assets:
-        if asset.storage_provider != storage.provider_name:
+    for asset_id, product_id, storage_provider, storage_key in asset_refs:
+        if storage_provider != storage.provider_name:
             continue
         verified += 1
         try:
-            exists = await storage.object_exists(asset.storage_key)
+            exists = await storage.object_exists(storage_key)
         except (MediaStorageError, OSError) as exc:
             logger.warning(
                 "catalogue.media.missing_check_aborted",
@@ -227,14 +237,14 @@ async def detect_missing_media_objects(
             )
             return verified, tuple(missing_ids), True
         if not exists:
-            missing_ids.append(str(asset.id))
+            missing_ids.append(asset_id)
             logger.warning(
                 "catalogue.media.missing_object_detected",
                 extra={
-                    "media_asset_id": str(asset.id),
-                    "product_id": str(asset.product_id) if asset.product_id else None,
-                    "storage_provider": asset.storage_provider,
-                    "storage_key": asset.storage_key,
+                    "media_asset_id": asset_id,
+                    "product_id": product_id,
+                    "storage_provider": storage_provider,
+                    "storage_key": storage_key,
                 },
             )
 
