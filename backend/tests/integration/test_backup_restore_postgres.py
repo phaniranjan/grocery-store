@@ -47,18 +47,16 @@ async def test_postgres_backup_restore_and_recovery_validation(tmp_path: Path) -
                 text(
                     """
                     INSERT INTO orders (
-                        id, order_number, customer_id, status, delivery_type,
-                        subtotal, discount_amount, drs_total, delivery_fee, total_amount,
-                        vat_total, currency, created_at, updated_at
+                        id, order_number, customer_id, slot_id, fulfilment_type, status,
+                        subtotal_incl_vat, vat_total, total_amount, created_at, updated_at
                     )
                     VALUES (
-                        :id, 'ORD-BACKUP-1', :cid, 'DELIVERED', 'HOME_DELIVERY',
-                        10.00, 0.00, 0.00, 2.00, 12.00,
-                        0.00, 'EUR', :now, :now
+                        :id, 'ORD-BACKUP-1', :cid, :sid, 'DELIVERY', 'DELIVERED',
+                        10.00, 0.00, 12.00, :now, :now
                     )
                     """
                 ),
-                {"id": order_id, "cid": ids["profile_id"], "now": now},
+                {"id": order_id, "cid": ids["profile_id"], "sid": ids["slot_id"], "now": now},
             )
 
         dump_path = tmp_path / "staging_snapshot.dump"
