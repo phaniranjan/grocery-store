@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
+import httpcore
 import httpx
 import pytest
 from app.core.exceptions import ConflictError, ValidationDomainError
@@ -336,6 +337,139 @@ class TestSafeExternalImageDownloaderSSRF:
                 source_license="cc-by-sa-3.0",
                 source_attribution="Contributor",
             )
+
+    @pytest.mark.asyncio
+    async def test_pins_validated_public_ip_despite_dns_rebinding_and_preserves_tls_sni(
+        self,
+    ) -> None:
+        resolver_calls = 0
+
+        async def rebinding_resolver(_host: str, _port: int) -> list[str]:
+            nonlocal resolver_calls
+            resolver_calls += 1
+            if resolver_calls == 1:
+                return ["93.184.216.34"]
+            # Simulated DNS rebinding attack to loopback if second lookup ever occurred
+            return ["127.0.0.1"]
+
+        http_response_bytes = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: image/png\r\n"
+            + f"Content-Length: {len(_VALID_PNG_BYTES)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + _VALID_PNG_BYTES
+        )
+
+        class _SpyAsyncStream(httpcore.AsyncNetworkStream):
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self._offset = 0
+                self.sni_hostnames: list[str | None] = []
+
+            async def read(
+                self,
+                max_bytes: int,
+                timeout: float | None = None,  # noqa: ASYNC109
+            ) -> bytes:
+                _ = timeout
+                if self._offset >= len(self._payload):
+                    return b""
+                chunk = self._payload[self._offset : self._offset + max_bytes]
+                self._offset += len(chunk)
+                return chunk
+
+            async def write(
+                self,
+                buffer: bytes,
+                timeout: float | None = None,  # noqa: ASYNC109
+            ) -> None:
+                _ = (buffer, timeout)
+
+            async def aclose(self) -> None:
+                return None
+
+            async def start_tls(
+                self,
+                ssl_context: object,
+                server_hostname: str | None = None,
+                timeout: float | None = None,  # noqa: ASYNC109
+            ) -> httpcore.AsyncNetworkStream:
+                _ = (ssl_context, timeout)
+                self.sni_hostnames.append(server_hostname)
+                return self
+
+            def get_extra_info(self, info: str) -> object:
+                if info == "ssl_object":
+                    return None
+                return ("93.184.216.34", 443) if info == "server_addr" else None
+
+        spy_stream = _SpyAsyncStream(http_response_bytes)
+
+        class _SpyNetworkBackend(httpcore.AsyncNetworkBackend):
+            def __init__(self) -> None:
+                self.connected_targets: list[tuple[str, int]] = []
+
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,  # noqa: ASYNC109
+                local_address: str | None = None,
+                socket_options: object = None,
+            ) -> httpcore.AsyncNetworkStream:
+                _ = (timeout, local_address, socket_options)
+                self.connected_targets.append((host, port))
+                return spy_stream
+
+            async def connect_unix_socket(
+                self,
+                path: str,
+                timeout: float | None = None,  # noqa: ASYNC109
+                socket_options: object = None,
+            ) -> httpcore.AsyncNetworkStream:
+                raise AssertionError("Unix socket must never be dialed")
+
+            async def sleep(self, seconds: float) -> None:
+                _ = seconds
+
+        spy_backend = _SpyNetworkBackend()
+        downloader = SafeExternalImageDownloader(
+            allowed_hosts=DEFAULT_ALLOWED_EXTERNAL_IMAGE_HOSTS,
+            allowed_licenses=DEFAULT_ALLOWED_IMAGE_LICENSES,
+            max_bytes=1024 * 1024,
+            resolver_fn=rebinding_resolver,
+            network_backend=spy_backend,
+        )
+        result = await downloader.download_and_validate(
+            source_url="https://images.openfoodfacts.org/images/products/539/151/659/0013/front.png",
+            source_license="cc-by-sa-3.0",
+            source_attribution="Open Food Facts contributor @irish_editor",
+        )
+        assert result.content == _VALID_PNG_BYTES
+        assert resolver_calls == 1
+        assert spy_backend.connected_targets == [("93.184.216.34", 443)]
+        assert spy_stream.sni_hostnames == ["images.openfoodfacts.org"]
+
+    @pytest.mark.asyncio
+    async def test_pinned_network_backend_refuses_unpinned_hosts_private_ips_and_unix_sockets(
+        self,
+    ) -> None:
+        from app.modules.catalogue.enrichment.media_ingestion import (
+            _PinnedPublicIpNetworkBackend,
+        )
+
+        backend = _PinnedPublicIpNetworkBackend(
+            pinned_targets={
+                ("images.openfoodfacts.org", 443): "93.184.216.34",
+                ("rebound.example.com", 443): "127.0.0.1",
+            }
+        )
+        with pytest.raises(OSError, match="unpinned or non-public"):
+            await backend.connect_tcp("other.example.com", 443)
+        with pytest.raises(OSError, match="unpinned or non-public"):
+            await backend.connect_tcp("rebound.example.com", 443)
+        with pytest.raises(OSError, match="Unix domain sockets"):
+            await backend.connect_unix_socket("/tmp/docker.sock")
 
 
 class TestDecoupledImageIngestionAndCompensation:

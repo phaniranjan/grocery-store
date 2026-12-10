@@ -3,11 +3,12 @@
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 
 from app.core.exceptions import ExternalServiceUnavailableError, ValidationDomainError
@@ -71,6 +72,120 @@ def _is_public_ip(raw_ip: str) -> bool:
     )
 
 
+class _PinnedPublicIpNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Connects TCP sockets strictly to pre-validated public IPs while keeping SNI hostname."""
+
+    def __init__(
+        self,
+        *,
+        pinned_targets: dict[tuple[str, int], str],
+        delegate: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._pinned_targets = {
+            (host.lower(), port): ip for (host, port), ip in pinned_targets.items()
+        }
+        self._delegate = delegate or httpcore.AsyncNetworkBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pinned_ip = self._pinned_targets.get((host.lower(), port))
+        if pinned_ip is None or not _is_public_ip(pinned_ip):
+            raise OSError(f"Refused unpinned or non-public TCP target {host}:{port}.")
+        return await self._delegate.connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,  # type: ignore[arg-type]
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,  # noqa: ASYNC109
+        socket_options: object = None,
+    ) -> httpcore.AsyncNetworkStream:
+        _ = (path, timeout, socket_options)
+        raise OSError("Unix domain sockets are prohibited for external media downloads.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._delegate.sleep(seconds)
+
+
+class _CoreResponseByteStream(httpx.AsyncByteStream):
+    def __init__(self, core_response: httpcore.Response) -> None:
+        self._core_response = core_response
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._core_response.aiter_stream():
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._core_response.aclose()
+
+
+class _PinnedPublicIpTransport(httpx.AsyncBaseTransport):
+    """HTTP transport binding outbound sockets to DNS-validated IPs without proxies or redirects."""
+
+    def __init__(
+        self,
+        *,
+        pinned_targets: dict[tuple[str, int], str],
+        delegate: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+            max_connections=2,
+            max_keepalive_connections=0,
+            network_backend=_PinnedPublicIpNetworkBackend(
+                pinned_targets=pinned_targets,
+                delegate=delegate,
+            ),
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        core_req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        try:
+            core_resp = await self._pool.handle_async_request(core_req)
+        except httpcore.TimeoutException as exc:
+            raise httpx.TimeoutException(str(exc), request=request) from exc
+        except (
+            httpcore.NetworkError,
+            httpcore.RemoteProtocolError,
+            httpcore.LocalProtocolError,
+            httpcore.UnsupportedProtocol,
+            OSError,
+        ) as exc:
+            raise httpx.TransportError(str(exc), request=request) from exc
+
+        return httpx.Response(
+            status_code=core_resp.status,
+            headers=core_resp.headers,
+            stream=_CoreResponseByteStream(core_resp),
+            extensions=core_resp.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
+
+
 class SafeExternalImageDownloader:
     """Downloads external product images with SSRF, size-cap, license, and magic-byte checks."""
 
@@ -83,6 +198,7 @@ class SafeExternalImageDownloader:
         timeout_seconds: float = 8.0,
         user_agent: str = "GroceryStorePlatform/1.0 (media-enrichment)",
         resolver_fn: DnsResolver = _default_dns_resolver,
+        network_backend: httpcore.AsyncNetworkBackend | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._allowed_hosts = {h.strip().lower() for h in allowed_hosts if h.strip()}
@@ -91,15 +207,16 @@ class SafeExternalImageDownloader:
         self._timeout_seconds = timeout_seconds
         self._user_agent = user_agent
         self._resolver_fn = resolver_fn
+        self._network_backend = network_backend
         self._client = client
 
-    async def validate_url_and_license(
+    async def _validate_url_license_and_ips(
         self,
         *,
         source_url: str,
         source_license: str | None,
         source_attribution: str | None,
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, str, int, str, str, list[str]]:
         """Validate HTTPS, allowlisted host, DNS public IPs, license, and attribution."""
         cleaned_url = source_url.strip()
         parsed = urlsplit(cleaned_url)
@@ -124,6 +241,7 @@ class SafeExternalImageDownloader:
                 "External image URL port is not permitted.",
                 code="UNSAFE_IMAGE_PORT",
             )
+        port = parsed.port or 443
 
         clean_license = (source_license or "").strip().lower()
         clean_attribution = (source_attribution or "").strip()
@@ -137,13 +255,35 @@ class SafeExternalImageDownloader:
                 code="UNLICENSED_EXTERNAL_IMAGE",
             )
 
-        resolved_ips = await self._resolver_fn(host, parsed.port or 443)
+        resolved_ips = await self._resolver_fn(host, port)
         if not resolved_ips or not all(_is_public_ip(ip) for ip in resolved_ips):
             raise ValidationDomainError(
                 "External image URL resolved to a non-public IP address.",
                 code="SSRF_BLOCKED",
             )
 
+        return cleaned_url, host, port, clean_license, clean_attribution, resolved_ips
+
+    async def validate_url_and_license(
+        self,
+        *,
+        source_url: str,
+        source_license: str | None,
+        source_attribution: str | None,
+    ) -> tuple[str, str, str]:
+        """Validate HTTPS, allowlisted host, DNS public IPs, license, and attribution."""
+        (
+            cleaned_url,
+            _host,
+            _port,
+            clean_license,
+            clean_attribution,
+            _ips,
+        ) = await self._validate_url_license_and_ips(
+            source_url=source_url,
+            source_license=source_license,
+            source_attribution=source_attribution,
+        )
         return cleaned_url, clean_license, clean_attribution
 
     async def download_and_validate(
@@ -153,8 +293,15 @@ class SafeExternalImageDownloader:
         source_license: str | None,
         source_attribution: str | None,
     ) -> ValidatedExternalImage:
-        """Fetch an allowlisted external image without DB locks and verify magic bytes."""
-        cleaned_url, clean_license, clean_attribution = await self.validate_url_and_license(
+        """Fetch an allowlisted external image using IP-pinned TCP without DB locks."""
+        (
+            cleaned_url,
+            host,
+            port,
+            clean_license,
+            clean_attribution,
+            resolved_ips,
+        ) = await self._validate_url_license_and_ips(
             source_url=source_url,
             source_license=source_license,
             source_attribution=source_attribution,
@@ -162,8 +309,13 @@ class SafeExternalImageDownloader:
 
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(
+            transport=_PinnedPublicIpTransport(
+                pinned_targets={(host, port): resolved_ips[0]},
+                delegate=self._network_backend,
+            ),
             timeout=httpx.Timeout(self._timeout_seconds),
             follow_redirects=False,
+            trust_env=False,
         )
         try:
             try:

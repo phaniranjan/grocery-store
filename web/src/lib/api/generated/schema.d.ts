@@ -4095,7 +4095,7 @@ export interface components {
          * @description Lifecycle status of a staged external enrichment record.
          * @enum {string}
          */
-        EnrichmentStatus: "PENDING" | "PARTIALLY_APPROVED" | "APPROVED" | "REJECTED" | "SUPERSEDED" | "FAILED";
+        EnrichmentStatus: "PENDING" | "PARTIALLY_APPROVED" | "APPROVED" | "REJECTED" | "SUPERSEDED" | "FAILED" | "RETRYING";
         /**
          * FulfilmentQuoteResponse
          * @description Eircode geographic serviceability check and delivery/collection fee quote.

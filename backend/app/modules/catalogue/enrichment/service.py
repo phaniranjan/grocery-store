@@ -166,6 +166,7 @@ class CatalogueEnrichmentService:
         image_downloader: ExternalImageDownloader | None = None,
         allow_external_images: bool = False,
         snapshot_retention_days: int = 30,
+        retry_lease_ttl: timedelta = timedelta(minutes=5),
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._uow_factory = uow_factory
@@ -176,6 +177,7 @@ class CatalogueEnrichmentService:
         self._image_downloader = image_downloader
         self._allow_external_images = allow_external_images
         self._snapshot_retention_days = snapshot_retention_days
+        self._retry_lease_ttl = retry_lease_ttl
         self._clock = clock
 
     async def trigger_enrichment(
@@ -204,12 +206,14 @@ class CatalogueEnrichmentService:
                 product_id=payload.product_id,
                 requested_barcode=payload.barcode,
             )
+            # Capture scalar ID inside UoW1 to avoid DetachedInstanceError after close.
+            target_product_id = target_product.id
 
             if not payload.refresh:
                 existing_rows, _ = await repo.list_enrichments(
                     status=EnrichmentStatus.PENDING.value,
                     provider=payload.provider,
-                    product_id=target_product.id,
+                    product_id=target_product_id,
                     page=1,
                     page_size=1,
                 )
@@ -224,7 +228,7 @@ class CatalogueEnrichmentService:
             )
         except ExternalServiceUnavailableError as exc:
             return await self._record_failed_staging(
-                product_id=target_product.id,
+                product_id=target_product_id,
                 barcode=effective_barcode,
                 provider_name=payload.provider,
                 idempotency_key=clean_idem,
@@ -259,7 +263,7 @@ class CatalogueEnrichmentService:
                 if existing_idem is not None:
                     return await self._load_detail(repo, existing_idem)
 
-            locked_product = await repo.get_product_by_id(target_product.id, for_update=True)
+            locked_product = await repo.get_product_by_id(target_product_id, for_update=True)
             if locked_product is None:
                 raise NotFoundError("Target product not found.", code="PRODUCT_NOT_FOUND")
 
@@ -426,6 +430,7 @@ class CatalogueEnrichmentService:
                 if enrichment.status in {
                     EnrichmentStatus.FAILED.value,
                     EnrichmentStatus.SUPERSEDED.value,
+                    EnrichmentStatus.RETRYING.value,
                 }:
                     raise ConflictError(
                         f"Cannot review enrichment in '{enrichment.status}' status.",
@@ -547,6 +552,7 @@ class CatalogueEnrichmentService:
                 if locked_enrichment.status in {
                     EnrichmentStatus.FAILED.value,
                     EnrichmentStatus.SUPERSEDED.value,
+                    EnrichmentStatus.RETRYING.value,
                 }:
                     raise ConflictError(
                         f"Cannot review enrichment in '{locked_enrichment.status}' status.",
@@ -777,39 +783,87 @@ class CatalogueEnrichmentService:
         ip_address: str | None,
         request_id: str | None,
     ) -> CatalogueEnrichmentDetailResponse:
-        """Reject all remaining PENDING fields on an enrichment without touching product data."""
-        detail = await self.get_enrichment_detail(enrichment_id)
-        pending_decisions = [
-            EnrichmentFieldReviewDecision(field_name=f.field_name, decision="REJECT")
-            for f in detail.fields
-            if f.review_status == EnrichmentFieldReviewStatus.PENDING
-        ]
-        if not pending_decisions:
-            if detail.status == EnrichmentStatus.PENDING:
-                async with self._uow_factory() as uow:
-                    repo = self._repo_factory(uow.session)
-                    locked = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
-                    if locked is None:
-                        raise NotFoundError(
-                            "Catalogue enrichment record not found.",
-                            code="ENRICHMENT_NOT_FOUND",
-                        )
-                    locked.status = EnrichmentStatus.REJECTED.value
-                    locked.reviewed_at = self._clock()
-                    locked.reviewed_by_user_id = actor_user_id
-                    locked.updated_at = locked.reviewed_at
-                    await uow.commit()
-                return await self.get_enrichment_detail(enrichment_id)
-            return detail
+        """Reject all remaining PENDING fields atomically and always log an audit entry."""
+        reviewed_at = self._clock()
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            audit_repo = self._audit_repo_factory(uow.session)
 
-        return await self.review_enrichment(
-            enrichment_id,
-            ReviewEnrichmentRequest(decisions=pending_decisions),
-            actor_user_id=actor_user_id,
-            actor_role=actor_role,
-            ip_address=ip_address,
-            request_id=request_id,
-        )
+            locked_enrichment = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
+            if locked_enrichment is None:
+                raise NotFoundError(
+                    "Catalogue enrichment record not found.",
+                    code="ENRICHMENT_NOT_FOUND",
+                )
+            if locked_enrichment.status in {
+                EnrichmentStatus.FAILED.value,
+                EnrichmentStatus.SUPERSEDED.value,
+                EnrichmentStatus.RETRYING.value,
+            }:
+                raise ConflictError(
+                    f"Cannot reject enrichment in '{locked_enrichment.status}' status.",
+                    code="INVALID_ENRICHMENT_STATE",
+                )
+
+            fields = await repo.list_fields_for_enrichment(enrichment_id, for_update=True)
+            product = (
+                await repo.get_product_by_id(locked_enrichment.product_id)
+                if locked_enrichment.product_id is not None
+                else None
+            )
+
+            previous_status = locked_enrichment.status
+            field_audit_summaries: list[dict[str, Any]] = []
+            for field_row in fields:
+                if field_row.review_status == EnrichmentFieldReviewStatus.PENDING.value:
+                    field_row.review_status = EnrichmentFieldReviewStatus.REJECTED.value
+                    field_row.reviewed_by_user_id = actor_user_id
+                    field_row.reviewed_at = reviewed_at
+                    field_audit_summaries.append(
+                        {
+                            "field_name": field_row.field_name,
+                            "decision": "REJECT",
+                            "before_value": _compact_audit_value(field_row.existing_value),
+                            "after_value": _compact_audit_value(field_row.existing_value),
+                        }
+                    )
+
+            next_status = _compute_parent_status(fields).value
+            if not field_audit_summaries and next_status == previous_status:
+                return self._build_detail_response(locked_enrichment, product, fields)
+
+            locked_enrichment.status = next_status
+            locked_enrichment.reviewed_at = reviewed_at
+            locked_enrichment.reviewed_by_user_id = actor_user_id
+            locked_enrichment.updated_at = reviewed_at
+
+            await audit_repo.add_entry(
+                AuditLogModel(
+                    id=uuid4(),
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role.value,
+                    action="CATALOGUE_ENRICHMENT_REVIEWED",
+                    entity_type="catalogue_enrichment",
+                    entity_id=locked_enrichment.id,
+                    before_state={"status": previous_status},
+                    after_state={
+                        "enrichment_id": str(locked_enrichment.id),
+                        "product_id": str(locked_enrichment.product_id)
+                        if locked_enrichment.product_id is not None
+                        else None,
+                        "provider": locked_enrichment.provider,
+                        "provider_product_id": locked_enrichment.provider_product_id,
+                        "barcode": locked_enrichment.barcode,
+                        "status": locked_enrichment.status,
+                        "decisions": field_audit_summaries,
+                    },
+                    ip_address=normalize_ip_for_inet(ip_address),
+                    request_id=truncate_request_id(request_id),
+                    created_at=reviewed_at,
+                )
+            )
+            await uow.commit()
+            return self._build_detail_response(locked_enrichment, product, fields)
 
     async def retry_enrichment(
         self,
@@ -820,85 +874,122 @@ class CatalogueEnrichmentService:
         ip_address: str | None,
         request_id: str | None,
     ) -> CatalogueEnrichmentDetailResponse:
-        """Retry a FAILED enrichment fetch without holding DB locks across external HTTP."""
+        """Atomically claim a FAILED record (RETRYING) before querying the external provider."""
+        claimed_at = self._clock()
+        # Phase 1 (Tx1): serialize claim via FOR UPDATE so concurrent retries cannot duplicate work.
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
-            enrichment = await repo.get_enrichment_by_id(enrichment_id)
-            if enrichment is None:
+            audit_repo = self._audit_repo_factory(uow.session)
+            locked = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
+            if locked is None:
                 raise NotFoundError(
                     "Catalogue enrichment record not found.",
                     code="ENRICHMENT_NOT_FOUND",
                 )
-            if enrichment.status != EnrichmentStatus.FAILED.value:
+            if locked.product_id is None:
+                raise ConflictError(
+                    "Unlinked failed enrichment cannot be retried.",
+                    code="ENRICHMENT_PRODUCT_REQUIRED",
+                )
+            if locked.status == EnrichmentStatus.RETRYING.value:
+                lease_expired = (
+                    locked.retry_claimed_at is None
+                    or (claimed_at - locked.retry_claimed_at) >= self._retry_lease_ttl
+                )
+                if not lease_expired:
+                    raise ConflictError(
+                        "An enrichment retry is already in progress for this record.",
+                        code="ENRICHMENT_RETRY_IN_PROGRESS",
+                    )
+            elif locked.status != EnrichmentStatus.FAILED.value:
                 raise ConflictError(
                     "Only FAILED enrichment records can be retried.",
                     code="ENRICHMENT_NOT_RETRYABLE",
                 )
-            barcode = enrichment.barcode
-            product_id = enrichment.product_id
-            provider_name = enrichment.provider
 
-        if product_id is None:
-            raise ConflictError(
-                "Unlinked failed enrichment cannot be retried.",
-                code="ENRICHMENT_PRODUCT_REQUIRED",
+            previous_status = locked.status
+            locked.status = EnrichmentStatus.RETRYING.value
+            locked.retry_claimed_at = claimed_at
+            locked.updated_at = claimed_at
+            barcode = locked.barcode
+            product_id = locked.product_id
+            provider_name = locked.provider
+
+            await audit_repo.add_entry(
+                AuditLogModel(
+                    id=uuid4(),
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role.value,
+                    action="CATALOGUE_ENRICHMENT_RETRY_CLAIMED",
+                    entity_type="catalogue_enrichment",
+                    entity_id=locked.id,
+                    before_state={"status": previous_status},
+                    after_state={
+                        "enrichment_id": str(locked.id),
+                        "status": locked.status,
+                        "retry_claimed_at": claimed_at.isoformat(),
+                    },
+                    ip_address=normalize_ip_for_inet(ip_address),
+                    request_id=truncate_request_id(request_id),
+                    created_at=claimed_at,
+                )
             )
+            await uow.commit()
 
-        now = self._clock()
+        # Phase 2 (External network I/O outside any DB transaction/lock)
         try:
             lookup_result = await self._provider.fetch_by_barcode(
                 barcode,
                 actor_key=str(actor_user_id),
             )
         except ExternalServiceUnavailableError as exc:
-            async with self._uow_factory() as uow:
-                repo = self._repo_factory(uow.session)
-                audit_repo = self._audit_repo_factory(uow.session)
-                locked = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
-                if locked is None:
-                    raise NotFoundError(
-                        "Catalogue enrichment record not found.",
-                        code="ENRICHMENT_NOT_FOUND",
-                    ) from exc
-                locked.retry_count += 1
-                locked.last_error_code = "PROVIDER_UNAVAILABLE"
-                locked.last_error_message = str(exc)[:500]
-                locked.fetched_at = now
-                locked.updated_at = now
-                await audit_repo.add_entry(
-                    AuditLogModel(
-                        id=uuid4(),
-                        actor_user_id=actor_user_id,
-                        actor_role=actor_role.value,
-                        action="CATALOGUE_ENRICHMENT_RETRY_FAILED",
-                        entity_type="catalogue_enrichment",
-                        entity_id=locked.id,
-                        before_state=None,
-                        after_state={
-                            "enrichment_id": str(locked.id),
-                            "retry_count": locked.retry_count,
-                            "status": locked.status,
-                        },
-                        ip_address=normalize_ip_for_inet(ip_address),
-                        request_id=truncate_request_id(request_id),
-                        created_at=now,
-                    )
-                )
-                await uow.commit()
-                return await self._load_detail(repo, locked)
+            return await self._release_retry_to_failed(
+                enrichment_id=enrichment_id,
+                claimed_at=claimed_at,
+                error_code="PROVIDER_UNAVAILABLE",
+                error_message=str(exc),
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                ip_address=ip_address,
+                request_id=request_id,
+            )
+        except Exception as exc:
+            await self._release_retry_to_failed(
+                enrichment_id=enrichment_id,
+                claimed_at=claimed_at,
+                error_code=getattr(exc, "code", "RETRY_FAILED"),
+                error_message=str(exc),
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                ip_address=ip_address,
+                request_id=request_id,
+            )
+            raise
 
         if (
             lookup_result.outcome == ProviderLookupOutcome.NOT_FOUND
             or lookup_result.product is None
         ):
+            await self._release_retry_to_failed(
+                enrichment_id=enrichment_id,
+                claimed_at=claimed_at,
+                error_code="EXTERNAL_PRODUCT_NOT_FOUND",
+                error_message="Product barcode was not found in the external catalogue provider.",
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                ip_address=ip_address,
+                request_id=request_id,
+            )
             raise NotFoundError(
                 "Product barcode was not found in the external catalogue provider.",
                 code="EXTERNAL_PRODUCT_NOT_FOUND",
             )
 
         external_product = lookup_result.product
+        now = self._clock()
         expires_at = now + timedelta(days=self._snapshot_retention_days)
 
+        # Phase 3 (Tx2): verify ownership claim matches and transition RETRYING -> PENDING
         async with self._uow_factory() as uow:
             repo = self._repo_factory(uow.session)
             audit_repo = self._audit_repo_factory(uow.session)
@@ -911,10 +1002,13 @@ class CatalogueEnrichmentService:
                 )
             if locked_product is None:
                 raise NotFoundError("Target product not found.", code="PRODUCT_NOT_FOUND")
-            if locked.status != EnrichmentStatus.FAILED.value:
+            if (
+                locked.status != EnrichmentStatus.RETRYING.value
+                or locked.retry_claimed_at != claimed_at
+            ):
                 raise ConflictError(
-                    "Only FAILED enrichment records can be retried.",
-                    code="ENRICHMENT_NOT_RETRYABLE",
+                    "Enrichment retry claim expired or was superseded.",
+                    code="ENRICHMENT_RETRY_SUPERSEDED",
                 )
 
             await repo.supersede_open_enrichments(
@@ -940,6 +1034,7 @@ class CatalogueEnrichmentService:
             locked.last_error_code = None
             locked.last_error_message = None
             locked.retry_count += 1
+            locked.retry_claimed_at = None
             locked.fetched_at = now
             locked.updated_at = now
 
@@ -969,7 +1064,7 @@ class CatalogueEnrichmentService:
                     action="CATALOGUE_ENRICHMENT_RETRIED",
                     entity_type="catalogue_enrichment",
                     entity_id=locked.id,
-                    before_state={"status": EnrichmentStatus.FAILED.value},
+                    before_state={"status": EnrichmentStatus.RETRYING.value},
                     after_state={
                         "enrichment_id": str(locked.id),
                         "retry_count": locked.retry_count,
@@ -982,6 +1077,66 @@ class CatalogueEnrichmentService:
             )
             await uow.commit()
             return self._build_detail_response(locked, locked_product, field_models)
+
+    async def _release_retry_to_failed(
+        self,
+        *,
+        enrichment_id: UUID,
+        claimed_at: datetime,
+        error_code: str,
+        error_message: str,
+        actor_user_id: UUID,
+        actor_role: UserRole,
+        ip_address: str | None,
+        request_id: str | None,
+    ) -> CatalogueEnrichmentDetailResponse:
+        now = self._clock()
+        async with self._uow_factory() as uow:
+            repo = self._repo_factory(uow.session)
+            audit_repo = self._audit_repo_factory(uow.session)
+            locked = await repo.get_enrichment_by_id(enrichment_id, for_update=True)
+            if locked is None:
+                raise NotFoundError(
+                    "Catalogue enrichment record not found.",
+                    code="ENRICHMENT_NOT_FOUND",
+                )
+            if (
+                locked.status != EnrichmentStatus.RETRYING.value
+                or locked.retry_claimed_at != claimed_at
+            ):
+                raise ConflictError(
+                    "Enrichment retry claim expired or was superseded.",
+                    code="ENRICHMENT_RETRY_SUPERSEDED",
+                )
+            locked.status = EnrichmentStatus.FAILED.value
+            locked.retry_count += 1
+            locked.retry_claimed_at = None
+            locked.last_error_code = str(error_code)[:64]
+            locked.last_error_message = error_message[:500]
+            locked.fetched_at = now
+            locked.updated_at = now
+            await audit_repo.add_entry(
+                AuditLogModel(
+                    id=uuid4(),
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role.value,
+                    action="CATALOGUE_ENRICHMENT_RETRY_FAILED",
+                    entity_type="catalogue_enrichment",
+                    entity_id=locked.id,
+                    before_state={"status": EnrichmentStatus.RETRYING.value},
+                    after_state={
+                        "enrichment_id": str(locked.id),
+                        "retry_count": locked.retry_count,
+                        "status": locked.status,
+                        "error_code": locked.last_error_code,
+                    },
+                    ip_address=normalize_ip_for_inet(ip_address),
+                    request_id=truncate_request_id(request_id),
+                    created_at=now,
+                )
+            )
+            await uow.commit()
+            return await self._load_detail(repo, locked)
 
     async def _resolve_target_product_and_barcode(
         self,

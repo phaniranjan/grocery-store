@@ -1,5 +1,6 @@
+import asyncio
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import cast
 from uuid import UUID, uuid4
@@ -643,3 +644,194 @@ class TestFieldApprovalOptimisticConcurrencyAndTransitions:
             in {EnrichmentFieldReviewStatus.REJECTED, EnrichmentFieldReviewStatus.INVALID}
             for f in dismissed.fields
         )
+
+    @pytest.mark.asyncio
+    async def test_reject_pending_when_zero_valid_fields_writes_audit_entry(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        state = _MemoryState()
+        product = _make_product()
+        state.products[product.id] = product
+
+        # Build external product where every single field is MISSING/UNAVAILABLE (0 PENDING fields)
+        empty_ext = ExternalCatalogueProduct(
+            provider=OFF_PROVIDER_NAME,
+            provider_product_id="5391516590013",
+            barcode="5391516590013",
+            database_license=OFF_DATABASE_LICENSE,
+            database_attribution=OFF_DATABASE_ATTRIBUTION,
+            market_relevance=MarketRelevance.UNKNOWN,
+            sales_markets_tags=[],
+            source_countries_raw=None,
+            product_origin_tags=[],
+            manufacturing_places_raw=None,
+            field_results={
+                field_name: NormalizedFieldResult(None, EnrichmentFieldValidationStatus.MISSING)
+                for field_name in EnrichableFieldName
+            },
+        )
+        service = _build_service(
+            state,
+            _StubProvider(
+                ProviderLookupResult(outcome=ProviderLookupOutcome.FOUND, product=empty_ext)
+            ),
+            now,
+        )
+        staged = await service.trigger_enrichment(
+            TriggerEnrichmentRequest(product_id=product.id),
+            actor_user_id=uuid4(),
+            actor_role=UserRole.ADMIN,
+            ip_address="127.0.0.1",
+            request_id="req-empty",
+        )
+        assert staged.status == EnrichmentStatus.PENDING
+        assert staged.pending_field_count == 0
+        staged_audit_count = len(state.audit_logs)
+
+        rejected = await service.reject_pending_enrichment(
+            staged.id,
+            actor_user_id=uuid4(),
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address="127.0.0.1",
+            request_id="req-reject-empty",
+        )
+        assert rejected.status == EnrichmentStatus.REJECTED
+        assert len(state.audit_logs) == staged_audit_count + 1
+        review_audit = state.audit_logs[-1]
+        assert review_audit.action == "CATALOGUE_ENRICHMENT_REVIEWED"
+        assert review_audit.before_state == {"status": "PENDING"}
+        assert review_audit.after_state is not None
+        assert review_audit.after_state["status"] == "REJECTED"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_retry_claims_ownership_and_blocks_duplicate_provider_call(
+        self,
+    ) -> None:
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        state = _MemoryState()
+        product = _make_product()
+        state.products[product.id] = product
+
+        class _BarrierProvider:
+            provider_name = OFF_PROVIDER_NAME
+
+            def __init__(self) -> None:
+                self.calls = 0
+                self.entered = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def fetch_by_barcode(
+                self, barcode: str, *, actor_key: str | None = None
+            ) -> ProviderLookupResult:
+                _ = (barcode, actor_key)
+                self.calls += 1
+                if self.calls == 1:
+                    return ProviderLookupResult(outcome=ProviderLookupOutcome.NOT_FOUND)
+                self.entered.set()
+                await self.release.wait()
+                return _make_external_result()
+
+        # First fail staging with a failing provider, then retry with a barrier provider
+        failing_service = _build_service(
+            state, _StubProvider(ExternalServiceUnavailableError("Transient outage")), now
+        )
+        failed = await failing_service.trigger_enrichment(
+            TriggerEnrichmentRequest(product_id=product.id),
+            actor_user_id=uuid4(),
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id=None,
+        )
+        assert failed.status == EnrichmentStatus.FAILED
+
+        barrier_provider = _BarrierProvider()
+        barrier_provider.calls = 1  # skip call 1 branch
+        retry_service = CatalogueEnrichmentService(
+            uow_factory=lambda: cast(UnitOfWork, _MemoryUoW(state)),
+            provider=barrier_provider,
+            repo_factory=lambda _s: _MemoryEnrichmentRepo(state),
+            audit_repo_factory=lambda _s: _MemoryAuditRepo(state),
+            clock=lambda: now,
+        )
+
+        first_task = asyncio.create_task(
+            retry_service.retry_enrichment(
+                failed.id,
+                actor_user_id=uuid4(),
+                actor_role=UserRole.STORE_MANAGER,
+                ip_address=None,
+                request_id="retry-1",
+            )
+        )
+        await barrier_provider.entered.wait()
+        assert state.enrichments[failed.id].status == EnrichmentStatus.RETRYING.value
+
+        with pytest.raises(ConflictError, match="already in progress"):
+            await retry_service.retry_enrichment(
+                failed.id,
+                actor_user_id=uuid4(),
+                actor_role=UserRole.ADMIN,
+                ip_address=None,
+                request_id="retry-2",
+            )
+
+        barrier_provider.release.set()
+        recovered = await first_task
+        assert recovered.status == EnrichmentStatus.PENDING
+        assert recovered.retry_count == 1
+        assert (
+            barrier_provider.calls == 2
+        )  # only ONE provider HTTP call executed across both retries
+
+    @pytest.mark.asyncio
+    async def test_retry_reclaims_expired_lease_and_releases_on_not_found(self) -> None:
+        clock_now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        state = _MemoryState()
+        product = _make_product()
+        state.products[product.id] = product
+
+        provider = _StubProvider(ExternalServiceUnavailableError("Transient outage"))
+        service = CatalogueEnrichmentService(
+            uow_factory=lambda: cast(UnitOfWork, _MemoryUoW(state)),
+            provider=provider,
+            repo_factory=lambda _s: _MemoryEnrichmentRepo(state),
+            audit_repo_factory=lambda _s: _MemoryAuditRepo(state),
+            retry_lease_ttl=timedelta(minutes=5),
+            clock=lambda: clock_now,
+        )
+        failed = await service.trigger_enrichment(
+            TriggerEnrichmentRequest(product_id=product.id),
+            actor_user_id=uuid4(),
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id=None,
+        )
+
+        # Simulate crashed previous worker leaving RETRYING row past lease TTL
+        state.enrichments[failed.id].status = EnrichmentStatus.RETRYING.value
+        state.enrichments[failed.id].retry_claimed_at = clock_now - timedelta(minutes=6)
+
+        # First reclaim hits NOT_FOUND: record must safely release RETRYING -> FAILED
+        provider.result = ProviderLookupResult(outcome=ProviderLookupOutcome.NOT_FOUND)
+        with pytest.raises(NotFoundError):
+            await service.retry_enrichment(
+                failed.id,
+                actor_user_id=uuid4(),
+                actor_role=UserRole.STORE_MANAGER,
+                ip_address=None,
+                request_id="reclaim-not-found",
+            )
+        assert state.enrichments[failed.id].status == EnrichmentStatus.FAILED.value
+        assert state.enrichments[failed.id].retry_claimed_at is None
+        assert state.enrichments[failed.id].last_error_code == "EXTERNAL_PRODUCT_NOT_FOUND"
+
+        # Subsequent retry when provider recovers succeeds cleanly
+        provider.result = _make_external_result()
+        recovered = await service.retry_enrichment(
+            failed.id,
+            actor_user_id=uuid4(),
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="reclaim-ok",
+        )
+        assert recovered.status == EnrichmentStatus.PENDING
+        assert recovered.retry_count == 2

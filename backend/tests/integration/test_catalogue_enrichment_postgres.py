@@ -448,3 +448,93 @@ async def test_postgres_enrichment_retention_purge_and_multi_instance_rate_limit
         assert http_calls == 2
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_concurrent_retry_claims_ownership_and_prevents_duplicate_lookup(
+    migrated_db: Settings,
+) -> None:
+    engine = create_db_engine(migrated_db)
+    session_factory = create_session_factory(engine)
+    uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
+
+    lookup_calls = 0
+    retry_entered = asyncio.Event()
+    retry_release = asyncio.Event()
+    fail_mode = True
+
+    async def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        if fail_mode:
+            return httpx.Response(503)
+        retry_entered.set()
+        await retry_release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "status": 1,
+                "product": {
+                    "code": "5391516590013",
+                    "product_name_en": "Recovered Irish Milk 1L",
+                    "brands": "Glenisk",
+                    "countries_tags": ["en:ireland"],
+                },
+            },
+        )
+
+    try:
+        async with engine.begin() as conn:
+            manager_id, product_id = await _seed_catalogue_product(
+                conn,
+                barcode="5391516590013",
+                name="Milk 1L",
+                sku="MILK-CONC-RETRY",
+            )
+
+        provider = OpenFoodFactsProvider(
+            base_url="https://world.openfoodfacts.org",
+            user_agent="GroceryStoreIntegration/1.0",
+            max_retries=0,
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        service = CatalogueEnrichmentService(uow_factory=uow_factory, provider=provider)
+        failed = await service.trigger_enrichment(
+            TriggerEnrichmentRequest(product_id=product_id),
+            actor_user_id=manager_id,
+            actor_role=UserRole.STORE_MANAGER,
+            ip_address=None,
+            request_id="init-fail",
+        )
+        assert failed.status == EnrichmentStatus.FAILED
+
+        fail_mode = False
+        lookup_calls = 0
+        task1 = asyncio.create_task(
+            service.retry_enrichment(
+                failed.id,
+                actor_user_id=manager_id,
+                actor_role=UserRole.STORE_MANAGER,
+                ip_address=None,
+                request_id="pg-retry-1",
+            )
+        )
+        await retry_entered.wait()
+
+        # Concurrent retry while first retry owns RETRYING lease gets 409 immediately
+        with pytest.raises(ConflictError, match="already in progress"):
+            await service.retry_enrichment(
+                failed.id,
+                actor_user_id=manager_id,
+                actor_role=UserRole.STORE_MANAGER,
+                ip_address=None,
+                request_id="pg-retry-2",
+            )
+
+        retry_release.set()
+        recovered = await task1
+        assert recovered.status == EnrichmentStatus.PENDING
+        assert recovered.retry_count == 1
+        assert lookup_calls == 1
+    finally:
+        await engine.dispose()

@@ -90,6 +90,7 @@ def upgrade() -> None:
         sa.Column("last_error_code", sa.String(length=64), nullable=True),
         sa.Column("last_error_message", sa.Text(), nullable=True),
         sa.Column("retry_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("retry_claimed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("fetched_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("reviewed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("reviewed_by_user_id", postgresql.UUID(as_uuid=True), nullable=True),
@@ -107,7 +108,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "status IN ('PENDING', 'PARTIALLY_APPROVED', 'APPROVED', 'REJECTED', "
-            "'SUPERSEDED', 'FAILED')",
+            "'SUPERSEDED', 'FAILED', 'RETRYING')",
             name="ck_catalogue_enrichments_status",
         ),
         sa.CheckConstraint(

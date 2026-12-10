@@ -30,7 +30,7 @@ class CatalogueEnrichmentModel(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('PENDING', 'PARTIALLY_APPROVED', 'APPROVED', 'REJECTED', "
-            "'SUPERSEDED', 'FAILED')",
+            "'SUPERSEDED', 'FAILED', 'RETRYING')",
             name="ck_catalogue_enrichments_status",
         ),
         CheckConstraint(
@@ -111,6 +111,9 @@ class CatalogueEnrichmentModel(Base):
     last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     retry_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
+    )
+    retry_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
     )
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     reviewed_at: Mapped[datetime | None] = mapped_column(

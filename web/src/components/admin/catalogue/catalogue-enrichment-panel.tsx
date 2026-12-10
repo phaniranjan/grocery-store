@@ -51,6 +51,7 @@ const STATUS_BADGES: Record<EnrichmentStatus, { label: string; tone: BadgeTone }
   REJECTED: { label: "Rejected", tone: "red" },
   SUPERSEDED: { label: "Superseded", tone: "neutral" },
   FAILED: { label: "Fetch Failed", tone: "red" },
+  RETRYING: { label: "Retrying", tone: "amber" },
 };
 
 const FIELD_REVIEW_BADGES: Record<EnrichmentFieldReviewStatus, { label: string; tone: BadgeTone }> = {

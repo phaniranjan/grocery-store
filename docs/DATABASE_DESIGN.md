@@ -707,7 +707,8 @@ CREATE TABLE return_items (
 --   - `catalogue_enrichments` (`uq_catalogue_enrichments_pending_product`,
 --     `uq_catalogue_enrichments_pending_barcode`, `uq_catalogue_enrichments_idempotency_key`,
 --     `ix_catalogue_enrichments_raw_expires`, market vs origin metadata, sanitized `raw_snapshot`
---     with `raw_snapshot_expires_at` & `raw_snapshot_purged_at`)
+--     with `raw_snapshot_expires_at` & `raw_snapshot_purged_at`, atomic `RETRYING` lease via
+--     `retry_claimed_at`)
 --   - `catalogue_enrichment_fields` (`uq_catalogue_enrichment_fields_name`, per-field
 --     `existing_value` / `proposed_value` JSONB, `validation_status`, `review_status`)
 ```

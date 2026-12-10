@@ -373,12 +373,12 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     {"id": uuid4(), "order_id": order_id},
                 )
 
-        # Verify stepping back one revision returns cleanly to 0010_refund_requests_and_returns
+        # Verify stepping back one revision returns cleanly to 0012_customer_engagement
         _run_alembic("downgrade", "-1")
 
         async with engine.connect() as conn:
             revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_step_down == "0011_loyalty_and_rewards"
+            assert revision_step_down == "0012_customer_engagement"
             tables_after_step_down = set(
                 (
                     await conn.scalars(
@@ -386,12 +386,9 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     )
                 ).all()
             )
-            assert {
-                "customer_notification_preferences",
-                "marketing_consent_history",
-                "notifications",
-                "notification_delivery_attempts",
-            }.isdisjoint(tables_after_step_down)
+            assert {"catalogue_enrichments", "catalogue_enrichment_fields"}.isdisjoint(
+                tables_after_step_down
+            )
 
         # Verify clean downgrade removes all schema objects, indexes, trigger, and function
         _run_alembic("downgrade", "base")

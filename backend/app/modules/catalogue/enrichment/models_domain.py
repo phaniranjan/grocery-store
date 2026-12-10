@@ -62,6 +62,7 @@ class EnrichmentStatus(StrEnum):
     REJECTED = "REJECTED"
     SUPERSEDED = "SUPERSEDED"
     FAILED = "FAILED"
+    RETRYING = "RETRYING"
 
 
 @dataclass(frozen=True, slots=True)
