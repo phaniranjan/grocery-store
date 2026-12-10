@@ -476,6 +476,7 @@ export function CatalogueEnrichmentPanel({
                 <option value="APPROVED">Approved</option>
                 <option value="REJECTED">Rejected</option>
                 <option value="FAILED">Failed</option>
+                <option value="RETRYING">Retrying</option>
                 <option value="SUPERSEDED">Superseded</option>
               </select>
             </div>

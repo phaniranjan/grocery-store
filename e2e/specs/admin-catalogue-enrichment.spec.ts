@@ -90,8 +90,9 @@ test.describe("Admin catalogue enrichment workflow (3G.11)", () => {
     await page.getByLabel(/ean-8 \/ upc-a \/ ean-13 barcode/i).fill(barcode);
     await page.getByRole("button", { name: /fetch & stage/i }).click();
 
-    await expect(page.getByRole("heading", { name: /field-level review/i })).toBeVisible();
-    await expect(page.getByText("Irish Market").first()).toBeVisible();
+    const reviewSection = page.getByRole("region", { name: /field-level review/i });
+    await expect(reviewSection).toBeVisible();
+    await expect(reviewSection.getByText("Irish Market")).toBeVisible();
 
     // 3. Before approval, customer catalogue MUST still show ONLY internal name and NO unapproved ingredients
     await page.goto(`/catalogue?q=${encodeURIComponent(sku)}`);
