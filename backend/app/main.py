@@ -187,6 +187,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request_id_ctx.reset(req_token)
         response.headers["X-Request-ID"] = req_id
         response.headers["X-Correlation-ID"] = req_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if request.url.path == "/metrics":
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     register_exception_handlers(app)

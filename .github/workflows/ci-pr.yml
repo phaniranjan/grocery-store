@@ -278,6 +278,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Ensure PostgreSQL 16 client tools for backup and restore tests
+        run: |
+          if ! command -v pg_dump >/dev/null 2>&1 || ! pg_dump --version | grep -qE " 16\."; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client-16 || sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
       - name: Run selected PostgreSQL integration tests
         env:
           APP_ENV: test

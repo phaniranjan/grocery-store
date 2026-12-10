@@ -6,6 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN addgroup --system --gid 10001 appgroup \
+    && adduser --system --uid 10001 --ingroup appgroup --home /home/appuser appuser \
+    && mkdir -p /var/lib/grocery-store/media \
+    && chown -R appuser:appgroup /var/lib/grocery-store /app
+
 COPY pyproject.toml ./
 RUN mkdir -p app && pip install --upgrade pip && pip install .
 
@@ -13,6 +18,9 @@ COPY alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
 COPY scripts ./scripts
+RUN chown -R appuser:appgroup /app
+
+USER appuser
 
 EXPOSE 8000
 

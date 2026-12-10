@@ -1,9 +1,9 @@
 # Production Configuration & Media Storage Operations Guide
 
-This document describes environment validation, persistent S3-compatible product media storage, and background lifecycle recovery introduced in **Increment 3G.12.1**.
+This document describes environment validation, persistent S3-compatible product media storage, and background lifecycle recovery introduced in **Increment 3G.12.1** (and operationalized alongside reliability/observability in **3G.12.2** and production deployment readiness in **3G.12.3**).
 
 > [!IMPORTANT]
-> Implementing `S3MediaStorageProvider` and startup safeguards establishes the application-level building blocks for persistent media storage, but **does not by itself certify production readiness**. Before production cutover, operators must still provision real staging/production object storage credentials, configure bucket lifecycle/encryption policies, run end-to-end validation against a live S3-compatible bucket, and verify alert monitoring on worker maintenance logs.
+> For end-to-end database backup/restore verification, staging migration sequencing (`docker-compose.staging.yml`), live S3/Stripe/SES smoke checks (`scripts.verify_deployment`), rollback steps, and binary Pass/Fail cutover criteria, see [PRODUCTION_READINESS_RUNBOOK.md](./PRODUCTION_READINESS_RUNBOOK.md).
 
 ---
 

@@ -11,7 +11,9 @@ ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL}
 ENV NEXT_PUBLIC_APP_ENV=${NEXT_PUBLIC_APP_ENV}
 
 COPY . .
-RUN npm run build
+RUN npm run build && chown -R node:node /app
+
+USER node
 
 EXPOSE 3000
 

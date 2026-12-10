@@ -172,6 +172,9 @@ FULL_ESCALATION_FILES = {
     "e2e/global-setup.ts",
     "e2e/tsconfig.json",
     "docker-compose.yml",
+    "docker-compose.staging.yml",
+    "backend/Dockerfile",
+    "web/Dockerfile",
 }
 
 
