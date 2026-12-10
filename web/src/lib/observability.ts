@@ -91,16 +91,14 @@ export function redactBffText(input: string): string {
 }
 
 function sanitizeBffDetailValue(key: string, value: unknown): unknown {
-  if (SENSITIVE_KEYS.has(key.toLowerCase())) {
+  if (key !== "" && SENSITIVE_KEYS.has(key.toLowerCase())) {
     return "***";
   }
   if (typeof value === "string") {
     return redactBffText(value);
   }
   if (Array.isArray(value)) {
-    return value.map((item) =>
-      typeof item === "string" ? redactBffText(item) : item,
-    );
+    return value.map((item) => sanitizeBffDetailValue("", item));
   }
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};

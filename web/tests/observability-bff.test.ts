@@ -128,4 +128,68 @@ describe("Next.js BFF observability & correlation propagation", () => {
       errorSpy.mockRestore();
     }
   });
+
+  it("recursively redacts sensitive fields and tokens inside nested arrays and objects", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      logBffEvent("ERROR", "bff.nested_redaction", {
+        correlation_id: "corr-nested-bff-1",
+        operation: "POST /api/checkout",
+        outcome: "error",
+        attempts: [
+          {
+            authorization: "Bearer array-secret-token",
+            cookie: "session=array-cookie",
+            nested: [
+              {
+                password: "nested-password",
+                access_token: "nested-at",
+                email: "bob@example.ie",
+                secret: "nested-secret",
+                retries: 2,
+              },
+              ["Bearer deep-array-token", "Contact alice@example.ie"],
+            ],
+          },
+        ],
+      });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const rawLine = String(errorSpy.mock.calls[0]?.[0]);
+      const parsed = JSON.parse(rawLine) as {
+        correlation_id: string;
+        operation: string;
+        outcome: string;
+        attempts: Array<{
+          authorization: string;
+          cookie: string;
+          nested: [
+            {
+              password: string;
+              access_token: string;
+              email: string;
+              secret: string;
+              retries: number;
+            },
+            [string, string],
+          ];
+        }>;
+      };
+      expect(parsed.correlation_id).toBe("corr-nested-bff-1");
+      expect(parsed.operation).toBe("POST /api/checkout");
+      expect(parsed.outcome).toBe("error");
+      expect(parsed.attempts[0]?.authorization).toBe("***");
+      expect(parsed.attempts[0]?.cookie).toBe("***");
+      expect(parsed.attempts[0]?.nested[0]).toEqual({
+        password: "***",
+        access_token: "***",
+        email: "***",
+        secret: "***",
+        retries: 2,
+      });
+      expect(parsed.attempts[0]?.nested[1][0]).not.toContain("deep-array-token");
+      expect(parsed.attempts[0]?.nested[1][1]).not.toContain("alice@example.ie");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

@@ -97,12 +97,23 @@ def redact_sensitive_text(text: str) -> str:
 
 
 def _sanitize_extra_value(key: str, value: Any) -> Any:
-    if key.lower() in _SENSITIVE_EXTRA_KEYS:
+    """Recursively sanitize extra log values across strings, dicts, lists, and tuples."""
+    if key and key.lower() in _SENSITIVE_EXTRA_KEYS:
         return "***"
     if isinstance(value, str):
         return redact_sensitive_text(value)
     if isinstance(value, dict):
         return {str(k): _sanitize_extra_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        if (
+            len(value) == 2
+            and isinstance(value[0], str)
+            and value[0].lower() in _SENSITIVE_EXTRA_KEYS
+        ):
+            return (value[0], "***")
+        return tuple(_sanitize_extra_value("", item) for item in value)
+    if isinstance(value, list):
+        return [_sanitize_extra_value("", item) for item in value]
     return value
 
 

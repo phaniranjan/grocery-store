@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     outbox_reconcile_interval_seconds: int = 86400
     outbox_maintenance_interval_seconds: int = 3600
     worker_heartbeat_path: str = ""
-    worker_heartbeat_interval_seconds: int = 15
+    worker_heartbeat_interval_seconds: float = 15.0
     worker_stale_threshold_seconds: int = 90
     worker_shutdown_grace_seconds: float = 25.0
     worker_repeated_failure_threshold: int = 5
@@ -418,7 +418,7 @@ class Settings(BaseSettings):
     def validate_worker_reliability_settings(self) -> "Settings":
         """Validate worker heartbeat cadence, staleness threshold, and shutdown drain bounds."""
         if (
-            self.worker_heartbeat_interval_seconds < 1
+            self.worker_heartbeat_interval_seconds <= 0
             or self.worker_stale_threshold_seconds < 5
             or self.worker_shutdown_grace_seconds <= 0
             or self.worker_repeated_failure_threshold < 1

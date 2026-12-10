@@ -124,3 +124,64 @@ def test_enrich_outbox_payload_with_correlation_uses_active_context() -> None:
 
     assert enriched == {"order_id": "123", "correlation_id": "corr-checkout-42"}
     assert preserved == {"order_id": "123", "correlation_id": "corr-explicit"}
+
+
+@pytest.mark.unit
+def test_json_formatter_recursively_redacts_nested_lists_tuples_and_dicts() -> None:
+    formatter = JsonFormatter()
+    logger = logging.getLogger("app.test.nested")
+    corr_token = correlation_id_ctx.set("corr-nested-123")
+    try:
+        record = logger.makeRecord(
+            name="app.test.nested",
+            level=logging.WARNING,
+            fn=__file__,
+            lno=135,
+            msg="bff.upstream.retry",
+            args=(),
+            exc_info=None,
+            extra={
+                "headers": [
+                    ("authorization", "Bearer nested-tuple-jwt"),
+                    {"cookie": "session=secret-cookie-99", "x-safe": "ok"},
+                ],
+                "attempts": [
+                    {
+                        "password": "row-password",
+                        "nested": [
+                            {
+                                "access_token": "at-secret-1",
+                                "refresh_token": "rt-secret-2",
+                                "secret": "s3cr3t-value",
+                                "email": "customer@example.ie",
+                                "count": 3,
+                            },
+                            (
+                                "Bearer deep-tuple-token",
+                                "postgresql+asyncpg://api:DbPass@db:5432/g",
+                            ),
+                        ],
+                    }
+                ],
+            },
+        )
+        payload = json.loads(formatter.format(record))
+    finally:
+        correlation_id_ctx.reset(corr_token)
+
+    assert payload["correlation_id"] == "corr-nested-123"
+    assert payload["request_id"] == "corr-nested-123"
+    assert payload["headers"][0] == ["authorization", "***"]
+    assert payload["headers"][1] == {"cookie": "***", "x-safe": "ok"}
+    nested_dict = payload["attempts"][0]["nested"][0]
+    assert nested_dict["access_token"] == "***"
+    assert nested_dict["refresh_token"] == "***"
+    assert nested_dict["secret"] == "***"
+    assert nested_dict["email"] == "***"
+    assert nested_dict["count"] == 3
+    deep_tuple = payload["attempts"][0]["nested"][1]
+    assert "deep-tuple-token" not in deep_tuple[0]
+    assert "***" in deep_tuple[0]
+    assert "DbPass" not in deep_tuple[1]
+    assert "***" in deep_tuple[1]
+    assert "row-password" not in json.dumps(payload)
