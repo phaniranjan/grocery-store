@@ -16,7 +16,7 @@ from app.modules.catalogue.storage import MediaStorageProvider
 from app.modules.catalogue.storage_factory import validate_storage_capabilities
 from app.modules.notifications.repository import SqlAlchemyOutboxRepository
 from app.modules.notifications.schemas import WorkerLifecycleState
-from app.worker import evaluate_worker_health
+from app.worker import WorkerHealthEvaluation, evaluate_worker_health
 
 logger = logging.getLogger(__name__)
 
@@ -93,14 +93,23 @@ async def worker_health(request: Request) -> JSONResponse:
     now = _utc_now()
     try:
 
-        async def _load_workers() -> tuple[list[Any], bool]:
+        async def _load_workers() -> list[WorkerHealthEvaluation]:
             async with SqlAlchemyUnitOfWork(session_factory) as uow:
                 repo = SqlAlchemyOutboxRepository(uow.session)
                 worker_rows = await repo.list_worker_heartbeats()
                 has_due = await repo.has_due_pending_outbox_jobs(now=now)
-                return worker_rows, has_due
+                return [
+                    evaluate_worker_health(
+                        row,
+                        now=now,
+                        stale_threshold_seconds=settings.worker_stale_threshold_seconds,
+                        repeated_failure_threshold=settings.worker_repeated_failure_threshold,
+                        has_due_pending_jobs=has_due,
+                    )
+                    for row in worker_rows
+                ]
 
-        rows, has_due_pending = await asyncio.wait_for(_load_workers(), timeout=2.0)
+        evaluated = await asyncio.wait_for(_load_workers(), timeout=2.0)
     except Exception as exc:
         logger.warning(
             "health.workers.check_failed",
@@ -110,17 +119,6 @@ async def worker_health(request: Request) -> JSONResponse:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"status": "unready", "database": "unavailable"},
         )
-
-    evaluated = [
-        evaluate_worker_health(
-            row,
-            now=now,
-            stale_threshold_seconds=settings.worker_stale_threshold_seconds,
-            repeated_failure_threshold=settings.worker_repeated_failure_threshold,
-            has_due_pending_jobs=has_due_pending,
-        )
-        for row in rows
-    ]
     active_workers = sum(1 for w in evaluated if w.status != WorkerLifecycleState.STOPPED.value)
     stale_workers = sum(1 for w in evaluated if w.is_stale)
 
@@ -193,25 +191,25 @@ async def prometheus_metrics(request: Request) -> PlainTextResponse:
     if session_factory is not None:
         try:
 
-            async def _scrape_db() -> tuple[Any, list[Any], bool]:
+            async def _scrape_db() -> tuple[Any, list[WorkerHealthEvaluation]]:
                 async with SqlAlchemyUnitOfWork(session_factory) as uow:
                     repo = SqlAlchemyOutboxRepository(uow.session)
                     om = await repo.get_health_metrics(now=now)
                     rows = await repo.list_worker_heartbeats()
                     has_due = await repo.has_due_pending_outbox_jobs(now=now)
-                    return om, rows, has_due
+                    evals = [
+                        evaluate_worker_health(
+                            row,
+                            now=now,
+                            stale_threshold_seconds=settings.worker_stale_threshold_seconds,
+                            repeated_failure_threshold=settings.worker_repeated_failure_threshold,
+                            has_due_pending_jobs=has_due,
+                        )
+                        for row in rows
+                    ]
+                    return om, evals
 
-            outbox_metrics, rows, has_due = await asyncio.wait_for(_scrape_db(), timeout=1.5)
-            worker_evaluations = [
-                evaluate_worker_health(
-                    row,
-                    now=now,
-                    stale_threshold_seconds=settings.worker_stale_threshold_seconds,
-                    repeated_failure_threshold=settings.worker_repeated_failure_threshold,
-                    has_due_pending_jobs=has_due,
-                )
-                for row in rows
-            ]
+            outbox_metrics, worker_evaluations = await asyncio.wait_for(_scrape_db(), timeout=1.5)
             db_scrape_ok = True
         except Exception as exc:
             logger.warning(

@@ -48,17 +48,16 @@ async def get_admin_worker_health(
         repo = SqlAlchemyOutboxRepository(uow.session)
         rows = await repo.list_worker_heartbeats()
         has_due_pending = await repo.has_due_pending_outbox_jobs(now=now)
-
-    evaluated = [
-        evaluate_worker_health(
-            row,
-            now=now,
-            stale_threshold_seconds=settings.worker_stale_threshold_seconds,
-            repeated_failure_threshold=settings.worker_repeated_failure_threshold,
-            has_due_pending_jobs=has_due_pending,
-        )
-        for row in rows
-    ]
+        evaluated = [
+            evaluate_worker_health(
+                row,
+                now=now,
+                stale_threshold_seconds=settings.worker_stale_threshold_seconds,
+                repeated_failure_threshold=settings.worker_repeated_failure_threshold,
+                has_due_pending_jobs=has_due_pending,
+            )
+            for row in rows
+        ]
     active_count = sum(1 for item in evaluated if item.status != WorkerLifecycleState.STOPPED.value)
     stale_count = sum(1 for item in evaluated if item.is_stale)
     overall_status: Literal["healthy", "degraded", "unhealthy"]
@@ -117,10 +116,21 @@ async def get_admin_outbox_observability(
         metrics = await repo.get_health_metrics(now=now)
         workers = await repo.list_worker_heartbeats()
         dlq_jobs = await repo.list_recent_dead_letter_jobs(limit=20)
-
-    total_retries = sum(w.retry_count for w in workers)
-    total_failures = sum(w.failed_count for w in workers)
-    max_consecutive = max((w.consecutive_failures for w in workers), default=0)
+        total_retries = sum(w.retry_count for w in workers)
+        total_failures = sum(w.failed_count for w in workers)
+        max_consecutive = max((w.consecutive_failures for w in workers), default=0)
+        dlq_summaries = [
+            AdminDeadLetterJobSummary(
+                id=job.id,
+                job_type=job.job_type,
+                attempts=job.attempts,
+                max_attempts=job.max_attempts,
+                dead_lettered_at=job.dead_lettered_at,
+                last_error=redact_sensitive_text(job.last_error)[:500] if job.last_error else None,
+                created_at=job.created_at,
+            )
+            for job in dlq_jobs
+        ]
 
     return AdminOutboxObservabilityResponse(
         pending=metrics.pending,
@@ -134,16 +144,5 @@ async def get_admin_outbox_observability(
         total_worker_retries=total_retries,
         total_worker_failures=total_failures,
         max_worker_consecutive_failures=max_consecutive,
-        recent_dead_letter_jobs=[
-            AdminDeadLetterJobSummary(
-                id=job.id,
-                job_type=job.job_type,
-                attempts=job.attempts,
-                max_attempts=job.max_attempts,
-                dead_lettered_at=job.dead_lettered_at,
-                last_error=redact_sensitive_text(job.last_error)[:500] if job.last_error else None,
-                created_at=job.created_at,
-            )
-            for job in dlq_jobs
-        ],
+        recent_dead_letter_jobs=dlq_summaries,
     )
