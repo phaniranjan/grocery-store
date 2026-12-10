@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,11 +14,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import Settings
 from app.core.uow import SqlAlchemyUnitOfWork, UnitOfWork
 from app.modules.catalogue.enrichment.repository import SqlAlchemyCatalogueEnrichmentRepository
-from app.modules.catalogue.models import CatalogueMediaAssetModel
+from app.modules.catalogue.models import (
+    CatalogueMediaAssetModel,
+    CatalogueMediaScanCheckpointModel,
+)
 from app.modules.catalogue.storage import MediaStorageError, MediaStorageProvider
 from app.modules.catalogue.storage_factory import build_media_storage_provider
 
 logger = logging.getLogger(__name__)
+
+SCAN_NAME_ORPHAN_MEDIA = "orphan_media"
+SCAN_NAME_MISSING_MEDIA = "missing_media"
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,12 +50,68 @@ class CatalogueMaintenanceRepository(Protocol):
     async def filter_existing_media_storage_keys(self, keys: Sequence[str]) -> set[str]: ...
 
     async def list_media_assets_older_than(
-        self, *, created_before: datetime, limit: int = 200
+        self,
+        *,
+        created_before: datetime,
+        limit: int = 200,
+        after_created_at: datetime | None = None,
+        after_id: UUID | None = None,
     ) -> list[CatalogueMediaAssetModel]: ...
+
+    async def get_media_scan_checkpoint(
+        self, scan_name: str, *, for_update: bool = False
+    ) -> CatalogueMediaScanCheckpointModel | None: ...
+
+    async def upsert_media_scan_checkpoint(
+        self,
+        *,
+        scan_name: str,
+        scope_key: str,
+        cursor_after_key: str | None,
+        cursor_created_at: datetime | None,
+        cursor_asset_id: UUID | None,
+        updated_at: datetime,
+    ) -> None: ...
 
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def compute_storage_scope_key(storage: MediaStorageProvider) -> str:
+    """Return a deterministic storage-scope identifier for checkpoint validity."""
+    if storage.provider_name == "s3":
+        bucket = getattr(storage, "bucket", "")
+        key_prefix = getattr(storage, "key_prefix", "")
+        return f"s3:{bucket}:{key_prefix}"[:512]
+    if storage.provider_name == "local":
+        root_dir = getattr(storage, "root_dir", "")
+        return f"local:{root_dir}"[:512]
+    return storage.provider_name[:512]
+
+
+async def _save_scan_checkpoint(
+    *,
+    uow_factory: Callable[[], UnitOfWork],
+    repo_factory: Callable[[UnitOfWork], CatalogueMaintenanceRepository],
+    scan_name: str,
+    scope_key: str,
+    cursor_after_key: str | None = None,
+    cursor_created_at: datetime | None = None,
+    cursor_asset_id: UUID | None = None,
+    updated_at: datetime,
+) -> None:
+    async with uow_factory() as uow:
+        repo = repo_factory(uow)
+        await repo.upsert_media_scan_checkpoint(
+            scan_name=scan_name,
+            scope_key=scope_key,
+            cursor_after_key=cursor_after_key,
+            cursor_created_at=cursor_created_at,
+            cursor_asset_id=cursor_asset_id,
+            updated_at=updated_at,
+        )
+        await uow.commit()
 
 
 async def purge_expired_enrichment_snapshots(
@@ -94,8 +157,31 @@ async def purge_orphaned_media_objects_with_report(
         raise ValueError("grace_hours must be at least 1.")
 
     cutoff = clock() - timedelta(hours=grace_hours)
+    scope_key = compute_storage_scope_key(storage)
+    start_after: str | None = None
     try:
-        candidate_keys = await storage.list_objects_older_than(cutoff=cutoff, limit=limit)
+        async with uow_factory() as uow:
+            repo = repo_factory(uow)
+            checkpoint = await repo.get_media_scan_checkpoint(SCAN_NAME_ORPHAN_MEDIA)
+            if checkpoint is not None and checkpoint.scope_key == scope_key:
+                start_after = checkpoint.cursor_after_key
+    except Exception as exc:
+        logger.warning(
+            "catalogue.media.orphan_scan_aborted",
+            extra={
+                "provider": storage.provider_name,
+                "reason": "database_unavailable",
+                "error_type": type(exc).__name__,
+            },
+        )
+        return CatalogueMaintenanceOutcome(aborted_due_to_dependency_error=True)
+
+    try:
+        scan_page = await storage.scan_objects_older_than(
+            cutoff=cutoff,
+            limit=limit,
+            start_after=start_after,
+        )
     except (MediaStorageError, OSError) as exc:
         logger.warning(
             "catalogue.media.orphan_scan_aborted",
@@ -107,7 +193,27 @@ async def purge_orphaned_media_objects_with_report(
         )
         return CatalogueMaintenanceOutcome(aborted_due_to_dependency_error=True)
 
+    candidate_keys = list(scan_page.keys)
     if not candidate_keys:
+        if scan_page.next_cursor != start_after:
+            try:
+                await _save_scan_checkpoint(
+                    uow_factory=uow_factory,
+                    repo_factory=repo_factory,
+                    scan_name=SCAN_NAME_ORPHAN_MEDIA,
+                    scope_key=scope_key,
+                    cursor_after_key=scan_page.next_cursor,
+                    updated_at=clock(),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "catalogue.media.orphan_checkpoint_save_failed",
+                    extra={
+                        "provider": storage.provider_name,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                return CatalogueMaintenanceOutcome(aborted_due_to_dependency_error=True)
         return CatalogueMaintenanceOutcome()
 
     try:
@@ -130,14 +236,21 @@ async def purge_orphaned_media_objects_with_report(
 
     deleted = 0
     delete_failures = 0
+    last_safe_contiguous_key: str | None = start_after
+    encountered_failure = False
     for key in candidate_keys:
         if key in existing_keys:
+            if not encountered_failure:
+                last_safe_contiguous_key = key
             continue
         try:
             await storage.delete_object(key)
             deleted += 1
+            if not encountered_failure:
+                last_safe_contiguous_key = key
         except (MediaStorageError, OSError) as exc:
             delete_failures += 1
+            encountered_failure = True
             logger.warning(
                 "catalogue.media.orphan_delete_failed",
                 extra={
@@ -147,10 +260,32 @@ async def purge_orphaned_media_objects_with_report(
                 },
             )
 
+    next_cursor = last_safe_contiguous_key if delete_failures > 0 else scan_page.next_cursor
+    checkpoint_failed = False
+    try:
+        await _save_scan_checkpoint(
+            uow_factory=uow_factory,
+            repo_factory=repo_factory,
+            scan_name=SCAN_NAME_ORPHAN_MEDIA,
+            scope_key=scope_key,
+            cursor_after_key=next_cursor,
+            updated_at=clock(),
+        )
+    except Exception as exc:
+        checkpoint_failed = True
+        logger.warning(
+            "catalogue.media.orphan_checkpoint_save_failed",
+            extra={
+                "provider": storage.provider_name,
+                "error_type": type(exc).__name__,
+            },
+        )
+
     return CatalogueMaintenanceOutcome(
         orphans_scanned=len(candidate_keys),
         orphans_deleted=deleted,
         orphan_delete_failures=delete_failures,
+        aborted_due_to_dependency_error=checkpoint_failed,
     )
 
 
@@ -193,10 +328,22 @@ async def detect_missing_media_objects(
         raise ValueError("grace_hours must be at least 1.")
 
     cutoff = clock() - timedelta(hours=grace_hours)
+    scope_key = compute_storage_scope_key(storage)
+    after_created_at: datetime | None = None
+    after_id: UUID | None = None
     try:
         async with uow_factory() as uow:
             repo = repo_factory(uow)
-            assets = await repo.list_media_assets_older_than(created_before=cutoff, limit=limit)
+            checkpoint = await repo.get_media_scan_checkpoint(SCAN_NAME_MISSING_MEDIA)
+            if checkpoint is not None and checkpoint.scope_key == scope_key:
+                after_created_at = checkpoint.cursor_created_at
+                after_id = checkpoint.cursor_asset_id
+            assets = await repo.list_media_assets_older_than(
+                created_before=cutoff,
+                limit=limit,
+                after_created_at=after_created_at,
+                after_id=after_id,
+            )
             # Extract scalars inside UoW before closing session to avoid DetachedInstanceError.
             asset_refs = [
                 (
@@ -204,6 +351,8 @@ async def detect_missing_media_objects(
                     str(asset.product_id) if asset.product_id else None,
                     asset.storage_provider,
                     asset.storage_key,
+                    asset.created_at,
+                    asset.id,
                 )
                 for asset in assets
             ]
@@ -218,9 +367,32 @@ async def detect_missing_media_objects(
         )
         return 0, (), True
 
+    if not asset_refs:
+        if after_created_at is not None or after_id is not None:
+            try:
+                await _save_scan_checkpoint(
+                    uow_factory=uow_factory,
+                    repo_factory=repo_factory,
+                    scan_name=SCAN_NAME_MISSING_MEDIA,
+                    scope_key=scope_key,
+                    cursor_created_at=None,
+                    cursor_asset_id=None,
+                    updated_at=clock(),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "catalogue.media.missing_checkpoint_save_failed",
+                    extra={
+                        "provider": storage.provider_name,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                return 0, (), True
+        return 0, (), False
+
     verified = 0
     missing_ids: list[str] = []
-    for asset_id, product_id, storage_provider, storage_key in asset_refs:
+    for asset_id, product_id, storage_provider, storage_key, _created_at, _uuid in asset_refs:
         if storage_provider != storage.provider_name:
             continue
         verified += 1
@@ -247,6 +419,29 @@ async def detect_missing_media_objects(
                     "storage_key": storage_key,
                 },
             )
+
+    has_more = limit >= 1 and len(asset_refs) >= limit
+    next_created_at = asset_refs[-1][4] if has_more else None
+    next_asset_id = asset_refs[-1][5] if has_more else None
+    try:
+        await _save_scan_checkpoint(
+            uow_factory=uow_factory,
+            repo_factory=repo_factory,
+            scan_name=SCAN_NAME_MISSING_MEDIA,
+            scope_key=scope_key,
+            cursor_created_at=next_created_at,
+            cursor_asset_id=next_asset_id,
+            updated_at=clock(),
+        )
+    except Exception as exc:
+        logger.warning(
+            "catalogue.media.missing_checkpoint_save_failed",
+            extra={
+                "provider": storage.provider_name,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return verified, tuple(missing_ids), True
 
     return verified, tuple(missing_ids), False
 
@@ -277,12 +472,14 @@ async def _execute_maintenance_steps(
         uow_factory=uow_factory,
         storage=storage,
         grace_hours=settings.catalogue_media_orphan_grace_hours,
+        limit=settings.media_orphan_scan_batch_size,
         clock=clock,
     )
     verified, missing_ids, missing_aborted = await detect_missing_media_objects(
         uow_factory=uow_factory,
         storage=storage,
         grace_hours=settings.media_missing_object_grace_hours,
+        limit=settings.media_missing_scan_batch_size,
         clock=clock,
     )
     outcome = CatalogueMaintenanceOutcome(

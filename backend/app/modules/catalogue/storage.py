@@ -81,6 +81,16 @@ class RetrievedMediaObject:
     content_type: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MediaObjectScanPage:
+    """Bounded cursor-paginated listing of canonical object keys for orphan evaluation."""
+
+    keys: tuple[str, ...]
+    next_cursor: str | None
+    has_more: bool
+    last_scanned_key: str | None = None
+
+
 class MediaStorageProvider(Protocol):
     """Provider-independent interface for storing, retrieving, and deleting media objects.
 
@@ -114,6 +124,14 @@ class MediaStorageProvider(Protocol):
     async def delete_object(self, storage_key: str) -> None: ...
 
     async def list_objects_older_than(self, *, cutoff: datetime, limit: int = 500) -> list[str]: ...
+
+    async def scan_objects_older_than(
+        self,
+        *,
+        cutoff: datetime,
+        limit: int = 500,
+        start_after: str | None = None,
+    ) -> MediaObjectScanPage: ...
 
 
 def sanitize_original_filename(filename: str | None) -> str | None:
@@ -286,13 +304,38 @@ class LocalMediaStorageProvider:
         target.unlink(missing_ok=True)
 
     async def list_objects_older_than(self, *, cutoff: datetime, limit: int = 500) -> list[str]:
+        page = await self.scan_objects_older_than(cutoff=cutoff, limit=limit)
+        return list(page.keys)
+
+    async def scan_objects_older_than(
+        self,
+        *,
+        cutoff: datetime,
+        limit: int = 500,
+        start_after: str | None = None,
+    ) -> MediaObjectScanPage:
         if limit < 1:
-            return []
+            return MediaObjectScanPage(
+                keys=(),
+                next_cursor=start_after,
+                has_more=False,
+                last_scanned_key=start_after,
+            )
         products_root = self._root_dir / "products"
         if not products_root.is_dir():
-            return []
+            return MediaObjectScanPage(
+                keys=(),
+                next_cursor=None,
+                has_more=False,
+                last_scanned_key=None,
+            )
+
         cutoff_ts = cutoff.astimezone(UTC).timestamp()
-        stale_keys: list[str] = []
+        normalized_start_after: str | None = None
+        if start_after is not None and start_after.strip():
+            normalized_start_after = validate_storage_key(start_after)
+
+        candidates: list[tuple[str, float]] = []
         for path in products_root.rglob("*"):
             if not path.is_file() or path.name.startswith("."):
                 continue
@@ -302,11 +345,29 @@ class LocalMediaStorageProvider:
                 stat_result = path.stat()
             except (ValidationDomainError, OSError):
                 continue
-            if stat_result.st_mtime < cutoff_ts:
+            if normalized_start_after is None or rel_key > normalized_start_after:
+                candidates.append((rel_key, stat_result.st_mtime))
+
+        candidates.sort(key=lambda item: item[0])
+        stale_keys: list[str] = []
+        for idx, (rel_key, mtime) in enumerate(candidates):
+            if mtime < cutoff_ts:
                 stale_keys.append(rel_key)
                 if len(stale_keys) >= limit:
-                    break
-        return stale_keys
+                    has_more = idx + 1 < len(candidates)
+                    return MediaObjectScanPage(
+                        keys=tuple(stale_keys),
+                        next_cursor=rel_key if has_more else None,
+                        has_more=has_more,
+                        last_scanned_key=rel_key,
+                    )
+
+        return MediaObjectScanPage(
+            keys=tuple(stale_keys),
+            next_cursor=None,
+            has_more=False,
+            last_scanned_key=candidates[-1][0] if candidates else normalized_start_after,
+        )
 
 
 def normalize_s3_key_prefix(raw_prefix: str | None) -> str:
@@ -419,6 +480,10 @@ class S3MediaStorageProvider:
     @property
     def supports_lifecycle_cleanup(self) -> bool:
         return self._supports_lifecycle_cleanup
+
+    @property
+    def bucket(self) -> str:
+        return self._bucket
 
     @property
     def key_prefix(self) -> str:
@@ -610,19 +675,40 @@ class S3MediaStorageProvider:
         )
 
     async def list_objects_older_than(self, *, cutoff: datetime, limit: int = 500) -> list[str]:
+        page = await self.scan_objects_older_than(cutoff=cutoff, limit=limit)
+        return list(page.keys)
+
+    async def scan_objects_older_than(
+        self,
+        *,
+        cutoff: datetime,
+        limit: int = 500,
+        start_after: str | None = None,
+    ) -> MediaObjectScanPage:
         if not self._supports_lifecycle_cleanup:
             raise MediaStorageError(
                 "Configured S3 storage provider does not have lifecycle listing enabled."
             )
         if limit < 1:
-            return []
+            return MediaObjectScanPage(
+                keys=(),
+                next_cursor=start_after,
+                has_more=False,
+                last_scanned_key=start_after,
+            )
 
         cutoff_utc = cutoff.astimezone(UTC)
         list_prefix = f"{self._key_prefix}/products/" if self._key_prefix else "products/"
+        s3_start_after: str | None = None
+        if start_after is not None and start_after.strip():
+            _, s3_start_after = self._to_object_key(start_after)
+
         stale_keys: list[str] = []
         continuation_token: str | None = None
+        last_seen_canonical_key: str | None = None
+        max_pages_per_pass = 25
 
-        while len(stale_keys) < limit:
+        for _page_num in range(max_pages_per_pass):
             params: dict[str, str] = {
                 "list-type": "2",
                 "prefix": list_prefix,
@@ -630,6 +716,8 @@ class S3MediaStorageProvider:
             }
             if continuation_token is not None:
                 params["continuation-token"] = continuation_token
+            elif s3_start_after is not None:
+                params["start-after"] = s3_start_after
 
             response = await self._send_signed_request(method="GET", query_params=params)
             if response.status_code != 200:
@@ -644,6 +732,7 @@ class S3MediaStorageProvider:
             except ET.ParseError as exc:
                 raise MediaStorageError("Unable to parse S3 ListObjectsV2 XML response.") from exc
 
+            contents_items: list[tuple[str, datetime]] = []
             for elem in root.iter():
                 if elem.tag.rsplit("}", 1)[-1] != "Contents":
                     continue
@@ -661,10 +750,7 @@ class S3MediaStorageProvider:
                 modified_at = _parse_s3_last_modified(raw_modified)
                 if canonical_key is None or modified_at is None:
                     continue
-                if modified_at < cutoff_utc:
-                    stale_keys.append(canonical_key)
-                    if len(stale_keys) >= limit:
-                        break
+                contents_items.append((canonical_key, modified_at))
 
             is_truncated = False
             next_token: str | None = None
@@ -675,8 +761,32 @@ class S3MediaStorageProvider:
                 elif local_name == "NextContinuationToken" and elem.text:
                     next_token = elem.text.strip()
 
+            for idx, (canonical_key, modified_at) in enumerate(contents_items):
+                last_seen_canonical_key = canonical_key
+                if modified_at < cutoff_utc:
+                    stale_keys.append(canonical_key)
+                    if len(stale_keys) >= limit:
+                        has_remaining_in_page = idx + 1 < len(contents_items)
+                        has_more = has_remaining_in_page or (is_truncated and bool(next_token))
+                        return MediaObjectScanPage(
+                            keys=tuple(stale_keys),
+                            next_cursor=canonical_key if has_more else None,
+                            has_more=has_more,
+                            last_scanned_key=canonical_key,
+                        )
+
             if not is_truncated or not next_token:
-                break
+                return MediaObjectScanPage(
+                    keys=tuple(stale_keys),
+                    next_cursor=None,
+                    has_more=False,
+                    last_scanned_key=last_seen_canonical_key,
+                )
             continuation_token = next_token
 
-        return stale_keys
+        return MediaObjectScanPage(
+            keys=tuple(stale_keys),
+            next_cursor=last_seen_canonical_key,
+            has_more=last_seen_canonical_key is not None,
+            last_scanned_key=last_seen_canonical_key,
+        )

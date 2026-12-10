@@ -99,11 +99,59 @@ def test_s3_storage_configuration_validation_rejects_missing_or_invalid_values()
     prod_loopback_endpoint = Settings(
         **{
             **_VALID_PROD_KWARGS,
-            "media_s3_endpoint_url": "http://127.0.0.1:9000",
+            "media_s3_endpoint_url": "https://127.0.0.1:9000",
         }  # type: ignore[arg-type]
     )
     with pytest.raises(ValueError, match=r"localhost|loopback"):
         prod_loopback_endpoint.validate_production_integrations()
+
+    # Finding 1: HTTP S3 endpoints allowed locally for MinIO, rejected in staging and production
+    local_minio = Settings(
+        app_env="local",
+        media_storage_backend="s3",
+        media_s3_bucket="grocery-local-media",
+        media_s3_region="eu-west-1",
+        media_s3_access_key_id="minio_user",
+        media_s3_secret_access_key="minio_password",
+        media_s3_endpoint_url="http://127.0.0.1:9000",
+    )
+    assert isinstance(build_media_storage_provider(local_minio), S3MediaStorageProvider)
+
+    with pytest.raises(ValidationError, match=r"MEDIA_S3_ENDPOINT_URL.*HTTPS"):
+        Settings(
+            app_env="staging",
+            media_storage_backend="s3",
+            media_s3_bucket="grocery-staging-media",
+            media_s3_region="eu-west-1",
+            media_s3_access_key_id="AKIA_STAGE",
+            media_s3_secret_access_key="stage-secret-value",
+            media_s3_endpoint_url="http://minio.staging.internal:9000",
+        )
+
+    with pytest.raises(ValidationError, match=r"MEDIA_S3_ENDPOINT_URL.*HTTPS"):
+        Settings(**{**_VALID_PROD_KWARGS, "media_s3_endpoint_url": "http://s3.eu-west-1.internal"})  # type: ignore[arg-type]
+
+    staging_https = Settings(
+        app_env="staging",
+        media_storage_backend="s3",
+        media_s3_bucket="grocery-staging-media",
+        media_s3_region="eu-west-1",
+        media_s3_access_key_id="AKIA_STAGE",
+        media_s3_secret_access_key="stage-secret-value",
+        media_s3_endpoint_url="https://s3.staging.example.com",
+    )
+    staging_https.validate_production_integrations()
+
+    prod_https = Settings(
+        **{
+            **_VALID_PROD_KWARGS,
+            "media_s3_endpoint_url": "https://s3.eu-west-1.example.com",
+        }  # type: ignore[arg-type]
+    )
+    prod_https.validate_production_integrations()
+
+    # Omitting optional custom endpoint remains valid for native AWS S3
+    Settings(**_VALID_PROD_KWARGS).validate_production_integrations()  # type: ignore[arg-type]
 
 
 def test_production_and_enrichment_reject_insufficient_storage_capabilities() -> None:
@@ -173,8 +221,24 @@ def test_production_network_cors_trusted_hosts_proxy_and_db_ssl_validation() -> 
     with pytest.raises(ValidationError, match="HTTPS"):
         Settings(**{**_VALID_PROD_KWARGS, "cors_allowed_origins": "http://shop.grocerystore.ie"})  # type: ignore[arg-type]
 
-    with pytest.raises(ValidationError, match="TRUSTED_HOSTS"):
-        Settings(**{**_VALID_PROD_KWARGS, "trusted_hosts": "*"})  # type: ignore[arg-type]
+    for bad_trusted_host in ("*", "*.example.com", "api.*.example.com"):
+        with pytest.raises(ValidationError, match="TRUSTED_HOSTS") as prod_exc:
+            Settings(**{**_VALID_PROD_KWARGS, "trusted_hosts": bad_trusted_host})  # type: ignore[arg-type]
+        assert "media-secret-value-at-least-16" not in str(prod_exc.value)
+
+        with pytest.raises(ValidationError, match="TRUSTED_HOSTS"):
+            Settings(app_env="staging", trusted_hosts=bad_trusted_host)
+
+    # Local development continues permitting explicit TRUSTED_HOSTS behavior when needed
+    local_hosts = Settings(app_env="local", trusted_hosts="*,localhost")
+    assert local_hosts.parse_trusted_hosts() == ["*", "localhost"]
+
+    valid_prod_hosts_kwargs = {
+        **_VALID_PROD_KWARGS,
+        "trusted_hosts": "api.grocerystore.ie,shop.grocerystore.ie",
+    }
+    valid_hosts = Settings(**valid_prod_hosts_kwargs)  # type: ignore[arg-type]
+    assert valid_hosts.parse_trusted_hosts() == ["api.grocerystore.ie", "shop.grocerystore.ie"]
 
     no_ssl_prod = Settings(**{**_VALID_PROD_KWARGS, "db_ssl_required": False})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="DB_SSL_REQUIRED"):

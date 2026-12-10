@@ -16,7 +16,10 @@ from app.modules.catalogue.enrichment.maintenance import (
     purge_orphaned_media_objects,
     purge_orphaned_media_objects_with_report,
 )
-from app.modules.catalogue.models import CatalogueMediaAssetModel
+from app.modules.catalogue.models import (
+    CatalogueMediaAssetModel,
+    CatalogueMediaScanCheckpointModel,
+)
 from app.modules.catalogue.storage import (
     LocalMediaStorageProvider,
     MediaStorageError,
@@ -43,6 +46,7 @@ class _FakeMaintenanceRepo:
         self._media_assets = list(media_assets or [])
         self._raise_on_db_error = raise_on_db_error
         self.purge_calls: list[tuple[datetime, int]] = []
+        self.checkpoints: dict[str, CatalogueMediaScanCheckpointModel] = {}
 
     async def purge_expired_raw_snapshots(self, *, cutoff: datetime, batch_size: int) -> int:
         self.purge_calls.append((cutoff, batch_size))
@@ -56,11 +60,55 @@ class _FakeMaintenanceRepo:
         return {k for k in keys if k in self._existing_keys}
 
     async def list_media_assets_older_than(
-        self, *, created_before: datetime, limit: int = 200
+        self,
+        *,
+        created_before: datetime,
+        limit: int = 200,
+        after_created_at: datetime | None = None,
+        after_id: UUID | None = None,
     ) -> list[CatalogueMediaAssetModel]:
         if self._raise_on_db_error:
             raise RuntimeError("Simulated DB unavailability")
-        return [a for a in self._media_assets if a.created_at <= created_before][:limit]
+        ordered = sorted(self._media_assets, key=lambda a: (a.created_at, str(a.id)))
+        return [
+            a
+            for a in ordered
+            if a.created_at <= created_before
+            and (
+                after_created_at is None
+                or after_id is None
+                or (a.created_at, str(a.id)) > (after_created_at, str(after_id))
+            )
+        ][:limit]
+
+    async def get_media_scan_checkpoint(
+        self, scan_name: str, *, for_update: bool = False
+    ) -> CatalogueMediaScanCheckpointModel | None:
+        _ = for_update
+        if self._raise_on_db_error:
+            raise RuntimeError("Simulated DB unavailability")
+        return self.checkpoints.get(scan_name)
+
+    async def upsert_media_scan_checkpoint(
+        self,
+        *,
+        scan_name: str,
+        scope_key: str,
+        cursor_after_key: str | None,
+        cursor_created_at: datetime | None,
+        cursor_asset_id: UUID | None,
+        updated_at: datetime,
+    ) -> None:
+        if self._raise_on_db_error:
+            raise RuntimeError("Simulated DB unavailability")
+        self.checkpoints[scan_name] = CatalogueMediaScanCheckpointModel(
+            scan_name=scan_name,
+            scope_key=scope_key,
+            cursor_after_key=cursor_after_key,
+            cursor_created_at=cursor_created_at,
+            cursor_asset_id=cursor_asset_id,
+            updated_at=updated_at,
+        )
 
 
 class _FakeUow:
@@ -320,3 +368,118 @@ async def test_detect_missing_media_objects_and_dependency_failure_safeguards(
     )
     assert aborted_s3 is True
     assert missing_s3 == ()
+
+
+@pytest.mark.asyncio
+async def test_resumable_orphan_and_missing_scans_avoid_starvation_past_200_items(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    storage = LocalMediaStorageProvider(tmp_path)
+
+    # 210 old referenced files sorting BEFORE 2 old unreferenced orphans
+    ref_keys = sorted(
+        f"products/00000000-0000-0000-0000-000000000001/{i:032x}.png" for i in range(1, 211)
+    )
+    orphan_a = "products/ffffffff-ffff-ffff-ffff-ffffffffffff/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+    orphan_b = "products/ffffffff-ffff-ffff-ffff-ffffffffffff/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"
+
+    for key in [*ref_keys, orphan_a, orphan_b]:
+        await storage.put_bytes(storage_key=key, data=b"img", content_type="image/png")
+        p = tmp_path / Path(*key.split("/"))
+        old_ts = (now - timedelta(hours=40)).timestamp()
+        os.utime(p, (old_ts, old_ts))
+
+    media_assets: list[CatalogueMediaAssetModel] = [
+        CatalogueMediaAssetModel(
+            id=uuid4(),
+            product_id=uuid4(),
+            storage_provider="local",
+            storage_key=key,
+            original_filename="ok.png",
+            content_type="image/png",
+            size_bytes=3,
+            sha256_checksum="a" * 64,
+            public_url=f"/api/media/{key}",
+            created_at=now - timedelta(hours=50) + timedelta(seconds=idx),
+        )
+        for idx, key in enumerate(ref_keys)
+    ]
+    missing_later_key = generate_product_image_storage_key(uuid4(), "jpg")
+    missing_later_id = uuid4()
+    media_assets.append(
+        CatalogueMediaAssetModel(
+            id=missing_later_id,
+            product_id=uuid4(),
+            storage_provider="local",
+            storage_key=missing_later_key,
+            original_filename="missing.jpg",
+            content_type="image/jpeg",
+            size_bytes=3,
+            sha256_checksum="b" * 64,
+            public_url=f"/api/media/{missing_later_key}",
+            created_at=now - timedelta(hours=5),
+        )
+    )
+
+    repo = _FakeMaintenanceRepo(
+        purge_batches=[],
+        existing_keys={*ref_keys, missing_later_key},
+        media_assets=media_assets,
+    )
+
+    # Pass 1 (limit=200): hits first 200 referenced objects and saves checkpoint instead of stalling
+    orphan_pass1 = await purge_orphaned_media_objects_with_report(
+        uow_factory=lambda: _FakeUow(repo),
+        repo_factory=lambda _uow: repo,
+        storage=storage,
+        grace_hours=24,
+        limit=200,
+        clock=lambda: now,
+    )
+    assert orphan_pass1.orphans_scanned == 200
+    assert orphan_pass1.orphans_deleted == 0
+    assert repo.checkpoints["orphan_media"].cursor_after_key == ref_keys[199]
+
+    # Pass 2: resumes after checkpoint and deletes late orphans while preserving referenced keys
+    orphan_pass2 = await purge_orphaned_media_objects_with_report(
+        uow_factory=lambda: _FakeUow(repo),
+        repo_factory=lambda _uow: repo,
+        storage=storage,
+        grace_hours=24,
+        limit=200,
+        clock=lambda: now,
+    )
+    assert orphan_pass2.orphans_deleted == 2
+    assert await storage.object_exists(orphan_a) is False
+    assert await storage.object_exists(orphan_b) is False
+    assert await storage.object_exists(ref_keys[0]) is True
+    assert repo.checkpoints["orphan_media"].cursor_after_key is None  # wrapped cleanly at end
+
+    # Missing-object pass 1 (limit=200): scans first 200 valid DB assets and advances keyset cursor
+    v1, missing1, aborted1 = await detect_missing_media_objects(
+        uow_factory=lambda: _FakeUow(repo),
+        repo_factory=lambda _uow: repo,
+        storage=storage,
+        grace_hours=1,
+        limit=200,
+        clock=lambda: now,
+    )
+    assert aborted1 is False
+    assert v1 == 200
+    assert missing1 == ()
+    assert repo.checkpoints["missing_media"].cursor_asset_id is not None
+
+    # Pass 2: resumes keyset scan and detects item #211 missing object!
+    v2, missing2, aborted2 = await detect_missing_media_objects(
+        uow_factory=lambda: _FakeUow(repo),
+        repo_factory=lambda _uow: repo,
+        storage=storage,
+        grace_hours=1,
+        limit=200,
+        clock=lambda: now,
+    )
+    assert aborted2 is False
+    assert v2 == 11
+    assert missing2 == (str(missing_later_id),)
+    assert repo.checkpoints["missing_media"].cursor_asset_id is None  # wrapped cleanly at end

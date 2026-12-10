@@ -63,8 +63,13 @@ class _InMemoryS3Transport(httpx.AsyncBaseTransport):
         if request.method == "GET" and "list-type=2" in parsed.query:
             qs = parse_qs(parsed.query)
             prefix = qs.get("prefix", [""])[0]
+            start_after = qs.get("start-after", [None])[0]
             token = qs.get("continuation-token", [None])[0]
-            matching = sorted(k for k in self.objects if k.startswith(prefix))
+            matching = sorted(
+                k
+                for k in self.objects
+                if k.startswith(prefix) and (start_after is None or k > start_after)
+            )
             start_idx = int(token) if token is not None else 0
             page = matching[start_idx : start_idx + self.max_list_keys]
             next_idx = start_idx + len(page)
@@ -189,6 +194,36 @@ async def test_s3_storage_list_objects_older_than_paginates_and_isolates_prefixe
     assert set(listed) == {old_key_1, old_key_2, old_key_3}
     assert fresh_key not in listed
     assert other_env_key not in listed
+
+
+@pytest.mark.asyncio
+async def test_s3_scan_objects_older_than_resumes_mid_page_via_start_after_cursor() -> None:
+    transport = _InMemoryS3Transport()
+    transport.max_list_keys = 10  # Larger than limit to cover mid-XML-page cursor split!
+    provider = _build_s3_provider(transport, key_prefix="prod/store-1")
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    keys = sorted(generate_product_image_storage_key(uuid4(), "png") for _ in range(5))
+    for k in keys:
+        transport.objects[f"prod/store-1/{k}"] = (b"x", "image/png", now - timedelta(hours=40))
+
+    page1 = await provider.scan_objects_older_than(cutoff=now - timedelta(hours=24), limit=2)
+    assert page1.keys == tuple(keys[:2])
+    assert page1.has_more is True
+    assert page1.next_cursor == keys[1]
+
+    page2 = await provider.scan_objects_older_than(
+        cutoff=now - timedelta(hours=24), limit=2, start_after=page1.next_cursor
+    )
+    assert page2.keys == tuple(keys[2:4])
+    assert page2.has_more is True
+    assert page2.next_cursor == keys[3]
+
+    page3 = await provider.scan_objects_older_than(
+        cutoff=now - timedelta(hours=24), limit=2, start_after=page2.next_cursor
+    )
+    assert page3.keys == (keys[4],)
+    assert page3.has_more is False
+    assert page3.next_cursor is None
 
 
 @pytest.mark.asyncio

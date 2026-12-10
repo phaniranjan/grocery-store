@@ -168,6 +168,7 @@ class CatalogueMediaAssetModel(Base):
     __table_args__ = (
         CheckConstraint("size_bytes > 0", name="ck_catalogue_media_assets_size_bytes"),
         Index("ix_catalogue_media_assets_product_id", "product_id"),
+        Index("ix_catalogue_media_assets_created_id", "created_at", "id"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -203,6 +204,34 @@ class CatalogueMediaAssetModel(Base):
     source_license: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     source_attribution: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     source_url: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+
+
+class CatalogueMediaScanCheckpointModel(Base):
+    """Persistent cursor checkpoints for resumable bounded media cleanup scans."""
+
+    __tablename__ = "catalogue_media_scan_checkpoints"
+    __table_args__ = (
+        CheckConstraint(
+            "scan_name IN ('orphan_media', 'missing_media')",
+            name="ck_catalogue_media_scan_checkpoints_scan_name",
+        ),
+    )
+
+    scan_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    cursor_after_key: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    cursor_created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    cursor_asset_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True, default=None
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
 
 
 from app.modules.catalogue.enrichment.orm_models import (  # noqa: E402, F401

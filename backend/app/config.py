@@ -105,6 +105,8 @@ class Settings(BaseSettings):
     media_s3_timeout_seconds: float = 10.0
     media_s3_lifecycle_cleanup_supported: bool = True
     media_missing_object_grace_hours: int = 1
+    media_orphan_scan_batch_size: int = 200
+    media_missing_scan_batch_size: int = 200
     media_cleanup_advisory_lock_id: int = 391201
     openfoodfacts_base_url: str = "https://world.openfoodfacts.org"
     openfoodfacts_user_agent: str = "GroceryStorePlatform/1.0 (catalogue-enrichment)"
@@ -301,12 +303,13 @@ class Settings(BaseSettings):
                 raise ValueError("CORS_ALLOWED_ORIGINS must use HTTPS in staging and production.")
 
         for host in self.parse_trusted_hosts():
-            if host == "*":
+            if "*" in host:
                 if self.app_env in {"staging", "production"}:
                     raise ValueError(
-                        "TRUSTED_HOSTS cannot contain '*' wildcard in staging or production."
+                        "TRUSTED_HOSTS cannot contain wildcard patterns in staging or production."
                     )
-                continue
+                if host == "*":
+                    continue
             if any(ch.isspace() for ch in host) or "/" in host or "://" in host:
                 raise ValueError(f"TRUSTED_HOSTS contains invalid host pattern '{host}'.")
 
@@ -319,9 +322,12 @@ class Settings(BaseSettings):
             self.media_max_upload_bytes < 1
             or self.media_s3_timeout_seconds <= 0
             or self.media_missing_object_grace_hours < 1
+            or self.media_orphan_scan_batch_size < 1
+            or self.media_missing_scan_batch_size < 1
         ):
             raise ValueError(
-                "Media upload size, timeout, and missing-object grace bounds must be positive."
+                "Media upload size, timeout, scan batch sizes, and missing-object grace bounds "
+                "must be positive."
             )
 
         if self.media_storage_backend == "s3":
@@ -363,6 +369,14 @@ class Settings(BaseSettings):
                         or parsed.fragment
                     ):
                         raise ValueError(f"{label} must be a valid HTTP/HTTPS URL.")
+                    if (
+                        label == "MEDIA_S3_ENDPOINT_URL"
+                        and self.app_env in {"staging", "production"}
+                        and parsed.scheme != "https"
+                    ):
+                        raise ValueError(
+                            "MEDIA_S3_ENDPOINT_URL must use HTTPS in staging and production."
+                        )
 
         if self.catalogue_enrichment_allow_external_images:
             if self.app_env in {"staging", "production"} and self.media_storage_backend != "s3":
