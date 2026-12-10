@@ -622,6 +622,7 @@ async def test_postgres_worker_independent_heartbeat_persists_during_slow_job(
                     attempts=0,
                     max_attempts=5,
                     next_retry_at=now - timedelta(seconds=10),
+                    created_at=now - timedelta(seconds=10),
                 )
             )
             await uow.commit()
@@ -787,6 +788,7 @@ async def test_postgres_worker_strict_shutdown_deadline_preserves_recoverable_le
                     attempts=0,
                     max_attempts=5,
                     next_retry_at=now - timedelta(seconds=10),
+                    created_at=now - timedelta(seconds=10),
                 )
             )
             await uow.commit()
