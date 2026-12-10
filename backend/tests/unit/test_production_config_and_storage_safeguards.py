@@ -283,3 +283,74 @@ def test_secrets_are_not_leaked_in_settings_repr_or_logs(
     assert secret_val not in repr(provider)
     for rec in caplog.records:
         assert secret_val not in rec.getMessage()
+
+
+def test_production_rejects_stripe_test_keys_and_invalid_webhook_secret() -> None:
+    test_secret_prod = Settings(
+        **{
+            **_VALID_PROD_KWARGS,
+            "stripe_secret_key": "sk_test_51abc",
+        }  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match=r"STRIPE_SECRET_KEY|test key"):
+        test_secret_prod.validate_production_integrations()
+
+    test_pub_prod = Settings(
+        **{
+            **_VALID_PROD_KWARGS,
+            "stripe_publishable_key": "pk_test_51abc",
+        }  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match=r"STRIPE_PUBLISHABLE_KEY|test key"):
+        test_pub_prod.validate_production_integrations()
+
+    bad_wh_prod = Settings(
+        **{
+            **_VALID_PROD_KWARGS,
+            "stripe_webhook_secret": "not-a-whsec-secret",
+        }  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match=r"STRIPE_WEBHOOK_SECRET|whsec_"):
+        bad_wh_prod.validate_production_integrations()
+
+    # Staging permits Stripe test keys safely while rejecting APP_DEBUG=true
+    with pytest.raises(ValidationError, match="APP_DEBUG"):
+        Settings(app_env="staging", app_debug=True)
+    staging_ok = Settings(
+        app_env="staging",
+        app_debug=False,
+        media_storage_backend="s3",
+        media_s3_bucket="grocery-staging-media",
+        media_s3_region="eu-west-1",
+        media_s3_access_key_id="AKIA_STAGING",
+        media_s3_secret_access_key="staging-secret-16chars",
+        metrics_auth_token="staging-metrics-auth-token-at-least-32",
+        stripe_secret_key="sk_test_staging_123",
+        stripe_webhook_secret="whsec_staging_123",
+    )
+    staging_ok.validate_production_integrations()
+
+
+def test_container_and_staging_compose_deployment_hardening() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    backend_dockerfile = (repo_root / "backend" / "Dockerfile").read_text(encoding="utf-8")
+    web_dockerfile = (repo_root / "web" / "Dockerfile").read_text(encoding="utf-8")
+    base_compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    staging_compose = (repo_root / "docker-compose.staging.yml").read_text(encoding="utf-8")
+
+    # Docker images must drop root privileges
+    assert "USER appuser" in backend_dockerfile
+    assert "USER node" in web_dockerfile
+
+    # Base compose worker stop_grace_period must exceed 25s default WORKER_SHUTDOWN_GRACE_SECONDS
+    assert "stop_grace_period: 35s" in base_compose
+
+    # Staging compose must run migrations in dedicated one-shot step before backend/worker
+    assert "migrate:" in staging_compose
+    assert "scripts.migrate_with_lock" in staging_compose
+    assert "service_completed_successfully" in staging_compose
+    assert "APP_ENV: staging" in staging_compose
+    assert "NODE_ENV: production" in staging_compose
+    assert "--proxy-headers" in staging_compose

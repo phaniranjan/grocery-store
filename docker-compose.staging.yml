@@ -1,0 +1,126 @@
+# Staging Deployment Overlay (extends docker-compose.yml without Kubernetes)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.staging.yml --profile fullstack up -d --build
+# With local MinIO S3 verification:
+#   docker compose -f docker-compose.yml -f docker-compose.staging.yml --profile fullstack --profile s3 up -d --build
+
+services:
+  migrate:
+    profiles: ["fullstack"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-grocery-commerce-api}
+      APP_ENV: staging
+      APP_DEBUG: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL for staging migration}
+    command: ["python", "-m", "scripts.migrate_with_lock"]
+
+  minio-init:
+    profiles: ["s3"]
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-grocery_minio_user}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-grocery_minio_dev_password}
+      MEDIA_S3_BUCKET: ${MEDIA_S3_BUCKET:-grocery-staging-media}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set staging-s3 http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "staging-s3/$$MEDIA_S3_BUCKET"
+        mc anonymous set none "staging-s3/$$MEDIA_S3_BUCKET"
+
+  backend:
+    profiles: ["fullstack"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: staging
+      APP_DEBUG: "false"
+      DATABASE_URL: ${DATABASE_URL:?Set staging DATABASE_URL}
+      DB_SSL_REQUIRED: ${DB_SSL_REQUIRED:-true}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set >=32-char JWT_SECRET_KEY}
+      OUTBOX_ENCRYPTION_KEY: ${OUTBOX_ENCRYPTION_KEY:?Set >=32-char OUTBOX_ENCRYPTION_KEY}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:?Set >=32-char METRICS_AUTH_TOKEN}
+      MEDIA_STORAGE_BACKEND: s3
+      MEDIA_S3_LIFECYCLE_CLEANUP_SUPPORTED: ${MEDIA_S3_LIFECYCLE_CLEANUP_SUPPORTED:-true}
+      MEDIA_S3_KEY_PREFIX: ${MEDIA_S3_KEY_PREFIX:-staging/catalogue}
+      ENABLE_LOCAL_PAYMENT_SIMULATION: "false"
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      TRUSTED_HOSTS: ${TRUSTED_HOSTS:?Set explicit staging TRUSTED_HOSTS}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?Set explicit HTTPS staging CORS_ALLOWED_ORIGINS}
+      SES_ENABLED: ${SES_ENABLED:-false}
+      WORKER_SHUTDOWN_GRACE_SECONDS: ${WORKER_SHUTDOWN_GRACE_SECONDS:-25.0}
+      OUTBOX_EXECUTION_TIMEOUT_SECONDS: ${OUTBOX_EXECUTION_TIMEOUT_SECONDS:-30.0}
+      OUTBOX_LEASE_TTL_SECONDS: ${OUTBOX_LEASE_TTL_SECONDS:-120}
+    stop_grace_period: 35s
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+
+  worker:
+    profiles: ["fullstack"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      backend:
+        condition: service_healthy
+    environment:
+      APP_ENV: staging
+      APP_DEBUG: "false"
+      DATABASE_URL: ${DATABASE_URL:?Set staging DATABASE_URL}
+      DB_SSL_REQUIRED: ${DB_SSL_REQUIRED:-true}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set >=32-char JWT_SECRET_KEY}
+      OUTBOX_ENCRYPTION_KEY: ${OUTBOX_ENCRYPTION_KEY:?Set >=32-char OUTBOX_ENCRYPTION_KEY}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:?Set >=32-char METRICS_AUTH_TOKEN}
+      MEDIA_STORAGE_BACKEND: s3
+      MEDIA_S3_LIFECYCLE_CLEANUP_SUPPORTED: ${MEDIA_S3_LIFECYCLE_CLEANUP_SUPPORTED:-true}
+      MEDIA_S3_KEY_PREFIX: ${MEDIA_S3_KEY_PREFIX:-staging/catalogue}
+      ENABLE_LOCAL_PAYMENT_SIMULATION: "false"
+      SES_ENABLED: ${SES_ENABLED:-false}
+      WORKER_HEARTBEAT_INTERVAL_SECONDS: ${WORKER_HEARTBEAT_INTERVAL_SECONDS:-15}
+      WORKER_STALE_THRESHOLD_SECONDS: ${WORKER_STALE_THRESHOLD_SECONDS:-90}
+      WORKER_SHUTDOWN_GRACE_SECONDS: ${WORKER_SHUTDOWN_GRACE_SECONDS:-25.0}
+      OUTBOX_EXECUTION_TIMEOUT_SECONDS: ${OUTBOX_EXECUTION_TIMEOUT_SECONDS:-30.0}
+      OUTBOX_LEASE_TTL_SECONDS: ${OUTBOX_LEASE_TTL_SECONDS:-120}
+    stop_grace_period: 35s
+    command: ["python", "-m", "app.worker"]
+
+  web:
+    profiles: ["fullstack"]
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?Set staging HTTPS API base URL}
+        NEXT_PUBLIC_APP_ENV: staging
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      APP_ENV: staging
+      NEXT_PUBLIC_APP_ENV: staging
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?Set staging HTTPS API base URL}
+      API_BASE_URL: http://backend:8000
+      APP_ORIGIN: ${APP_ORIGIN:?Set staging HTTPS storefront origin}
+      WEB_SESSION_SECRET: ${WEB_SESSION_SECRET:?Set >=32-char WEB_SESSION_SECRET}
+      WEB_SESSION_KEY_VERSION: ${WEB_SESSION_KEY_VERSION:-v1}
+      CSRF_TRUST_PROXY: "true"
+      CSRF_TRUSTED_HOSTS: ${CSRF_TRUSTED_HOSTS:?Set explicit staging web hostname}
+    stop_grace_period: 30s
+    command: ["npm", "run", "start", "--", "-H", "0.0.0.0", "-p", "3000"]

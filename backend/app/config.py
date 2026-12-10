@@ -488,11 +488,29 @@ class Settings(BaseSettings):
                         f"{label} must use public HTTPS in production (received invalid/local URL)."
                     )
 
-        if not self.stripe_secret_key.strip():
+        secret_key = self.stripe_secret_key.strip()
+        if not secret_key:
             raise ValueError("STRIPE_SECRET_KEY must be configured when APP_ENV is 'production'.")
-        if not self.stripe_webhook_secret.strip():
+        if secret_key.startswith(("sk_test_", "rk_test_")):
+            raise ValueError(
+                "STRIPE_SECRET_KEY cannot use a Stripe test key ('sk_test_' / 'rk_test_') when "
+                "APP_ENV is 'production'."
+            )
+        pub_key = self.stripe_publishable_key.strip()
+        if pub_key.startswith("pk_test_"):
+            raise ValueError(
+                "STRIPE_PUBLISHABLE_KEY cannot use a Stripe test key ('pk_test_') when "
+                "APP_ENV is 'production'."
+            )
+        webhook_secret = self.stripe_webhook_secret.strip()
+        if not webhook_secret:
             raise ValueError(
                 "STRIPE_WEBHOOK_SECRET must be configured when APP_ENV is 'production'."
+            )
+        if not webhook_secret.startswith("whsec_"):
+            raise ValueError(
+                "STRIPE_WEBHOOK_SECRET must be a valid Stripe signing secret ('whsec_...') when "
+                "APP_ENV is 'production'."
             )
         if self.ses_enabled:
             if (

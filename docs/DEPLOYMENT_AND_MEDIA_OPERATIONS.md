@@ -1,9 +1,9 @@
 # Production Configuration & Media Storage Operations Guide
 
-This document describes environment validation, persistent S3-compatible product media storage, and background lifecycle recovery introduced in **Increment 3G.12.1**.
+This document describes environment validation, persistent S3-compatible product media storage, and background lifecycle recovery introduced in **Increment 3G.12.1** (and operationalized alongside reliability/observability in **3G.12.2** and production deployment readiness in **3G.12.3**).
 
 > [!IMPORTANT]
-> Implementing `S3MediaStorageProvider` and startup safeguards establishes the application-level building blocks for persistent media storage, but **does not by itself certify production readiness**. Before production cutover, operators must still provision real staging/production object storage credentials, configure bucket lifecycle/encryption policies, run end-to-end validation against a live S3-compatible bucket, and verify alert monitoring on worker maintenance logs.
+> For end-to-end database backup/restore verification, staging migration sequencing (`docker-compose.staging.yml`), live S3/Stripe/SES smoke checks (`scripts.verify_deployment`), rollback steps, and binary Pass/Fail cutover criteria, see [PRODUCTION_READINESS_RUNBOOK.md](./PRODUCTION_READINESS_RUNBOOK.md).
 
 ---
 
@@ -107,3 +107,10 @@ All media cleanup runs inside the existing `OutboxWorker` maintenance schedule (
 - **Zero-Dependency Exposition (`backend/app/core/metrics.py`)**: Exposes HTTP request counters (`http_requests_total`), latency histograms (`http_request_duration_seconds_*`), and bounded error category counters (`http_errors_total`) using matched FastAPI route templates only (`"unmatched"` fallback) to prevent high-cardinality label explosion.
 - **Multi-Process Worker Visibility**: At scrape time, `GET /metrics` runs a short-timeout (`<= 1.5s`) read query against PostgreSQL (`worker_heartbeats` + `outbox_jobs`) so worker heartbeat age, staleness, processed items, retries, failures, consecutive failures, queue depth, and `outbox_oldest_pending_age_seconds` are accurate across separate worker containers/processes.
 - **Staging & Production Token Requirement**: `METRICS_AUTH_TOKEN` (`>= 32` characters) is validated at startup in `staging` and `production` when `METRICS_ENABLED=true`, checked via constant-time `hmac.compare_digest` (`Authorization: Bearer <token>` or `X-Metrics-Token`), and never logged.
+
+---
+
+## 6. Deployment Verification & Backup Controls (`3G.12.3`)
+
+- **Backup Snapshot Consistency & Permissions (`backend/scripts/db_backup_restore.py`)**: Backups default to an exported PostgreSQL repeatable-read snapshot (`pg_export_snapshot()` shared across `pg_dump --snapshot` and manifest counts, marked `snapshot_consistency="exported_repeatable_read"`, `authoritative_row_counts=true`), or explicitly mark separate-connection counts as observational (`"observational_post_dump"`, `authoritative_row_counts=false`) so live writes never trigger false restore failures. Backups create missing directories with `0700`, pre-restrict staging dump/manifest files to `0600` before writing, and remove temporary files cleanly on interruption/failure (POSIX enforcement; use encrypted volumes/ACL protection on Windows and remote backup stores).
+- **Mandatory Deployment Gate Semantics (`backend/scripts/verify_deployment.py`)**: In `APP_ENV=production`, `config`, `s3_storage`, `stripe`, `ses` (`SES_ENABLED=true`, `SendingEnabled=true`, `ProductionAccessEnabled=true`), and `smoke_endpoints` are mandatory; any `FAIL` or skipped mandatory check forces non-zero CLI exit status (`1`), while `APP_ENV=staging` permits optional disabled SES (`SKIP`) or sandboxed SES (`PASS` with `ses_mode="sandbox"`). See [PRODUCTION_READINESS_RUNBOOK.md](./PRODUCTION_READINESS_RUNBOOK.md) for exact commands, rollback procedures, and Pass/Fail cutover criteria.

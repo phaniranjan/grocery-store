@@ -115,7 +115,7 @@ services:
       MEDIA_S3_FORCE_PATH_STYLE: ${MEDIA_S3_FORCE_PATH_STYLE:-}
     volumes:
       - media_data:/var/lib/grocery-store/media
-    stop_grace_period: 30s
+    stop_grace_period: 35s
     command: ["python", "-m", "app.worker"]
     healthcheck:
       test:
