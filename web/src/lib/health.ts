@@ -1,4 +1,11 @@
 import { getServerApiBaseUrl } from "@/lib/env";
+import {
+  attachCorrelationHeaders,
+  CORRELATION_HEADER,
+  logBffEvent,
+  REQUEST_ID_HEADER,
+  resolveCorrelationId,
+} from "@/lib/observability";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
 const DEEP_CHECK_TIMEOUT_MS = 3000;
@@ -12,6 +19,12 @@ export async function handleHealthGet(
   request: Request,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Response> {
+  const correlationId = resolveCorrelationId(request);
+  const responseHeaders = {
+    ...NO_STORE_HEADERS,
+    [CORRELATION_HEADER]: correlationId,
+    [REQUEST_ID_HEADER]: correlationId,
+  };
   const url = new URL(request.url);
   const deepParam = url.searchParams.get("deep")?.trim().toLowerCase();
   const isDeepCheck = deepParam === "true" || deepParam === "1";
@@ -22,7 +35,7 @@ export async function handleHealthGet(
         status: "ok",
         service: "grocery-store-web",
       },
-      { status: 200, headers: NO_STORE_HEADERS },
+      { status: 200, headers: responseHeaders },
     );
   }
 
@@ -30,6 +43,13 @@ export async function handleHealthGet(
   try {
     backendUrl = `${getServerApiBaseUrl()}/health/ready`;
   } catch (error) {
+    logBffEvent("ERROR", "bff.health.misconfigured", {
+      correlation_id: correlationId,
+      operation: "GET /api/health",
+      outcome: "error",
+      error_code: "HEALTH_MISCONFIGURED",
+      error_type: error instanceof Error ? error.name : "Error",
+    });
     return Response.json(
       {
         status: "degraded",
@@ -39,7 +59,7 @@ export async function handleHealthGet(
           error: error instanceof Error ? error.message : "Invalid API base URL configuration.",
         },
       },
-      { status: 503, headers: NO_STORE_HEADERS },
+      { status: 503, headers: responseHeaders },
     );
   }
 
@@ -47,6 +67,7 @@ export async function handleHealthGet(
     const response = await fetchImpl(backendUrl, {
       method: "GET",
       cache: "no-store",
+      headers: attachCorrelationHeaders(undefined, correlationId),
       signal: AbortSignal.timeout(DEEP_CHECK_TIMEOUT_MS),
     });
 
@@ -64,7 +85,7 @@ export async function handleHealthGet(
           service: "grocery-store-web",
           backend: backendPayload ?? { status: "ready" },
         },
-        { status: 200, headers: NO_STORE_HEADERS },
+        { status: 200, headers: responseHeaders },
       );
     }
 
@@ -77,9 +98,16 @@ export async function handleHealthGet(
           httpStatus: response.status,
         },
       },
-      { status: 503, headers: NO_STORE_HEADERS },
+      { status: 503, headers: responseHeaders },
     );
   } catch (error) {
+    logBffEvent("WARNING", "bff.health.backend_unreachable", {
+      correlation_id: correlationId,
+      operation: "GET /api/health",
+      outcome: "error",
+      error_code: "BACKEND_UNREACHABLE",
+      error_type: error instanceof Error ? error.name : "Error",
+    });
     return Response.json(
       {
         status: "degraded",
@@ -93,7 +121,7 @@ export async function handleHealthGet(
               : "Backend readiness request failed.",
         },
       },
-      { status: 503, headers: NO_STORE_HEADERS },
+      { status: 503, headers: responseHeaders },
     );
   }
 }

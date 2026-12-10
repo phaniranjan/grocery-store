@@ -5,14 +5,19 @@ import logging
 import os
 import signal
 import socket
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, redact_sensitive_text
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.auth.maintenance import purge_stale_rate_limit_events
 from app.modules.catalogue.enrichment.maintenance import run_catalogue_enrichment_maintenance
@@ -33,11 +38,89 @@ from app.modules.notifications.dispatchers import (
     PushDispatcher,
     SesEmailDispatcher,
 )
+from app.modules.notifications.models import WorkerHeartbeatModel
+from app.modules.notifications.repository import SqlAlchemyOutboxRepository
+from app.modules.notifications.schemas import WorkerLifecycleState
 from app.modules.notifications.service import OutboxProcessorService
 from app.modules.payments.reconciliation_service import StripeReconciliationService
 from app.modules.payments.service import PaymentLifecycleService
 
 logger = logging.getLogger(__name__)
+
+_PROCESS_WORKER_LOCK = threading.Lock()
+_PROCESS_ACTIVE_WORKER_ID: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerHealthEvaluation:
+    """Evaluated operational snapshot and staleness assessment for one worker."""
+
+    worker_id: str
+    worker_type: str
+    status: str
+    last_heartbeat_at: datetime
+    heartbeat_age_seconds: float
+    last_started_at: datetime
+    last_success_at: datetime | None
+    last_progress_at: datetime | None
+    last_operation: str | None
+    current_operation: str | None
+    last_error: str | None
+    consecutive_failures: int
+    processed_count: int
+    retry_count: int
+    failed_count: int
+    last_duration_ms: float | None
+    is_stale: bool
+    stale_reasons: tuple[str, ...]
+
+
+def evaluate_worker_health(
+    row: WorkerHeartbeatModel,
+    *,
+    now: datetime,
+    stale_threshold_seconds: int,
+    repeated_failure_threshold: int,
+    has_due_pending_jobs: bool,
+) -> WorkerHealthEvaluation:
+    """Classify worker freshness, progress stagnation, and repeated failures without killing."""
+    heartbeat_age_seconds = round(max(0.0, (now - row.last_heartbeat_at).total_seconds()), 2)
+    stale_reasons: list[str] = []
+
+    if (
+        row.status != WorkerLifecycleState.STOPPED.value
+        and heartbeat_age_seconds > stale_threshold_seconds
+    ):
+        stale_reasons.append("HEARTBEAT_EXPIRED")
+
+    if has_due_pending_jobs and row.status == WorkerLifecycleState.RUNNING.value:
+        progress_anchor = row.last_progress_at or row.last_started_at
+        if (now - progress_anchor).total_seconds() > stale_threshold_seconds:
+            stale_reasons.append("PROGRESS_STALLED")
+
+    if row.consecutive_failures >= repeated_failure_threshold:
+        stale_reasons.append("REPEATED_FAILURES")
+
+    return WorkerHealthEvaluation(
+        worker_id=row.worker_id,
+        worker_type=row.worker_type,
+        status=row.status,
+        last_heartbeat_at=row.last_heartbeat_at,
+        heartbeat_age_seconds=heartbeat_age_seconds,
+        last_started_at=row.last_started_at,
+        last_success_at=row.last_success_at,
+        last_progress_at=row.last_progress_at,
+        last_operation=row.last_operation,
+        current_operation=row.current_operation,
+        last_error=row.last_error,
+        consecutive_failures=row.consecutive_failures,
+        processed_count=row.processed_count,
+        retry_count=row.retry_count,
+        failed_count=row.failed_count,
+        last_duration_ms=row.last_duration_ms,
+        is_stale=bool(stale_reasons),
+        stale_reasons=tuple(stale_reasons),
+    )
 
 
 def build_worker_id() -> str:
@@ -103,25 +186,61 @@ class OutboxWorker:
         processor: OutboxProcessorService,
         settings: Settings,
         worker_id: str | None = None,
+        worker_type: str = "outbox_worker",
         rate_limit_cleanup_fn: Callable[[], Awaitable[int]] | None = None,
         enrichment_cleanup_fn: Callable[[], Awaitable[int]] | None = None,
         heartbeat_path: str | Path | None = None,
+        heartbeat_writer_fn: Callable[..., Awaitable[None]] | None = None,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
         utc_now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._processor = processor
         self._settings = settings
         self.worker_id = worker_id or build_worker_id()
+        self.worker_type = worker_type
         self._rate_limit_cleanup_fn = rate_limit_cleanup_fn
         self._enrichment_cleanup_fn = enrichment_cleanup_fn
         raw_heartbeat = (
             heartbeat_path if heartbeat_path is not None else settings.worker_heartbeat_path
         )
         self._heartbeat_path = Path(raw_heartbeat) if str(raw_heartbeat).strip() else None
+        if heartbeat_writer_fn is not None:
+            self._heartbeat_writer_fn: Callable[..., Awaitable[None]] | None = heartbeat_writer_fn
+        elif session_factory is not None:
+            self._heartbeat_writer_fn = self._make_default_db_heartbeat_writer(session_factory)
+        else:
+            self._heartbeat_writer_fn = None
         self._utc_now_fn = utc_now_fn
         self._stop_event = asyncio.Event()
+        self.state = WorkerLifecycleState.STOPPED
+        self._last_started_at: datetime | None = None
+        self._last_success_at: datetime | None = None
+        self._last_progress_at: datetime | None = None
+        self._last_operation: str | None = None
+        self._current_operation: str | None = None
+        self._last_error: str | None = None
+        self._consecutive_failures = 0
+        self._last_duration_ms: float | None = None
+        self._last_db_heartbeat_mono: float | None = None
+        self._last_persisted_status: str | None = None
+        self._last_persisted_failures = 0
+
+    @staticmethod
+    def _make_default_db_heartbeat_writer(
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> Callable[..., Awaitable[None]]:
+        async def _write(**kwargs: Any) -> None:
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                repo = SqlAlchemyOutboxRepository(uow.session)
+                await repo.upsert_worker_heartbeat(**kwargs)
+                await uow.commit()
+
+        return _write
 
     def request_stop(self) -> None:
-        """Signal the worker loop to exit cleanly after the current item."""
+        """Signal the worker loop to exit cleanly after finishing/draining current work."""
+        if self.state in {WorkerLifecycleState.STARTING, WorkerLifecycleState.RUNNING}:
+            self.state = WorkerLifecycleState.DRAINING
         self._stop_event.set()
 
     def _write_heartbeat(self) -> None:
@@ -130,7 +249,8 @@ class OutboxWorker:
         try:
             self._heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
             self._heartbeat_path.write_text(
-                f"{datetime.now(UTC).isoformat()} worker_id={self.worker_id}\n",
+                f"{self._utc_now_fn().isoformat()} worker_id={self.worker_id} "
+                f"state={self.state.value}\n",
                 encoding="utf-8",
             )
         except OSError:
@@ -139,32 +259,143 @@ class OutboxWorker:
                 extra={"worker_id": self.worker_id, "path": str(self._heartbeat_path)},
             )
 
+    async def _persist_db_heartbeat(
+        self,
+        *,
+        force: bool = False,
+        processed_delta: int = 0,
+        retry_delta: int = 0,
+        failed_delta: int = 0,
+        clear_last_error: bool = False,
+    ) -> None:
+        if self._heartbeat_writer_fn is None:
+            return
+        now = self._utc_now_fn()
+        now_mono = time.monotonic()
+        status_changed = self._last_persisted_status != self.state.value
+        failures_changed = self._last_persisted_failures != self._consecutive_failures
+        has_work_delta = processed_delta > 0 or retry_delta > 0 or failed_delta > 0
+        interval_elapsed = (
+            self._last_db_heartbeat_mono is None
+            or (now_mono - self._last_db_heartbeat_mono)
+            >= self._settings.worker_heartbeat_interval_seconds
+        )
+        if not (force or status_changed or failures_changed or has_work_delta or interval_elapsed):
+            return
+
+        started_at = self._last_started_at or now
+        try:
+            await asyncio.wait_for(
+                self._heartbeat_writer_fn(
+                    worker_id=self.worker_id,
+                    worker_type=self.worker_type,
+                    status=self.state.value,
+                    current_operation=self._current_operation,
+                    last_heartbeat_at=now,
+                    last_started_at=started_at,
+                    last_success_at=self._last_success_at,
+                    last_progress_at=self._last_progress_at,
+                    last_operation=self._last_operation,
+                    last_error=self._last_error,
+                    clear_last_error=clear_last_error,
+                    consecutive_failures=self._consecutive_failures,
+                    processed_delta=processed_delta,
+                    retry_delta=retry_delta,
+                    failed_delta=failed_delta,
+                    last_duration_ms=self._last_duration_ms,
+                ),
+                timeout=3.0,
+            )
+            self._last_db_heartbeat_mono = now_mono
+            self._last_persisted_status = self.state.value
+            self._last_persisted_failures = self._consecutive_failures
+        except Exception as exc:
+            logger.warning(
+                "outbox.worker.db_heartbeat_failed",
+                extra={"worker_id": self.worker_id, "error_type": type(exc).__name__},
+            )
+
     async def run_once(self, *, run_maintenance: bool = True) -> None:
         """Execute one reap/schedule pass (optional) and one outbox batch tick."""
-        if run_maintenance:
-            await self._processor.reap_stuck_leases()
-            await self._processor.schedule_periodic_stale_payment_recovery(
-                interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
+        started_at = self._utc_now_fn()
+        self._last_started_at = started_at
+        self.state = WorkerLifecycleState.STARTING
+        self._current_operation = "worker.run_once"
+        await self._persist_db_heartbeat(force=True)
+        self.state = WorkerLifecycleState.RUNNING
+        batch_started = time.monotonic()
+        processed_delta = 0
+        retry_delta = 0
+        failed_delta = 0
+        try:
+            if run_maintenance:
+                await self._processor.reap_stuck_leases()
+                await self._processor.schedule_periodic_stale_payment_recovery(
+                    interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
+                )
+                await self._processor.schedule_daily_stripe_reconciliation()
+                if self._rate_limit_cleanup_fn is not None:
+                    await self._rate_limit_cleanup_fn()
+                if self._enrichment_cleanup_fn is not None:
+                    await self._enrichment_cleanup_fn()
+            result = await self._processor.process_next_batch(
+                worker_id=self.worker_id,
+                batch_size=self._settings.outbox_batch_size,
+                lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
+                execution_timeout_seconds=self._settings.outbox_execution_timeout_seconds,
+                stop_event=self._stop_event,
             )
-            await self._processor.schedule_daily_stripe_reconciliation()
-            if self._rate_limit_cleanup_fn is not None:
-                await self._rate_limit_cleanup_fn()
-            if self._enrichment_cleanup_fn is not None:
-                await self._enrichment_cleanup_fn()
-        await self._processor.process_next_batch(
-            worker_id=self.worker_id,
-            batch_size=self._settings.outbox_batch_size,
-            lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
-            execution_timeout_seconds=self._settings.outbox_execution_timeout_seconds,
-            stop_event=self._stop_event,
-        )
-        if run_maintenance:
-            await self._processor.get_health_metrics()
+            if run_maintenance:
+                await self._processor.get_health_metrics()
+            now_done = self._utc_now_fn()
+            self._last_duration_ms = round((time.monotonic() - batch_started) * 1000.0, 2)
+            self._last_operation = "outbox.process_next_batch"
+            self._last_success_at = now_done
+            sent_count = _safe_int(getattr(result, "sent", 0))
+            retry_delta = _safe_int(getattr(result, "retried", 0))
+            failed_delta = _safe_int(getattr(result, "dead_lettered", 0))
+            processed_delta = sent_count + retry_delta + failed_delta
+            if processed_delta > 0:
+                self._last_progress_at = now_done
+            self._consecutive_failures = 0
+            self._last_error = None
+        except Exception as exc:
+            self.state = WorkerLifecycleState.ERROR
+            self._consecutive_failures += 1
+            self._last_error = redact_sensitive_text(str(exc))[:500]
+            await self._persist_db_heartbeat(force=True, failed_delta=1)
+            raise
+        finally:
+            self._current_operation = None
+
+        self.state = WorkerLifecycleState.STOPPED
         self._write_heartbeat()
+        await self._persist_db_heartbeat(
+            force=True,
+            processed_delta=processed_delta,
+            retry_delta=retry_delta,
+            failed_delta=failed_delta,
+            clear_last_error=True,
+        )
 
     async def run_forever(self) -> None:
         """Run polling, lease reaping, and periodic recovery loops resiliently until stopped."""
+        global _PROCESS_ACTIVE_WORKER_ID
+        with _PROCESS_WORKER_LOCK:
+            if _PROCESS_ACTIVE_WORKER_ID is not None:
+                raise RuntimeError(
+                    f"Worker '{_PROCESS_ACTIVE_WORKER_ID}' is already running in this process."
+                )
+            _PROCESS_ACTIVE_WORKER_ID = self.worker_id
+
+        self._last_started_at = self._utc_now_fn()
+        self.state = WorkerLifecycleState.STARTING
+        self._current_operation = "worker.startup"
         logger.info("outbox.worker.started", extra={"worker_id": self.worker_id})
+        await self._persist_db_heartbeat(force=True)
+        if not self._stop_event.is_set():
+            self.state = WorkerLifecycleState.RUNNING
+
         last_reap = 0.0
         last_stale_schedule = 0.0
         last_reconcile_schedule = 0.0
@@ -172,107 +403,195 @@ class OutboxWorker:
         last_cleanup = 0.0
         consecutive_errors = 0
 
-        while not self._stop_event.is_set():
-            try:
-                now_mono = time.monotonic()
-                now_utc_date = self._utc_now_fn().astimezone(UTC).date()
-                if (
-                    last_reap == 0.0
-                    or now_mono - last_reap >= self._settings.outbox_reap_interval_seconds
-                ):
-                    await self._processor.reap_stuck_leases()
-                    await self._processor.get_health_metrics()
-                    last_reap = now_mono
-
-                if (
-                    last_stale_schedule == 0.0
-                    or now_mono - last_stale_schedule
-                    >= self._settings.outbox_stale_recovery_interval_seconds
-                ):
-                    await self._processor.schedule_periodic_stale_payment_recovery(
-                        interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
-                    )
-                    last_stale_schedule = now_mono
-
-                should_reconcile = False
-                if last_reconcile_utc_date is None:
-                    should_reconcile = True
-                elif self._settings.outbox_reconcile_interval_seconds >= 86400:
-                    should_reconcile = now_utc_date != last_reconcile_utc_date
-                elif (
-                    now_mono - last_reconcile_schedule
-                    >= self._settings.outbox_reconcile_interval_seconds
-                ):
-                    should_reconcile = True
-
-                if should_reconcile:
-                    await self._processor.schedule_daily_stripe_reconciliation()
-                    last_reconcile_schedule = now_mono
-                    last_reconcile_utc_date = now_utc_date
-
-                if (
-                    self._rate_limit_cleanup_fn is not None
-                    or self._enrichment_cleanup_fn is not None
-                ) and (
-                    last_cleanup == 0.0
-                    or now_mono - last_cleanup >= self._settings.outbox_maintenance_interval_seconds
-                ):
-                    if self._rate_limit_cleanup_fn is not None:
-                        deleted_events = await self._rate_limit_cleanup_fn()
-                        logger.info(
-                            "auth.rate_limit.maintenance_completed",
-                            extra={
-                                "worker_id": self.worker_id,
-                                "deleted_count": deleted_events,
-                            },
-                        )
-                    if self._enrichment_cleanup_fn is not None:
-                        cleaned_enrichment = await self._enrichment_cleanup_fn()
-                        logger.info(
-                            "catalogue.enrichment.maintenance_completed",
-                            extra={
-                                "worker_id": self.worker_id,
-                                "cleaned_count": cleaned_enrichment,
-                            },
-                        )
-                    last_cleanup = now_mono
-
-                result = await self._processor.process_next_batch(
-                    worker_id=self.worker_id,
-                    batch_size=self._settings.outbox_batch_size,
-                    lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
-                    execution_timeout_seconds=self._settings.outbox_execution_timeout_seconds,
-                    stop_event=self._stop_event,
-                )
-                consecutive_errors = 0
-                self._write_heartbeat()
-                if (
-                    not self._stop_event.is_set()
-                    and result.claimed >= self._settings.outbox_batch_size
-                ):
-                    continue
-
+        try:
+            while not self._stop_event.is_set():
                 wait_seconds = self._settings.outbox_poll_interval_seconds
-            except Exception as exc:
-                consecutive_errors += 1
-                wait_seconds = min(
-                    60.0,
-                    max(1.0, self._settings.outbox_poll_interval_seconds)
-                    * (2 ** min(consecutive_errors - 1, 5)),
-                )
-                logger.exception(
-                    "outbox.worker.loop_error",
-                    extra={
-                        "worker_id": self.worker_id,
-                        "consecutive_errors": consecutive_errors,
-                        "retry_backoff_seconds": wait_seconds,
-                        "error_type": type(exc).__name__,
-                    },
-                )
+                processed_delta = 0
+                retry_delta = 0
+                failed_delta = 0
+                clear_error = False
+                tick_started = time.monotonic()
+                try:
+                    now_mono = time.monotonic()
+                    now_utc_date = self._utc_now_fn().astimezone(UTC).date()
+                    if (
+                        last_reap == 0.0
+                        or now_mono - last_reap >= self._settings.outbox_reap_interval_seconds
+                    ):
+                        self._current_operation = "outbox.reap_stuck_leases"
+                        await self._processor.reap_stuck_leases()
+                        await self._processor.get_health_metrics()
+                        last_reap = now_mono
 
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_seconds)
-        logger.info("outbox.worker.stopped", extra={"worker_id": self.worker_id})
+                    if not self._stop_event.is_set() and (
+                        last_stale_schedule == 0.0
+                        or now_mono - last_stale_schedule
+                        >= self._settings.outbox_stale_recovery_interval_seconds
+                    ):
+                        self._current_operation = "outbox.schedule_stale_recovery"
+                        await self._processor.schedule_periodic_stale_payment_recovery(
+                            interval_seconds=self._settings.outbox_stale_recovery_interval_seconds,
+                        )
+                        last_stale_schedule = now_mono
+
+                    should_reconcile = False
+                    if last_reconcile_utc_date is None:
+                        should_reconcile = True
+                    elif self._settings.outbox_reconcile_interval_seconds >= 86400:
+                        should_reconcile = now_utc_date != last_reconcile_utc_date
+                    elif (
+                        now_mono - last_reconcile_schedule
+                        >= self._settings.outbox_reconcile_interval_seconds
+                    ):
+                        should_reconcile = True
+
+                    if should_reconcile and not self._stop_event.is_set():
+                        self._current_operation = "outbox.schedule_reconciliation"
+                        await self._processor.schedule_daily_stripe_reconciliation()
+                        last_reconcile_schedule = now_mono
+                        last_reconcile_utc_date = now_utc_date
+
+                    if (
+                        not self._stop_event.is_set()
+                        and (
+                            self._rate_limit_cleanup_fn is not None
+                            or self._enrichment_cleanup_fn is not None
+                        )
+                        and (
+                            last_cleanup == 0.0
+                            or now_mono - last_cleanup
+                            >= self._settings.outbox_maintenance_interval_seconds
+                        )
+                    ):
+                        if self._rate_limit_cleanup_fn is not None:
+                            self._current_operation = "auth.rate_limit_cleanup"
+                            deleted_events = await self._rate_limit_cleanup_fn()
+                            logger.info(
+                                "auth.rate_limit.maintenance_completed",
+                                extra={
+                                    "worker_id": self.worker_id,
+                                    "deleted_count": deleted_events,
+                                },
+                            )
+                        if self._enrichment_cleanup_fn is not None:
+                            self._current_operation = "catalogue.enrichment_maintenance"
+                            cleaned_enrichment = await self._enrichment_cleanup_fn()
+                            logger.info(
+                                "catalogue.enrichment.maintenance_completed",
+                                extra={
+                                    "worker_id": self.worker_id,
+                                    "cleaned_count": cleaned_enrichment,
+                                },
+                            )
+                        last_cleanup = now_mono
+
+                    if self._stop_event.is_set():
+                        break
+
+                    self._current_operation = "outbox.process_next_batch"
+                    result = await asyncio.wait_for(
+                        self._processor.process_next_batch(
+                            worker_id=self.worker_id,
+                            batch_size=self._settings.outbox_batch_size,
+                            lease_ttl_seconds=self._settings.outbox_lease_ttl_seconds,
+                            execution_timeout_seconds=(
+                                self._settings.outbox_execution_timeout_seconds
+                            ),
+                            stop_event=self._stop_event,
+                        ),
+                        timeout=max(
+                            self._settings.worker_shutdown_grace_seconds,
+                            self._settings.outbox_execution_timeout_seconds + 5.0,
+                        ),
+                    )
+                    now_done = self._utc_now_fn()
+                    self._last_duration_ms = round((time.monotonic() - tick_started) * 1000.0, 2)
+                    self._last_operation = "outbox.process_next_batch"
+                    self._last_success_at = now_done
+                    sent_count = _safe_int(getattr(result, "sent", 0))
+                    retry_delta = _safe_int(getattr(result, "retried", 0))
+                    failed_delta = _safe_int(getattr(result, "dead_lettered", 0))
+                    claimed_count = _safe_int(getattr(result, "claimed", 0))
+                    processed_delta = sent_count + retry_delta + failed_delta
+                    if processed_delta > 0:
+                        self._last_progress_at = now_done
+                    consecutive_errors = 0
+                    self._consecutive_failures = 0
+                    clear_error = self._last_error is not None
+                    self._last_error = None
+                    if self.state == WorkerLifecycleState.ERROR:
+                        self.state = (
+                            WorkerLifecycleState.DRAINING
+                            if self._stop_event.is_set()
+                            else WorkerLifecycleState.RUNNING
+                        )
+                    self._write_heartbeat()
+                    await self._persist_db_heartbeat(
+                        processed_delta=processed_delta,
+                        retry_delta=retry_delta,
+                        failed_delta=failed_delta,
+                        clear_last_error=clear_error,
+                    )
+                    if (
+                        not self._stop_event.is_set()
+                        and claimed_count >= self._settings.outbox_batch_size
+                    ):
+                        continue
+
+                except Exception as exc:
+                    consecutive_errors += 1
+                    self._consecutive_failures = consecutive_errors
+                    self._last_error = redact_sensitive_text(str(exc))[:500]
+                    self.state = (
+                        WorkerLifecycleState.DRAINING
+                        if self._stop_event.is_set()
+                        else WorkerLifecycleState.ERROR
+                    )
+                    wait_seconds = min(
+                        60.0,
+                        max(1.0, self._settings.outbox_poll_interval_seconds)
+                        * (2 ** min(consecutive_errors - 1, 5)),
+                    )
+                    logger.exception(
+                        "outbox.worker.loop_error",
+                        extra={
+                            "worker_id": self.worker_id,
+                            "consecutive_errors": consecutive_errors,
+                            "retry_backoff_seconds": wait_seconds,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    await self._persist_db_heartbeat(force=True, failed_delta=1)
+                finally:
+                    self._current_operation = None
+
+                if self._stop_event.is_set():
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=wait_seconds)
+        finally:
+            self.state = WorkerLifecycleState.STOPPED
+            self._current_operation = None
+            self._write_heartbeat()
+            await self._persist_db_heartbeat(force=True)
+            with _PROCESS_WORKER_LOCK:
+                if self.worker_id == _PROCESS_ACTIVE_WORKER_ID:
+                    _PROCESS_ACTIVE_WORKER_ID = None
+            logger.info("outbox.worker.stopped", extra={"worker_id": self.worker_id})
+
+
+def _safe_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+async def _close_dispatcher_resources(*dispatchers: object) -> None:
+    for dispatcher in dispatchers:
+        close_fn = getattr(dispatcher, "aclose", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                res = close_fn()
+                if isinstance(res, Awaitable):
+                    await res
 
 
 async def run_worker_main(*, once: bool = False, settings: Settings | None = None) -> None:
@@ -281,7 +600,11 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
     resolved.validate_production_integrations()
     storage_provider = build_media_storage_provider(resolved)
     validate_storage_capabilities(settings=resolved, storage=storage_provider)
-    configure_logging(resolved.log_level)
+    configure_logging(
+        resolved.log_level,
+        service_name=f"{resolved.app_name}-worker",
+        environment=resolved.app_env,
+    )
     engine = create_db_engine(resolved)
     session_factory = create_session_factory(engine)
     uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
@@ -296,10 +619,12 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
         gateway=build_reconciliation_gateway(resolved),
         alert_email=resolved.reconciliation_alert_email,
     )
+    email_dispatcher = build_email_dispatcher(resolved)
+    push_dispatcher = build_push_dispatcher(resolved)
     processor = OutboxProcessorService(
         uow_factory=uow_factory,
-        email_dispatcher=build_email_dispatcher(resolved),
-        push_dispatcher=build_push_dispatcher(resolved),
+        email_dispatcher=email_dispatcher,
+        push_dispatcher=push_dispatcher,
         outbox_encryption_key=resolved.outbox_encryption_key,
         stale_payment_recovery_fn=payment_lifecycle.recover_stale_payments,
         stripe_reconciliation_fn=reconciliation_service.reconcile_from_outbox_payload,
@@ -307,6 +632,7 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
     worker = OutboxWorker(
         processor=processor,
         settings=resolved,
+        session_factory=session_factory,
         rate_limit_cleanup_fn=lambda: purge_stale_rate_limit_events(
             session_factory=session_factory,
             settings=resolved,
@@ -328,6 +654,7 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
         else:
             await worker.run_forever()
     finally:
+        await _close_dispatcher_resources(email_dispatcher, push_dispatcher)
         await engine.dispose()
 
 

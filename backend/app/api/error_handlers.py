@@ -68,6 +68,12 @@ def _format_validation_summary(
     return summary, details
 
 
+def _correlation_headers(request_id: str) -> dict[str, str] | None:
+    if not request_id:
+        return None
+    return {"X-Request-ID": request_id, "X-Correlation-ID": request_id}
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Map framework-independent domain exceptions to standard API error envelopes."""
 
@@ -75,11 +81,12 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def request_validation_exception_handler(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        request.state.error_category = "validation"
         request_id = getattr(request.state, "request_id", None) or request_id_ctx.get() or ""
         summary, details = _format_validation_summary(list(exc.errors()))
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            headers={"X-Request-ID": request_id} if request_id else None,
+            headers=_correlation_headers(request_id),
             content={
                 "error": {
                     "code": "VALIDATION_ERROR",
@@ -92,9 +99,21 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(DomainException)
     async def domain_exception_handler(request: Request, exc: DomainException) -> JSONResponse:
+        status_code = _resolve_status_code(exc)
+        category_by_status = {
+            401: "authentication",
+            403: "permission",
+            404: "not_found",
+            409: "conflict",
+            422: "validation",
+            429: "rate_limit",
+            503: "external_unavailable",
+        }
+        request.state.error_category = category_by_status.get(status_code, "domain_error")
         request_id = getattr(request.state, "request_id", None) or request_id_ctx.get() or ""
         return JSONResponse(
-            status_code=_resolve_status_code(exc),
+            status_code=status_code,
+            headers=_correlation_headers(request_id),
             content={
                 "error": {
                     "code": exc.code,
@@ -107,18 +126,25 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        request.state.error_category = "internal_server_error"
         request_id = getattr(request.state, "request_id", None) or request_id_ctx.get() or ""
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", None) or request.url.path
         logger.exception(
             "api.unhandled_exception",
             extra={
                 "method": request.method,
                 "path": request.url.path,
+                "operation": f"{request.method} {route_path}",
+                "outcome": "error",
+                "error_code": "INTERNAL_SERVER_ERROR",
+                "error_type": type(exc).__name__,
                 "exception_type": type(exc).__name__,
             },
         )
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers={"X-Request-ID": request_id} if request_id else None,
+            headers=_correlation_headers(request_id),
             content={
                 "error": {
                     "code": "INTERNAL_SERVER_ERROR",

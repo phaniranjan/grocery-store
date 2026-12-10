@@ -7,6 +7,7 @@ from sqlalchemy import CursorResult, case, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import enrich_outbox_payload_with_correlation, redact_sensitive_text
 from app.modules.audit.models import AuditLogModel
 from app.modules.auth.models import UserModel
 from app.modules.customers.models import CustomerProfileModel
@@ -19,6 +20,7 @@ from app.modules.notifications.models import (
     NotificationModel,
     NotificationStatus,
     OutboxJobModel,
+    WorkerHeartbeatModel,
 )
 from app.modules.notifications.schemas import (
     OutboxHealthMetrics,
@@ -67,6 +69,37 @@ class OutboxWorkerRepository(OutboxRepository, Protocol):
     async def get_customer_email(self, customer_id: UUID) -> tuple[str, bool] | None: ...
 
     async def get_user_email(self, user_id: UUID) -> tuple[str, bool] | None: ...
+
+
+class WorkerHeartbeatRepository(Protocol):
+    """Focused contract for persisted worker heartbeats and queue progress checks."""
+
+    async def upsert_worker_heartbeat(
+        self,
+        *,
+        worker_id: str,
+        worker_type: str,
+        status: str,
+        current_operation: str | None,
+        last_heartbeat_at: datetime,
+        last_started_at: datetime,
+        last_success_at: datetime | None = None,
+        last_progress_at: datetime | None = None,
+        last_operation: str | None = None,
+        last_error: str | None = None,
+        clear_last_error: bool = False,
+        consecutive_failures: int = 0,
+        processed_delta: int = 0,
+        retry_delta: int = 0,
+        failed_delta: int = 0,
+        last_duration_ms: float | None = None,
+    ) -> None: ...
+
+    async def list_worker_heartbeats(
+        self, *, worker_type: str | None = None
+    ) -> list[WorkerHeartbeatModel]: ...
+
+    async def has_due_pending_outbox_jobs(self, *, now: datetime) -> bool: ...
 
 
 class CustomerNotificationRepository(Protocol):
@@ -194,19 +227,26 @@ class SqlAlchemyOutboxRepository:
         self._session = session
 
     async def add_job(self, job: OutboxJobModel) -> OutboxJobModel:
+        if isinstance(job.payload, dict):
+            job.payload = enrich_outbox_payload_with_correlation(job.payload)
         self._session.add(job)
         await self._session.flush()
         return job
 
     async def enqueue_idempotent(self, job: OutboxJobModel) -> bool:
         """Insert an outbox job ignoring duplicate dedupe_key conflicts."""
+        payload = (
+            enrich_outbox_payload_with_correlation(job.payload)
+            if isinstance(job.payload, dict)
+            else job.payload
+        )
         stmt = (
             pg_insert(OutboxJobModel)
             .values(
                 id=job.id,
                 job_type=job.job_type,
                 dedupe_key=job.dedupe_key,
-                payload=job.payload,
+                payload=payload,
                 status=job.status or OutboxJobStatus.PENDING.value,
                 attempts=job.attempts if job.attempts is not None else 0,
                 max_attempts=job.max_attempts if job.max_attempts is not None else 5,
@@ -429,13 +469,141 @@ class SqlAlchemyOutboxRepository:
             ),
         )
         row = (await self._session.execute(stmt)).one()
+        oldest_pending_created_at = await self._session.scalar(
+            select(func.min(OutboxJobModel.created_at)).where(
+                OutboxJobModel.status == OutboxJobStatus.PENDING.value
+            )
+        )
+        last_success_at = await self._session.scalar(
+            select(func.max(WorkerHeartbeatModel.last_success_at))
+        )
+        oldest_pending_age_seconds: float | None = None
+        if isinstance(oldest_pending_created_at, datetime):
+            oldest_pending_age_seconds = round(
+                max(0.0, (now - oldest_pending_created_at).total_seconds()), 2
+            )
+
         return OutboxHealthMetrics(
             pending=int(row[0]),
             processing=int(row[1]),
             sent=int(row[2]),
             dead_letter=int(row[3]),
             stuck_processing=int(row[4]),
+            oldest_pending_created_at=(
+                oldest_pending_created_at
+                if isinstance(oldest_pending_created_at, datetime)
+                else None
+            ),
+            oldest_pending_age_seconds=oldest_pending_age_seconds,
+            last_success_at=last_success_at if isinstance(last_success_at, datetime) else None,
         )
+
+    async def list_recent_dead_letter_jobs(self, *, limit: int = 20) -> list[OutboxJobModel]:
+        stmt = (
+            select(OutboxJobModel)
+            .where(OutboxJobModel.status == OutboxJobStatus.DEAD_LETTER.value)
+            .order_by(
+                OutboxJobModel.dead_lettered_at.desc().nulls_last(),
+                OutboxJobModel.created_at.desc(),
+            )
+            .limit(max(1, min(limit, 100)))
+        )
+        return list((await self._session.scalars(stmt)).all())
+
+    async def upsert_worker_heartbeat(
+        self,
+        *,
+        worker_id: str,
+        worker_type: str,
+        status: str,
+        current_operation: str | None,
+        last_heartbeat_at: datetime,
+        last_started_at: datetime,
+        last_success_at: datetime | None = None,
+        last_progress_at: datetime | None = None,
+        last_operation: str | None = None,
+        last_error: str | None = None,
+        clear_last_error: bool = False,
+        consecutive_failures: int = 0,
+        processed_delta: int = 0,
+        retry_delta: int = 0,
+        failed_delta: int = 0,
+        last_duration_ms: float | None = None,
+    ) -> None:
+        safe_error = redact_sensitive_text(last_error)[:500] if last_error is not None else None
+        insert_stmt = pg_insert(WorkerHeartbeatModel).values(
+            worker_id=worker_id[:100],
+            worker_type=worker_type[:64],
+            status=status,
+            current_operation=current_operation[:128] if current_operation else None,
+            last_heartbeat_at=last_heartbeat_at,
+            last_started_at=last_started_at,
+            last_success_at=last_success_at,
+            last_progress_at=last_progress_at,
+            last_operation=last_operation[:128] if last_operation else None,
+            last_error=safe_error,
+            consecutive_failures=max(0, consecutive_failures),
+            processed_count=max(0, processed_delta),
+            retry_count=max(0, retry_delta),
+            failed_count=max(0, failed_delta),
+            last_duration_ms=last_duration_ms,
+            updated_at=last_heartbeat_at,
+        )
+        excluded = insert_stmt.excluded
+        update_values: dict[str, object] = {
+            "worker_type": excluded.worker_type,
+            "status": excluded.status,
+            "current_operation": excluded.current_operation,
+            "last_heartbeat_at": excluded.last_heartbeat_at,
+            "last_started_at": excluded.last_started_at,
+            "last_success_at": func.coalesce(
+                excluded.last_success_at, WorkerHeartbeatModel.last_success_at
+            ),
+            "last_progress_at": func.coalesce(
+                excluded.last_progress_at, WorkerHeartbeatModel.last_progress_at
+            ),
+            "last_operation": func.coalesce(
+                excluded.last_operation, WorkerHeartbeatModel.last_operation
+            ),
+            "consecutive_failures": excluded.consecutive_failures,
+            "processed_count": WorkerHeartbeatModel.processed_count + max(0, processed_delta),
+            "retry_count": WorkerHeartbeatModel.retry_count + max(0, retry_delta),
+            "failed_count": WorkerHeartbeatModel.failed_count + max(0, failed_delta),
+            "last_duration_ms": func.coalesce(
+                excluded.last_duration_ms, WorkerHeartbeatModel.last_duration_ms
+            ),
+            "updated_at": excluded.updated_at,
+        }
+        if clear_last_error:
+            update_values["last_error"] = None
+        elif safe_error is not None:
+            update_values["last_error"] = safe_error
+
+        stmt = insert_stmt.on_conflict_do_update(
+            index_elements=[WorkerHeartbeatModel.worker_id],
+            set_=update_values,
+        )
+        await self._session.execute(stmt)
+
+    async def list_worker_heartbeats(
+        self, *, worker_type: str | None = None
+    ) -> list[WorkerHeartbeatModel]:
+        stmt = select(WorkerHeartbeatModel)
+        if worker_type is not None:
+            stmt = stmt.where(WorkerHeartbeatModel.worker_type == worker_type)
+        stmt = stmt.order_by(WorkerHeartbeatModel.last_heartbeat_at.desc())
+        return list((await self._session.scalars(stmt)).all())
+
+    async def has_due_pending_outbox_jobs(self, *, now: datetime) -> bool:
+        stmt = (
+            select(OutboxJobModel.id)
+            .where(
+                OutboxJobModel.status == OutboxJobStatus.PENDING.value,
+                OutboxJobModel.next_retry_at <= now,
+            )
+            .limit(1)
+        )
+        return (await self._session.scalars(stmt)).first() is not None
 
     async def get_customer_email(self, customer_id: UUID) -> tuple[str, bool] | None:
         """Resolve (email, is_deliverable) for a CustomerProfileModel id."""

@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0014_media_cleanup_checkpoints"]
+    assert heads == ["0015_worker_heartbeats_and_observability"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -77,3 +77,5 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "ix_products_barcode" in sql_output
     assert "CREATE TABLE catalogue_media_scan_checkpoints" in sql_output
     assert "ix_catalogue_media_assets_created_id" in sql_output
+    assert "CREATE TABLE worker_heartbeats" in sql_output
+    assert "ix_outbox_jobs_pending_created" in sql_output

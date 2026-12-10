@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.error_handlers import register_exception_handlers
+from app.api.health import metrics_router
 from app.api.health import router as health_router
 from app.api.v1.admin_reporting import (
     reports_admin_router as admin_reporting_v1_router,
@@ -27,6 +28,7 @@ from app.api.v1.loyalty import admin_router as loyalty_admin_v1_router
 from app.api.v1.loyalty import router as loyalty_v1_router
 from app.api.v1.notifications import admin_router as notifications_admin_v1_router
 from app.api.v1.notifications import router as notifications_v1_router
+from app.api.v1.ops import admin_router as ops_admin_v1_router
 from app.api.v1.orders import admin_router as orders_admin_v1_router
 from app.api.v1.orders import router as orders_v1_router
 from app.api.v1.payments import admin_router as payments_admin_v1_router
@@ -47,7 +49,8 @@ from app.api.v1.slots import router as slots_v1_router
 from app.api.v1.webhooks import router as webhooks_v1_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
-from app.core.logging import configure_logging, request_id_ctx
+from app.core.logging import configure_logging, correlation_id_ctx, request_id_ctx
+from app.core.metrics import MetricsRegistry
 from app.modules.catalogue.storage_factory import (
     build_media_storage_provider,
     validate_storage_capabilities,
@@ -64,10 +67,25 @@ def resolve_request_id(header_value: str | None) -> str:
     return str(uuid4())
 
 
+def resolve_correlation_id(
+    correlation_header: str | None,
+    request_header: str | None = None,
+) -> str:
+    """Accept valid X-Correlation-ID or X-Request-ID (<=128 safe ASCII) or generate UUID."""
+    for candidate in (correlation_header, request_header):
+        if candidate is not None and _SAFE_REQUEST_ID_PATTERN.fullmatch(candidate):
+            return candidate
+    return str(uuid4())
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create the FastAPI modular monolith application."""
     resolved_settings = settings or get_settings()
-    configure_logging(resolved_settings.log_level)
+    configure_logging(
+        resolved_settings.log_level,
+        service_name=resolved_settings.app_name,
+        environment=resolved_settings.app_env,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -94,6 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = resolved_settings
     app.state.media_storage = build_media_storage_provider(resolved_settings)
+    app.state.metrics = MetricsRegistry()
 
     cors_origins = resolved_settings.parse_cors_allowed_origins()
     if cors_origins:
@@ -102,7 +121,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_origins=cors_origins,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "Idempotency-Key",
+                "X-Request-ID",
+                "X-Correlation-ID",
+            ],
+            expose_headers=["X-Request-ID", "X-Correlation-ID"],
         )
 
     trusted_hosts = resolved_settings.parse_trusted_hosts()
@@ -114,32 +140,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        req_id = resolve_request_id(request.headers.get("X-Request-ID"))
+        req_id = resolve_correlation_id(
+            request.headers.get("X-Correlation-ID"),
+            request.headers.get("X-Request-ID"),
+        )
         request.state.request_id = req_id
-        ctx_token = request_id_ctx.set(req_id)
+        request.state.correlation_id = req_id
+        req_token = request_id_ctx.set(req_id)
+        corr_token = correlation_id_ctx.set(req_id)
         started_mono = time.monotonic()
         status_code = 500
         try:
             response = await call_next(request)
             status_code = response.status_code
         finally:
-            duration_ms = round((time.monotonic() - started_mono) * 1000.0, 2)
+            duration_seconds = max(0.0, time.monotonic() - started_mono)
+            duration_ms = round(duration_seconds * 1000.0, 2)
+            route = request.scope.get("route")
+            matched_template = getattr(route, "path", None)
+            metric_route = matched_template if isinstance(matched_template, str) else "unmatched"
+            route_path = matched_template or request.url.path
+            outcome = (
+                "error" if status_code >= 500 else ("rejected" if status_code >= 400 else "success")
+            )
+            error_category = getattr(request.state, "error_category", None)
+            app.state.metrics.record_http_request(
+                method=request.method,
+                route=metric_route,
+                status_code=status_code,
+                duration_seconds=duration_seconds,
+                error_category=error_category,
+            )
             log_extra = {
                 "method": request.method,
                 "path": request.url.path,
+                "operation": f"{request.method} {route_path}",
                 "status_code": status_code,
                 "duration_ms": duration_ms,
+                "outcome": outcome,
             }
             if request.url.path == "/health/live":
                 _ACCESS_LOGGER.debug("http.request.completed", extra=log_extra)
             else:
                 _ACCESS_LOGGER.info("http.request.completed", extra=log_extra)
-            request_id_ctx.reset(ctx_token)
+            correlation_id_ctx.reset(corr_token)
+            request_id_ctx.reset(req_token)
         response.headers["X-Request-ID"] = req_id
+        response.headers["X-Correlation-ID"] = req_id
         return response
 
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(metrics_router)
     app.include_router(auth_v1_router)
     app.include_router(customers_v1_router)
     app.include_router(catalogue_v1_router)
@@ -167,6 +219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(loyalty_admin_v1_router)
     app.include_router(notifications_v1_router)
     app.include_router(notifications_admin_v1_router)
+    app.include_router(ops_admin_v1_router)
     app.include_router(webhooks_v1_router)
     return app
 

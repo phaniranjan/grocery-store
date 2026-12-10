@@ -262,6 +262,7 @@ def test_production_validate_integrations_requires_stripe_ses_alert_email_and_fc
         "media_s3_region": "eu-west-1",
         "media_s3_access_key_id": "AKIA_MEDIA",
         "media_s3_secret_access_key": "media-secret-value-at-least-16",
+        "metrics_auth_token": "prod-only-metrics-auth-token-at-least-32bytes",
     }
     incomplete = Settings(**base_kwargs)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="STRIPE_SECRET_KEY"):

@@ -85,3 +85,21 @@ All media cleanup runs inside the existing `OutboxWorker` maintenance schedule (
 ### Staging / Production Pre-Cutover Checklist (Still Required Operational Verification)
 - Confirm bucket exists in target AWS region (`eu-west-1`), has public access blocked, default encryption enabled, and IAM policy grants only scoped `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:ListBucket` on the configured prefix.
 - Verify `GET /health/ready`, admin image upload + `/api/media/{key}` retrieval, delete compensation, and worker `--once` maintenance execution against the real staging bucket before enabling production traffic.
+
+---
+
+## 5. Reliability, Correlation & Observability (`3G.12.2`)
+
+### Correlation IDs & Scrubbed Structured Logs
+- **Cross-Stack Tracing**: Both Next.js BFF (`web/src/lib/observability.ts`) and FastAPI (`backend/app/main.py`, `backend/app/api/error_handlers.py`) accept a valid incoming `X-Correlation-ID` / `X-Request-ID` (`^[A-Za-z0-9._:-]{1,128}$`) or generate a UUIDv4, returning both headers on every response and propagating `correlation_id` through outbox payloads into `OutboxWorker` / `OutboxProcessorService`.
+- **Log Schema & Secret Redaction**: Logs include `timestamp`, `severity`, `service`, `component`, `environment`, `correlation_id`, `request_id`, plus `operation`, `duration_ms`, `outcome`, `error_code`, and `error_type`. DSN passwords, Bearer/Basic tokens, cookies, secrets, and emails are scrubbed automatically.
+
+### Worker Heartbeats, Stuck Detection & Shutdown Drain
+- **Throttled PostgreSQL Persistence**: `OutboxWorker` persists heartbeats in `worker_heartbeats` (`0015_worker_heartbeats_and_observability`) throttled to `WORKER_HEARTBEAT_INTERVAL_SECONDS` (default `15s`) during idle polling and immediately on lifecycle transitions (`STARTING`, `RUNNING`, `DRAINING`, `STOPPED`, `ERROR`), processed work, or errors.
+- **Duplicate-Loop Guard & Graceful Drain**: Only one `run_forever()` loop may run per process; `SIGINT`/`SIGTERM` transitions the worker to `DRAINING`, finishes in-flight batch work within `WORKER_SHUTDOWN_GRACE_SECONDS` (default `25.0s`), disposes dispatcher HTTP clients + DB engine, and writes a final `STOPPED` snapshot.
+- **Stuck-Worker Detection**: `/health/workers` and `/api/v1/admin/ops/workers` evaluate `HEARTBEAT_EXPIRED` (`> WORKER_STALE_THRESHOLD_SECONDS`), `PROGRESS_STALLED` (due pending jobs exist while `last_progress_at` exceeds threshold), and `REPEATED_FAILURES` (`>= WORKER_REPEATED_FAILURE_THRESHOLD`) **without** auto-killing worker processes from inside application code.
+
+### Prometheus Metrics & Token Protection (`/metrics`)
+- **Zero-Dependency Exposition (`backend/app/core/metrics.py`)**: Exposes HTTP request counters (`http_requests_total`), latency histograms (`http_request_duration_seconds_*`), and bounded error category counters (`http_errors_total`) using matched FastAPI route templates only (`"unmatched"` fallback) to prevent high-cardinality label explosion.
+- **Multi-Process Worker Visibility**: At scrape time, `GET /metrics` runs a short-timeout (`<= 1.5s`) read query against PostgreSQL (`worker_heartbeats` + `outbox_jobs`) so worker heartbeat age, staleness, processed items, retries, failures, consecutive failures, queue depth, and `outbox_oldest_pending_age_seconds` are accurate across separate worker containers/processes.
+- **Staging & Production Token Requirement**: `METRICS_AUTH_TOKEN` (`>= 32` characters) is validated at startup in `staging` and `production` when `METRICS_ENABLED=true`, checked via constant-time `hmac.compare_digest` (`Authorization: Bearer <token>` or `X-Metrics-Token`), and never logged.

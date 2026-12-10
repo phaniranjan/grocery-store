@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, NotFoundError
+from app.core.logging import bind_correlation_context, is_safe_correlation_id
 from app.core.uow import UnitOfWork
 from app.modules.audit.models import AuditLogModel, normalize_ip_for_inet
 from app.modules.notifications.dispatchers import (
@@ -685,34 +686,44 @@ class OutboxProcessorService:
                     extra={"worker_id": worker_id, "job_id": str(job.id)},
                 )
                 break
-            try:
-                await asyncio.wait_for(
-                    self._execute_job(job),
-                    timeout=execution_timeout_seconds,
-                )
-            except TimeoutError:
-                err_msg = f"Outbox job execution timed out after {execution_timeout_seconds}s."
-                await self._sync_notification_failure_on_timeout(job, error_message=err_msg)
-                outcome = await self._record_failure(
-                    job,
-                    worker_id=worker_id,
-                    error_message=err_msg,
-                )
-            except OutboxDispatchError as exc:
-                outcome = await self._record_failure(
-                    job,
-                    worker_id=worker_id,
-                    error_message=_sanitize_error_message(str(exc)),
-                )
-            except Exception as exc:  # pragma: no cover - defensive fallback
-                logger.exception("outbox.job.unexpected_error", extra={"job_id": str(job.id)})
-                outcome = await self._record_failure(
-                    job,
-                    worker_id=worker_id,
-                    error_message=_sanitize_error_message(f"Unexpected error: {exc}"),
-                )
-            else:
-                outcome = await self._record_success(job.id, worker_id=worker_id)
+            raw_corr = job.payload.get("correlation_id") if isinstance(job.payload, dict) else None
+            job_corr = (
+                raw_corr
+                if isinstance(raw_corr, str) and is_safe_correlation_id(raw_corr)
+                else f"outbox-job:{job.id}"
+            )
+            with bind_correlation_context(job_corr, operation=f"outbox.{job.job_type.lower()}"):
+                try:
+                    await asyncio.wait_for(
+                        self._execute_job(job),
+                        timeout=execution_timeout_seconds,
+                    )
+                except TimeoutError:
+                    err_msg = f"Outbox job execution timed out after {execution_timeout_seconds}s."
+                    await self._sync_notification_failure_on_timeout(job, error_message=err_msg)
+                    outcome = await self._record_failure(
+                        job,
+                        worker_id=worker_id,
+                        error_message=err_msg,
+                    )
+                except OutboxDispatchError as exc:
+                    outcome = await self._record_failure(
+                        job,
+                        worker_id=worker_id,
+                        error_message=_sanitize_error_message(str(exc)),
+                    )
+                except Exception as exc:  # pragma: no cover - defensive fallback
+                    logger.exception(
+                        "outbox.job.unexpected_error",
+                        extra={"job_id": str(job.id), "error_type": type(exc).__name__},
+                    )
+                    outcome = await self._record_failure(
+                        job,
+                        worker_id=worker_id,
+                        error_message=_sanitize_error_message(f"Unexpected error: {exc}"),
+                    )
+                else:
+                    outcome = await self._record_success(job.id, worker_id=worker_id)
 
             if outcome == "SENT":
                 sent += 1

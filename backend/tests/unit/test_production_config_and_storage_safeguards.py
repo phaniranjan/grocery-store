@@ -32,6 +32,7 @@ _VALID_PROD_KWARGS: dict[str, object] = {
     "media_s3_region": "eu-west-1",
     "media_s3_access_key_id": "AKIA_MEDIA",
     "media_s3_secret_access_key": "media-secret-value-at-least-16",
+    "metrics_auth_token": "prod-only-metrics-auth-token-at-least-32bytes",
 }
 
 
@@ -139,6 +140,7 @@ def test_s3_storage_configuration_validation_rejects_missing_or_invalid_values()
         media_s3_access_key_id="AKIA_STAGE",
         media_s3_secret_access_key="stage-secret-value",
         media_s3_endpoint_url="https://s3.staging.example.com",
+        metrics_auth_token="staging-metrics-auth-token-at-least-32",
     )
     staging_https.validate_production_integrations()
 
