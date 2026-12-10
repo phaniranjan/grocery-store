@@ -699,6 +699,18 @@ CREATE TABLE return_items (
 --   - `notifications` (persisted intent before provider call, `uq_notifications_idempotency_key`,
 --     category/channel/status/attempts CHECK constraints, `outbox_job_id` link, `last_error`)
 --   - `notification_delivery_attempts` (immutable per-attempt dispatch log linked to `notifications`)
+--
+-- Increment 3G.11 (Migration `0013_catalogue_enrichment` revising `0012_customer_engagement`):
+-- Extends `products` (`ingredients_text`, `nutrition_info` JSONB, partial index `ix_products_barcode`),
+-- adds external image provenance to `catalogue_media_assets` (`source_provider`, `source_external_id`,
+-- `source_license`, `source_attribution`, `source_url`), and adds enrichment staging tables:
+--   - `catalogue_enrichments` (`uq_catalogue_enrichments_pending_product`,
+--     `uq_catalogue_enrichments_pending_barcode`, `uq_catalogue_enrichments_idempotency_key`,
+--     `ix_catalogue_enrichments_raw_expires`, market vs origin metadata, sanitized `raw_snapshot`
+--     with `raw_snapshot_expires_at` & `raw_snapshot_purged_at`, atomic `RETRYING` lease via
+--     `retry_claimed_at`)
+--   - `catalogue_enrichment_fields` (`uq_catalogue_enrichment_fields_name`, per-field
+--     `existing_value` / `proposed_value` JSONB, `validation_status`, `review_status`)
 ```
 
 ---

@@ -65,6 +65,8 @@ EXPECTED_TABLES = {
     "marketing_consent_history",
     "notifications",
     "notification_delivery_attempts",
+    "catalogue_enrichments",
+    "catalogue_enrichment_fields",
 }
 
 
@@ -116,7 +118,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0012_customer_engagement"
+            assert revision == "0013_catalogue_enrichment"
 
             engagement_triggers = set(
                 (
@@ -165,6 +167,9 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                 "ix_audit_logs_entity",
                 "ix_rate_limit_events_bucket_created",
                 "ix_rate_limit_events_created_at",
+                "ix_products_barcode",
+                "uq_catalogue_enrichments_pending_product",
+                "ix_catalogue_enrichment_fields_enrichment_status",
             }.issubset(indexes)
 
             constraints = set(
@@ -368,12 +373,12 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     {"id": uuid4(), "order_id": order_id},
                 )
 
-        # Verify stepping back one revision returns cleanly to 0010_refund_requests_and_returns
+        # Verify stepping back one revision returns cleanly to 0012_customer_engagement
         _run_alembic("downgrade", "-1")
 
         async with engine.connect() as conn:
             revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_step_down == "0011_loyalty_and_rewards"
+            assert revision_step_down == "0012_customer_engagement"
             tables_after_step_down = set(
                 (
                     await conn.scalars(
@@ -381,12 +386,9 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     )
                 ).all()
             )
-            assert {
-                "customer_notification_preferences",
-                "marketing_consent_history",
-                "notifications",
-                "notification_delivery_attempts",
-            }.isdisjoint(tables_after_step_down)
+            assert {"catalogue_enrichments", "catalogue_enrichment_fields"}.isdisjoint(
+                tables_after_step_down
+            )
 
         # Verify clean downgrade removes all schema objects, indexes, trigger, and function
         _run_alembic("downgrade", "base")
@@ -473,7 +475,15 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0012_customer_engagement"
+            assert revision_reup == "0013_catalogue_enrichment"
+
+        # Verify single-step downgrade from 0013 returns cleanly to 0012_customer_engagement
+        _run_alembic("downgrade", "-1")
+        async with engine.connect() as conn:
+            revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
+            assert revision_step_down == "0012_customer_engagement"
+
+        _run_alembic("upgrade", "head")
     finally:
         await engine.dispose()
 

@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -17,7 +18,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -80,6 +81,11 @@ class ProductModel(Base):
         ),
         CheckConstraint("deposit_amount_eur >= 0", name="deposit_amount_eur"),
         Index("ix_products_category_active", "category_id", "is_active"),
+        Index(
+            "ix_products_barcode",
+            "barcode",
+            postgresql_where=text("barcode IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -149,6 +155,10 @@ class ProductModel(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    ingredients_text: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    nutrition_info: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
 
 
 class CatalogueMediaAssetModel(Base):
@@ -188,3 +198,14 @@ class CatalogueMediaAssetModel(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    source_provider: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    source_external_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    source_license: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    source_attribution: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+
+
+from app.modules.catalogue.enrichment.orm_models import (  # noqa: E402, F401
+    CatalogueEnrichmentFieldModel,
+    CatalogueEnrichmentModel,
+)

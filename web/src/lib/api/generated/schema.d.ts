@@ -4,6 +4,92 @@
  */
 
 export interface paths {
+    "/api/v1/admin/catalogue/enrichments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List paginated catalogue enrichment records */
+        get: operations["list_catalogue_enrichments_api_v1_admin_catalogue_enrichments_get"];
+        put?: never;
+        /** Fetch external product metadata and stage field-level enrichment proposals */
+        post: operations["trigger_catalogue_enrichment_api_v1_admin_catalogue_enrichments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/catalogue/enrichments/{enrichment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Retrieve a staged enrichment record with field-level comparison details */
+        get: operations["get_catalogue_enrichment_detail_api_v1_admin_catalogue_enrichments__enrichment_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/catalogue/enrichments/{enrichment_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject all remaining pending fields on a staged enrichment record */
+        post: operations["reject_pending_catalogue_enrichment_api_v1_admin_catalogue_enrichments__enrichment_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/catalogue/enrichments/{enrichment_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry a failed external catalogue enrichment lookup */
+        post: operations["retry_catalogue_enrichment_api_v1_admin_catalogue_enrichments__enrichment_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/catalogue/enrichments/{enrichment_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve or reject individual staged enrichment fields transactionally */
+        post: operations["review_catalogue_enrichment_api_v1_admin_catalogue_enrichments__enrichment_id__review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/categories": {
         parameters: {
             query?: never;
@@ -2826,6 +2912,199 @@ export interface components {
             vat_rate: string;
         };
         /**
+         * CatalogueEnrichmentDetailResponse
+         * @description Detailed enrichment view with field-level comparison records (no raw snapshot).
+         */
+        CatalogueEnrichmentDetailResponse: {
+            /** Approved Field Count */
+            approved_field_count: number;
+            /** Barcode */
+            barcode: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Database Attribution */
+            database_attribution: string;
+            /** Database License */
+            database_license: string;
+            /**
+             * Fetched At
+             * Format: date-time
+             */
+            fetched_at: string;
+            /** Fields */
+            fields: components["schemas"]["CatalogueEnrichmentFieldResponse"][];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Last Error Code */
+            last_error_code: string | null;
+            /** Last Error Message */
+            last_error_message: string | null;
+            /** Manufacturing Places Raw */
+            manufacturing_places_raw: string | null;
+            market_relevance: components["schemas"]["MarketRelevance"];
+            /** Pending Field Count */
+            pending_field_count: number;
+            product: components["schemas"]["CatalogueEnrichmentProductSummary"] | null;
+            /** Product Id */
+            product_id: string | null;
+            /** Product Origin Tags */
+            product_origin_tags: string[];
+            /** Provider */
+            provider: string;
+            /** Provider Product Id */
+            provider_product_id: string;
+            /** Rejected Field Count */
+            rejected_field_count: number;
+            /** Retry Count */
+            retry_count: number;
+            /** Reviewed At */
+            reviewed_at: string | null;
+            /** Reviewed By User Id */
+            reviewed_by_user_id: string | null;
+            /** Sales Markets Tags */
+            sales_markets_tags: string[];
+            /** Source Countries Raw */
+            source_countries_raw: string | null;
+            status: components["schemas"]["EnrichmentStatus"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * CatalogueEnrichmentFieldResponse
+         * @description Field-level difference and review state exposed to store managers.
+         */
+        CatalogueEnrichmentFieldResponse: {
+            /** Applied At */
+            applied_at: string | null;
+            /** Existing Value */
+            existing_value: unknown;
+            /** Field Metadata */
+            field_metadata: {
+                [key: string]: unknown;
+            } | null;
+            field_name: components["schemas"]["EnrichableFieldName"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Proposed Value */
+            proposed_value: unknown;
+            review_status: components["schemas"]["EnrichmentFieldReviewStatus"];
+            /** Reviewed At */
+            reviewed_at: string | null;
+            /** Reviewed By User Id */
+            reviewed_by_user_id: string | null;
+            /** Validation Errors */
+            validation_errors: string[];
+            validation_status: components["schemas"]["EnrichmentFieldValidationStatus"];
+        };
+        /**
+         * CatalogueEnrichmentListResponse
+         * @description Paginated enrichment review queue.
+         */
+        CatalogueEnrichmentListResponse: {
+            /** Items */
+            items: components["schemas"]["CatalogueEnrichmentSummaryResponse"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * CatalogueEnrichmentProductSummary
+         * @description Minimal summary of the linked internal product.
+         */
+        CatalogueEnrichmentProductSummary: {
+            /** Barcode */
+            barcode: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Sku */
+            sku: string;
+        };
+        /**
+         * CatalogueEnrichmentSummaryResponse
+         * @description Staged enrichment summary for admin review queue listings.
+         */
+        CatalogueEnrichmentSummaryResponse: {
+            /** Approved Field Count */
+            approved_field_count: number;
+            /** Barcode */
+            barcode: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Database Attribution */
+            database_attribution: string;
+            /** Database License */
+            database_license: string;
+            /**
+             * Fetched At
+             * Format: date-time
+             */
+            fetched_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Last Error Code */
+            last_error_code: string | null;
+            /** Last Error Message */
+            last_error_message: string | null;
+            /** Manufacturing Places Raw */
+            manufacturing_places_raw: string | null;
+            market_relevance: components["schemas"]["MarketRelevance"];
+            /** Pending Field Count */
+            pending_field_count: number;
+            product: components["schemas"]["CatalogueEnrichmentProductSummary"] | null;
+            /** Product Id */
+            product_id: string | null;
+            /** Product Origin Tags */
+            product_origin_tags: string[];
+            /** Provider */
+            provider: string;
+            /** Provider Product Id */
+            provider_product_id: string;
+            /** Rejected Field Count */
+            rejected_field_count: number;
+            /** Retry Count */
+            retry_count: number;
+            /** Reviewed At */
+            reviewed_at: string | null;
+            /** Reviewed By User Id */
+            reviewed_by_user_id: string | null;
+            /** Sales Markets Tags */
+            sales_markets_tags: string[];
+            /** Source Countries Raw */
+            source_countries_raw: string | null;
+            status: components["schemas"]["EnrichmentStatus"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
          * CategoryCreateRequest
          * @description Payload for creating a root department or child category.
          */
@@ -3782,6 +4061,42 @@ export interface components {
             supplier_id: string;
         };
         /**
+         * EnrichableFieldName
+         * @description Strict allowlist of internal product fields eligible for enrichment staging.
+         * @enum {string}
+         */
+        EnrichableFieldName: "name" | "brand" | "description" | "ingredients_text" | "allergens" | "dietary_tags" | "nutrition_info" | "image";
+        /**
+         * EnrichmentFieldReviewDecision
+         * @description Single field decision inside a manager review request.
+         */
+        EnrichmentFieldReviewDecision: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "APPROVE" | "REJECT";
+            field_name: components["schemas"]["EnrichableFieldName"];
+        };
+        /**
+         * EnrichmentFieldReviewStatus
+         * @description Administrator review state for an individual staged enrichment field.
+         * @enum {string}
+         */
+        EnrichmentFieldReviewStatus: "PENDING" | "APPROVED" | "REJECTED" | "INVALID";
+        /**
+         * EnrichmentFieldValidationStatus
+         * @description Validation outcome for an externally sourced field value.
+         * @enum {string}
+         */
+        EnrichmentFieldValidationStatus: "VALID" | "INVALID" | "MISSING" | "UNAVAILABLE";
+        /**
+         * EnrichmentStatus
+         * @description Lifecycle status of a staged external enrichment record.
+         * @enum {string}
+         */
+        EnrichmentStatus: "PENDING" | "PARTIALLY_APPROVED" | "APPROVED" | "REJECTED" | "SUPERSEDED" | "FAILED" | "RETRYING";
+        /**
          * FulfilmentQuoteResponse
          * @description Eircode geographic serviceability check and delivery/collection fee quote.
          *
@@ -4341,6 +4656,12 @@ export interface components {
          * @enum {string}
          */
         LoyaltyTransactionType: "EARN" | "REDEEM" | "REDEEM_RESTORE" | "EARN_REVERSAL" | "ADMIN_ADJUSTMENT";
+        /**
+         * MarketRelevance
+         * @description Explicit retail market relevance derived strictly from declared sales countries.
+         * @enum {string}
+         */
+        MarketRelevance: "IRISH_MARKET" | "UK_AND_COMMON_MARKET" | "NON_IRISH_KNOWN" | "UNKNOWN";
         /**
          * MarketingConsentActionRequest
          * @description Explicit opt-in or withdrawal request for customer marketing emails.
@@ -5028,6 +5349,8 @@ export interface components {
             image_url: string | null;
             /** In Stock */
             in_stock: boolean;
+            /** Ingredients Text */
+            ingredients_text?: string | null;
             /** Is Active */
             is_active: boolean;
             /** Is Age Restricted */
@@ -5036,6 +5359,10 @@ export interface components {
             low_stock: boolean;
             /** Name */
             name: string;
+            /** Nutrition Info */
+            nutrition_info?: {
+                [key: string]: unknown;
+            } | null;
             pricing_unit: components["schemas"]["PricingUnit"];
             /** Sku */
             sku: string;
@@ -6081,6 +6408,14 @@ export interface components {
          */
         ReturnStatus: "REQUESTED" | "AUTHORIZED" | "RECEIVED" | "INSPECTED" | "REJECTED" | "CANCELLED";
         /**
+         * ReviewEnrichmentRequest
+         * @description Batch of explicit per-field review decisions.
+         */
+        ReviewEnrichmentRequest: {
+            /** Decisions */
+            decisions: components["schemas"]["EnrichmentFieldReviewDecision"][];
+        };
+        /**
          * SlotCreateRequest
          * @description Admin request payload to create an ad-hoc delivery or collection slot.
          */
@@ -6606,6 +6941,26 @@ export interface components {
             rate?: number | string | null;
         };
         /**
+         * TriggerEnrichmentRequest
+         * @description Admin request to look up and stage external product enrichment without auto-publishing.
+         */
+        TriggerEnrichmentRequest: {
+            /** Barcode */
+            barcode?: string | null;
+            /** Product Id */
+            product_id?: string | null;
+            /**
+             * Provider
+             * @default openfoodfacts
+             */
+            provider: string;
+            /**
+             * Refresh
+             * @default false
+             */
+            refresh: boolean;
+        };
+        /**
          * UpdateCustomerAddressRequest
          * @description Partial update payload for an existing customer delivery address.
          */
@@ -6760,6 +7115,206 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_catalogue_enrichments_api_v1_admin_catalogue_enrichments_get: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["EnrichmentStatus"] | null;
+                provider?: string | null;
+                market_relevance?: components["schemas"]["MarketRelevance"] | null;
+                product_id?: string | null;
+                search?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogueEnrichmentListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_catalogue_enrichment_api_v1_admin_catalogue_enrichments_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerEnrichmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogueEnrichmentDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_catalogue_enrichment_detail_api_v1_admin_catalogue_enrichments__enrichment_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                enrichment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogueEnrichmentDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_pending_catalogue_enrichment_api_v1_admin_catalogue_enrichments__enrichment_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                enrichment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogueEnrichmentDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_catalogue_enrichment_api_v1_admin_catalogue_enrichments__enrichment_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                enrichment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogueEnrichmentDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_catalogue_enrichment_api_v1_admin_catalogue_enrichments__enrichment_id__review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                enrichment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewEnrichmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogueEnrichmentDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_admin_categories_api_v1_admin_categories_get: {
         parameters: {
             query?: never;

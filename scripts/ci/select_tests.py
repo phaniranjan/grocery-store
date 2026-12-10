@@ -115,12 +115,14 @@ FULFILMENT_SLOTS_L3 = (
 
 CATALOGUE_MEDIA_L2 = (
     "tests/integration/test_catalogue_postgres.py",
+    "tests/integration/test_catalogue_enrichment_postgres.py",
     "tests/integration/test_pricing_vat_postgres.py",
     "tests/integration/test_inventory_postgres.py",
 )
 CATALOGUE_MEDIA_L3 = (
     "specs/smoke.spec.ts",
     "specs/admin-catalogue-vat-media.spec.ts",
+    "specs/admin-catalogue-enrichment.spec.ts",
     "specs/customer-journey-gaps.spec.ts",
 )
 

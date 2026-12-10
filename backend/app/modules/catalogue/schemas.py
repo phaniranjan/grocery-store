@@ -2,6 +2,7 @@ import re
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -314,6 +315,8 @@ class ProductResponse(BaseModel):
     deposit_amount_eur: Decimal
     allergens: list[str]
     dietary_tags: list[str]
+    ingredients_text: str | None = None
+    nutrition_info: dict[str, Any] | None = None
     image_url: str | None
     is_age_restricted: bool
     is_active: bool

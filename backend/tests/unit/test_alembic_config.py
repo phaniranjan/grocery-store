@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0012_customer_engagement"]
+    assert heads == ["0013_catalogue_enrichment"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -72,3 +72,6 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "CREATE TABLE notification_delivery_attempts" in sql_output
     assert "CREATE TRIGGER trg_marketing_consent_history_immutable" in sql_output
     assert "CREATE TRIGGER trg_audit_logs_immutable" in sql_output
+    assert "CREATE TABLE catalogue_enrichments" in sql_output
+    assert "CREATE TABLE catalogue_enrichment_fields" in sql_output
+    assert "ix_products_barcode" in sql_output

@@ -3,6 +3,7 @@ import { resolveBackendPython, resolveDatabaseUrl } from "./fixtures/env";
 
 const baseURL = process.env.E2E_BASE_URL?.trim() || "http://localhost:3000";
 const apiBaseURL = process.env.E2E_API_BASE_URL?.trim() || "http://127.0.0.1:8000";
+const offApiBaseURL = process.env.E2E_OFF_API_BASE_URL?.trim() || "http://127.0.0.1:8003";
 const stripeWebURL = process.env.E2E_STRIPE_BASE_URL?.trim() || "http://localhost:3001";
 const stripeApiBaseURL = process.env.E2E_STRIPE_API_BASE_URL?.trim() || "http://127.0.0.1:8002";
 const stripeBackendURL =
@@ -67,6 +68,20 @@ export default defineConfig({
       },
     },
     {
+      command: `"${backendPython}" mocks/fake_openfoodfacts_server.py`,
+      cwd: ".",
+      url: `${offApiBaseURL}/health`,
+      timeout: 30_000,
+      reuseExistingServer: !process.env.CI,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        FAKE_OFF_HOST: "127.0.0.1",
+        FAKE_OFF_PORT: "8003",
+      },
+    },
+    {
       command: `"${backendPython}" -m uvicorn app.main:app --host 127.0.0.1 --port 8000`,
       cwd: "../backend",
       url: `${apiBaseURL}/health/ready`,
@@ -87,6 +102,9 @@ export default defineConfig({
         REGISTER_RATE_LIMIT_REQUESTS: "1000",
         PASSWORD_RESET_RATE_LIMIT_REQUESTS: "1000",
         PASSWORD_RESET_CONFIRM_RATE_LIMIT_REQUESTS: "1000",
+        OPENFOODFACTS_BASE_URL: offApiBaseURL,
+        OPENFOODFACTS_RATE_LIMIT_REQUESTS: "1000",
+        OPENFOODFACTS_MAX_RETRIES: "1",
       },
     },
     {
@@ -129,6 +147,9 @@ export default defineConfig({
         REGISTER_RATE_LIMIT_REQUESTS: "1000",
         PASSWORD_RESET_RATE_LIMIT_REQUESTS: "1000",
         PASSWORD_RESET_CONFIRM_RATE_LIMIT_REQUESTS: "1000",
+        OPENFOODFACTS_BASE_URL: offApiBaseURL,
+        OPENFOODFACTS_RATE_LIMIT_REQUESTS: "1000",
+        OPENFOODFACTS_MAX_RETRIES: "1",
       },
     },
     {
