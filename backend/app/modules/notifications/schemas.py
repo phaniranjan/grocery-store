@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -37,6 +38,16 @@ class OutboxJobStatus(StrEnum):
     PROCESSING = "PROCESSING"
     SENT = "SENT"
     DEAD_LETTER = "DEAD_LETTER"
+
+
+class WorkerLifecycleState(StrEnum):
+    """Background worker runtime lifecycle states."""
+
+    STARTING = "STARTING"
+    RUNNING = "RUNNING"
+    DRAINING = "DRAINING"
+    STOPPED = "STOPPED"
+    ERROR = "ERROR"
 
 
 class RegisterDeviceTokenRequest(BaseModel):
@@ -257,10 +268,76 @@ class OutboxReapResult:
 
 @dataclass(frozen=True, slots=True)
 class OutboxHealthMetrics:
-    """Point-in-time outbox queue depth and stuck-lease metrics."""
+    """Point-in-time outbox queue depth, oldest pending age, and stuck-lease metrics."""
 
     pending: int
     processing: int
     sent: int
     dead_letter: int
     stuck_processing: int
+    oldest_pending_created_at: datetime | None = None
+    oldest_pending_age_seconds: float | None = None
+    last_success_at: datetime | None = None
+
+
+class AdminWorkerHealthItemResponse(BaseModel):
+    """Manager-facing operational heartbeat and staleness state for one worker instance."""
+
+    worker_id: str
+    worker_type: str
+    status: str
+    last_heartbeat_at: datetime
+    heartbeat_age_seconds: float
+    last_started_at: datetime
+    last_success_at: datetime | None = None
+    last_progress_at: datetime | None = None
+    last_operation: str | None = None
+    current_operation: str | None = None
+    last_error: str | None = None
+    consecutive_failures: int
+    processed_count: int
+    retry_count: int
+    failed_count: int
+    last_duration_ms: float | None = None
+    is_stale: bool
+    stale_reasons: list[str] = Field(default_factory=list)
+
+
+class AdminWorkerHealthListResponse(BaseModel):
+    """Aggregated operational health view across background worker replicas."""
+
+    status: Literal["healthy", "degraded", "unhealthy"]
+    stale_threshold_seconds: int
+    repeated_failure_threshold: int
+    active_worker_count: int
+    stale_worker_count: int
+    workers: list[AdminWorkerHealthItemResponse]
+
+
+class AdminDeadLetterJobSummary(BaseModel):
+    """Safe metadata summary of a dead-lettered outbox job without raw PII payloads."""
+
+    id: UUID
+    job_type: str
+    attempts: int
+    max_attempts: int
+    dead_lettered_at: datetime | None = None
+    last_error: str | None = None
+    created_at: datetime
+
+
+class AdminOutboxObservabilityResponse(BaseModel):
+    """Manager-facing outbox queue health, aging, and worker failure metrics."""
+
+    pending: int
+    processing: int
+    sent: int
+    dead_letter: int
+    stuck_processing: int
+    oldest_pending_created_at: datetime | None = None
+    oldest_pending_age_seconds: float | None = None
+    last_success_at: datetime | None = None
+    total_worker_retries: int
+    total_worker_failures: int
+    max_worker_consecutive_failures: int
+    recent_dead_letter_jobs: list[AdminDeadLetterJobSummary] = Field(default_factory=list)

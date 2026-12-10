@@ -383,3 +383,490 @@ async def test_postgres_repeated_lease_expiry_cycles_exhaust_budget_to_dead_lett
             assert claimed_after_dlq == []
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_worker_heartbeat_correlation_ops_and_metrics_end_to_end(
+    outbox_migrated_db: Settings,
+) -> None:
+    """Verify PostgreSQL worker heartbeats, correlation propagation, ops endpoints, and /metrics."""
+    from app.core.database import create_db_engine, create_session_factory
+    from app.core.logging import bind_correlation_context
+    from app.core.security import UserRole
+    from app.main import create_app
+    from app.modules.auth.dependencies import get_current_user
+    from app.modules.auth.schemas import AuthenticatedUserResponse
+    from app.worker import OutboxWorker
+    from httpx import ASGITransport, AsyncClient
+
+    metrics_secret = "pg-metrics-secret-token-at-least-32-chars!"
+    pg_settings = Settings(
+        app_name="grocery-commerce-test",
+        app_env="local",
+        outbox_poll_interval_seconds=0.05,
+        worker_heartbeat_interval_seconds=15,
+        worker_stale_threshold_seconds=60,
+        worker_repeated_failure_threshold=5,
+        metrics_enabled=True,
+        metrics_auth_token=metrics_secret,
+    )
+    engine = create_db_engine(outbox_migrated_db)
+    session_factory = create_session_factory(engine)
+    uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
+    now = datetime.now(UTC)
+
+    try:
+        async with engine.begin() as conn:
+            ids = await _seed_postgres_world(conn, now)
+
+        # Enqueue one due outbox job with active correlation context
+        corr_job_id = uuid4()
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            with bind_correlation_context("corr-pg-trace-999"):
+                inserted = await repo.enqueue_idempotent(
+                    OutboxJobModel(
+                        id=corr_job_id,
+                        job_type=OutboxJobType.SEND_EMAIL.value,
+                        dedupe_key=f"pg-corr-{corr_job_id}",
+                        payload={
+                            "event": "ORDER_CONFIRMED",
+                            "order_id": str(uuid4()),
+                            "order_number": "ORD-CORR-999",
+                            "customer_id": str(ids["profile_id"]),
+                            "total_amount": "19.95",
+                        },
+                        status=OutboxJobStatus.PENDING.value,
+                        attempts=0,
+                        max_attempts=5,
+                        next_retry_at=now - timedelta(seconds=90),
+                        created_at=now - timedelta(seconds=90),
+                    )
+                )
+            assert inserted is True
+            await uow.commit()
+
+        # Verify persisted correlation_id & oldest pending age before processing
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            stored_payload = await uow.session.scalar(
+                text("SELECT payload FROM outbox_jobs WHERE id = :id"),
+                {"id": corr_job_id},
+            )
+            assert isinstance(stored_payload, dict)
+            assert stored_payload.get("correlation_id") == "corr-pg-trace-999"
+
+            metrics_before = await repo.get_health_metrics(now=datetime.now(UTC))
+            assert metrics_before.pending >= 1
+            assert metrics_before.oldest_pending_age_seconds is not None
+            assert metrics_before.oldest_pending_age_seconds >= 80.0
+
+        email_spy = _PgSpyEmailDispatcher(delay=0.01)
+        push_spy = _PgSpyPushDispatcher(invalid_token="invalid")
+        processor = OutboxProcessorService(
+            uow_factory=uow_factory,
+            email_dispatcher=email_spy,
+            push_dispatcher=push_spy,
+            outbox_encryption_key=pg_settings.outbox_encryption_key,
+            now_fn=lambda: datetime.now(UTC),
+        )
+        worker = OutboxWorker(
+            processor=processor,
+            settings=pg_settings,
+            worker_id="pg-worker-1",
+            session_factory=session_factory,
+        )
+        await worker.run_once(run_maintenance=False)
+        assert len(email_spy.deliveries) == 1
+
+        # Verify worker_heartbeats row persisted cleanly
+        async with engine.connect() as conn:
+            hb = (
+                await conn.execute(
+                    text(
+                        "SELECT status, processed_count, consecutive_failures, last_success_at "
+                        "FROM worker_heartbeats WHERE worker_id = :wid"
+                    ),
+                    {"wid": "pg-worker-1"},
+                )
+            ).one()
+            assert hb.status == "STOPPED"
+            assert hb.processed_count >= 1
+            assert hb.consecutive_failures == 0
+            assert hb.last_success_at is not None
+
+        # Simulate active worker + stale worker row in PostgreSQL and inspect APIs + /metrics
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE worker_heartbeats SET status = 'RUNNING', "
+                    "last_heartbeat_at = :fresh WHERE worker_id = 'pg-worker-1'"
+                ),
+                {"fresh": datetime.now(UTC)},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO worker_heartbeats ("
+                    "worker_id, worker_type, status, last_heartbeat_at, last_started_at, "
+                    "consecutive_failures, processed_count, retry_count, failed_count"
+                    ") VALUES ("
+                    "'pg-worker-stale', 'outbox_worker', 'RUNNING', :stale_ts, :stale_ts, "
+                    "6, 2, 1, 6)"
+                ),
+                {"stale_ts": datetime.now(UTC) - timedelta(minutes=10)},
+            )
+
+        app = create_app(settings=pg_settings)
+        app.state.db_engine = engine
+        app.state.session_factory = session_factory
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUserResponse(
+            id=uuid4(),
+            email="manager@store.ie",
+            role=UserRole.STORE_MANAGER,
+            is_active=True,
+            email_verified_at=now,
+            created_at=now,
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            health_workers = await client.get("/health/workers")
+            assert health_workers.status_code == 503
+            assert health_workers.json()["stale_workers"] == 1
+
+            ops_workers = await client.get("/api/v1/admin/ops/workers")
+            assert ops_workers.status_code == 200
+            assert ops_workers.json()["stale_worker_count"] == 1
+
+            ops_outbox = await client.get("/api/v1/admin/ops/outbox")
+            assert ops_outbox.status_code == 200
+            assert ops_outbox.json()["sent"] >= 1
+            assert ops_outbox.json()["max_worker_consecutive_failures"] == 6
+
+            metrics_resp = await client.get(
+                "/metrics",
+                headers={"Authorization": f"Bearer {metrics_secret}"},
+            )
+            assert metrics_resp.status_code == 200
+            assert 'worker_stale{worker_id="pg-worker-stale",worker_type="outbox_worker"} 1' in (
+                metrics_resp.text
+            )
+            assert "metrics_db_scrape_success 1" in metrics_resp.text
+        app.dependency_overrides.clear()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_worker_independent_heartbeat_persists_during_slow_job(
+    outbox_migrated_db: Settings,
+) -> None:
+    """Verify independent periodic heartbeats update PostgreSQL without advancing progress."""
+    from app.core.database import create_db_engine, create_session_factory
+    from app.modules.notifications.models import WorkerHeartbeatModel
+    from app.worker import OutboxWorker, evaluate_worker_health
+
+    pg_settings = Settings(
+        app_name="grocery-commerce-test",
+        app_env="local",
+        outbox_poll_interval_seconds=0.02,
+        outbox_execution_timeout_seconds=10.0,
+        worker_heartbeat_interval_seconds=0.05,
+        worker_stale_threshold_seconds=5,
+        worker_shutdown_grace_seconds=5.0,
+    )
+    engine = create_db_engine(outbox_migrated_db)
+    session_factory = create_session_factory(engine)
+    uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
+    now = datetime.now(UTC)
+
+    class _SlowPgEmailDispatcher:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.sent_count = 0
+
+        async def send_email(
+            self,
+            *,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            body_html: str | None = None,
+        ) -> None:
+            del to_email, subject, body_text, body_html
+            self.started.set()
+            await self.release.wait()
+            self.sent_count += 1
+
+    try:
+        async with engine.begin() as conn:
+            ids = await _seed_postgres_world(conn, now)
+
+        job_id = uuid4()
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            await repo.enqueue_idempotent(
+                OutboxJobModel(
+                    id=job_id,
+                    job_type=OutboxJobType.SEND_EMAIL.value,
+                    dedupe_key=f"pg-hb-slow-{job_id}",
+                    payload={
+                        "event": "ORDER_CONFIRMED",
+                        "order_id": str(uuid4()),
+                        "order_number": "ORD-HB-1",
+                        "customer_id": str(ids["profile_id"]),
+                        "total_amount": "12.50",
+                    },
+                    status=OutboxJobStatus.PENDING.value,
+                    attempts=0,
+                    max_attempts=5,
+                    next_retry_at=now - timedelta(seconds=10),
+                    created_at=now - timedelta(seconds=10),
+                )
+            )
+            await uow.commit()
+
+        dispatcher = _SlowPgEmailDispatcher()
+        processor = OutboxProcessorService(
+            uow_factory=uow_factory,
+            email_dispatcher=dispatcher,
+            push_dispatcher=_PgSpyPushDispatcher(invalid_token="invalid"),
+            outbox_encryption_key=pg_settings.outbox_encryption_key,
+            now_fn=lambda: datetime.now(UTC),
+        )
+        worker = OutboxWorker(
+            processor=processor,
+            settings=pg_settings,
+            worker_id="pg-hb-worker",
+            session_factory=session_factory,
+        )
+
+        worker_task = asyncio.create_task(worker.run_forever())
+        try:
+            await asyncio.wait_for(dispatcher.started.wait(), timeout=5.0)
+            await asyncio.sleep(0.12)
+            async with engine.connect() as conn:
+                row_1 = (
+                    await conn.execute(
+                        text(
+                            "SELECT status, current_operation, last_heartbeat_at, "
+                            "last_progress_at, last_started_at, consecutive_failures, "
+                            "processed_count, retry_count, failed_count, updated_at "
+                            "FROM worker_heartbeats WHERE worker_id = :wid"
+                        ),
+                        {"wid": "pg-hb-worker"},
+                    )
+                ).one()
+            await asyncio.sleep(0.12)
+            async with engine.connect() as conn:
+                row_2 = (
+                    await conn.execute(
+                        text(
+                            "SELECT status, current_operation, last_heartbeat_at, "
+                            "last_progress_at, last_started_at, consecutive_failures, "
+                            "processed_count, retry_count, failed_count, updated_at "
+                            "FROM worker_heartbeats WHERE worker_id = :wid"
+                        ),
+                        {"wid": "pg-hb-worker"},
+                    )
+                ).one()
+
+            assert row_1.status == "RUNNING"
+            assert row_2.status == "RUNNING"
+            assert row_2.current_operation == "outbox.process_next_batch"
+            assert row_2.last_heartbeat_at > row_1.last_heartbeat_at
+            assert row_1.last_progress_at is None
+            assert row_2.last_progress_at is None
+
+            hb_model = WorkerHeartbeatModel(
+                worker_id="pg-hb-worker",
+                worker_type="outbox_worker",
+                status=row_2.status,
+                last_heartbeat_at=row_2.last_heartbeat_at,
+                last_started_at=row_2.last_started_at - timedelta(seconds=10),
+                last_progress_at=row_2.last_progress_at,
+                consecutive_failures=row_2.consecutive_failures,
+                processed_count=row_2.processed_count,
+                retry_count=row_2.retry_count,
+                failed_count=row_2.failed_count,
+                updated_at=row_2.updated_at,
+            )
+            stalled_eval = evaluate_worker_health(
+                hb_model,
+                now=row_2.last_heartbeat_at + timedelta(seconds=1),
+                stale_threshold_seconds=5,
+                repeated_failure_threshold=5,
+                has_due_pending_jobs=True,
+            )
+            assert stalled_eval.is_stale is True
+            assert "HEARTBEAT_EXPIRED" not in stalled_eval.stale_reasons
+            assert "PROGRESS_STALLED" in stalled_eval.stale_reasons
+        finally:
+            dispatcher.release.set()
+            worker.request_stop()
+            await asyncio.wait_for(worker_task, timeout=5.0)
+
+        assert dispatcher.sent_count == 1
+        async with engine.connect() as conn:
+            final_row = (
+                await conn.execute(
+                    text(
+                        "SELECT status, last_progress_at, processed_count "
+                        "FROM worker_heartbeats WHERE worker_id = :wid"
+                    ),
+                    {"wid": "pg-hb-worker"},
+                )
+            ).one()
+        assert final_row.status == "STOPPED"
+        assert final_row.last_progress_at is not None
+        assert final_row.processed_count >= 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_postgres_worker_strict_shutdown_deadline_preserves_recoverable_lease(
+    outbox_migrated_db: Settings,
+) -> None:
+    """Verify strict shutdown deadline persists ERROR and leaves unfinished jobs recoverable."""
+    from app.core.database import create_db_engine, create_session_factory
+    from app.modules.notifications.schemas import WorkerLifecycleState
+    from app.worker import OutboxWorker
+
+    clock_offset_seconds = 0
+    pg_settings = Settings(
+        app_name="grocery-commerce-test",
+        app_env="local",
+        outbox_poll_interval_seconds=0.02,
+        outbox_lease_ttl_seconds=1,
+        outbox_execution_timeout_seconds=10.0,
+        worker_heartbeat_interval_seconds=0.05,
+        worker_shutdown_grace_seconds=0.15,
+    )
+    engine = create_db_engine(outbox_migrated_db)
+    session_factory = create_session_factory(engine)
+    uow_factory = lambda: SqlAlchemyUnitOfWork(session_factory)  # noqa: E731
+    now = datetime.now(UTC)
+
+    class _HungEmailDispatcher:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
+        async def send_email(
+            self,
+            *,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            body_html: str | None = None,
+        ) -> None:
+            del to_email, subject, body_text, body_html
+            self.started.set()
+            await asyncio.sleep(5.0)
+
+    try:
+        async with engine.begin() as conn:
+            ids = await _seed_postgres_world(conn, now)
+
+        job_id = uuid4()
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            repo = SqlAlchemyOutboxRepository(uow.session)
+            await repo.enqueue_idempotent(
+                OutboxJobModel(
+                    id=job_id,
+                    job_type=OutboxJobType.SEND_EMAIL.value,
+                    dedupe_key=f"pg-deadline-{job_id}",
+                    payload={
+                        "event": "ORDER_CONFIRMED",
+                        "order_id": str(uuid4()),
+                        "order_number": "ORD-DEADLINE-1",
+                        "customer_id": str(ids["profile_id"]),
+                        "total_amount": "24.00",
+                    },
+                    status=OutboxJobStatus.PENDING.value,
+                    attempts=0,
+                    max_attempts=5,
+                    next_retry_at=now - timedelta(seconds=10),
+                    created_at=now - timedelta(seconds=10),
+                )
+            )
+            await uow.commit()
+
+        hung_dispatcher = _HungEmailDispatcher()
+        hung_processor = OutboxProcessorService(
+            uow_factory=uow_factory,
+            email_dispatcher=hung_dispatcher,
+            push_dispatcher=_PgSpyPushDispatcher(invalid_token="invalid"),
+            outbox_encryption_key=pg_settings.outbox_encryption_key,
+            now_fn=lambda: datetime.now(UTC) + timedelta(seconds=clock_offset_seconds),
+        )
+        worker = OutboxWorker(
+            processor=hung_processor,
+            settings=pg_settings,
+            worker_id="pg-deadline-worker",
+            session_factory=session_factory,
+        )
+
+        # Wait until send_email begins, then trigger stop with short grace deadline
+        worker_task = asyncio.create_task(worker.run_forever())
+        await asyncio.wait_for(hung_dispatcher.started.wait(), timeout=5.0)
+        worker.request_stop()
+        await asyncio.wait_for(worker_task, timeout=2.0)
+
+        assert worker.shutdown_timed_out is True
+        assert worker.state == WorkerLifecycleState.ERROR
+
+        async with engine.connect() as conn:
+            hb_row = (
+                await conn.execute(
+                    text("SELECT status, last_error FROM worker_heartbeats WHERE worker_id = :wid"),
+                    {"wid": "pg-deadline-worker"},
+                )
+            ).one()
+            job_row = (
+                await conn.execute(
+                    text("SELECT status, locked_by FROM outbox_jobs WHERE id = :jid"),
+                    {"jid": job_id},
+                )
+            ).one()
+
+        assert hb_row.status == "ERROR"
+        assert "deadline" in (hb_row.last_error or "").lower()
+        assert job_row.status == OutboxJobStatus.PROCESSING.value
+        assert job_row.locked_by == "pg-deadline-worker"
+
+        # Advance time past lease TTL so reaper recovers unfinished job for a healthy worker
+        clock_offset_seconds = 10
+        recovery_spy = _PgSpyEmailDispatcher(delay=0.01)
+        recovery_processor = OutboxProcessorService(
+            uow_factory=uow_factory,
+            email_dispatcher=recovery_spy,
+            push_dispatcher=_PgSpyPushDispatcher(invalid_token="invalid"),
+            outbox_encryption_key=pg_settings.outbox_encryption_key,
+            now_fn=lambda: datetime.now(UTC) + timedelta(seconds=clock_offset_seconds),
+        )
+        await recovery_processor.reap_stuck_leases()
+        async with engine.connect() as conn:
+            reaped_status = await conn.scalar(
+                text("SELECT status FROM outbox_jobs WHERE id = :jid"),
+                {"jid": job_id},
+            )
+        assert reaped_status == OutboxJobStatus.PENDING.value
+
+        recovery_worker = OutboxWorker(
+            processor=recovery_processor,
+            settings=pg_settings,
+            worker_id="pg-recovery-worker",
+            session_factory=session_factory,
+        )
+        await recovery_worker.run_once(run_maintenance=False)
+        assert len(recovery_spy.deliveries) == 1
+        async with engine.connect() as conn:
+            final_status = await conn.scalar(
+                text("SELECT status FROM outbox_jobs WHERE id = :jid"),
+                {"jid": job_id},
+            )
+        assert final_status == OutboxJobStatus.SENT.value
+    finally:
+        await engine.dispose()

@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import enrich_outbox_payload_with_correlation
 from app.modules.checkout.repository import CheckoutRepository, SqlAlchemyCheckoutRepository
 from app.modules.inventory.models import InventoryMovementModel
 from app.modules.notifications.models import OutboxJobModel
@@ -211,13 +212,18 @@ class SqlAlchemyPaymentWebhookRepository(SqlAlchemyCheckoutRepository):
             self._session.add(movement)
 
     async def enqueue_outbox_job_idempotent(self, job: OutboxJobModel) -> bool:
+        payload = (
+            enrich_outbox_payload_with_correlation(job.payload)
+            if isinstance(job.payload, dict)
+            else job.payload
+        )
         stmt = (
             pg_insert(OutboxJobModel)
             .values(
                 id=job.id,
                 job_type=job.job_type,
                 dedupe_key=job.dedupe_key,
-                payload=job.payload,
+                payload=payload,
                 status=job.status or "PENDING",
                 attempts=0 if job.attempts is None else job.attempts,
                 max_attempts=5 if job.max_attempts is None else job.max_attempts,

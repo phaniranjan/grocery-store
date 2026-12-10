@@ -16,6 +16,12 @@ import {
   type StoredSession,
 } from "@/lib/auth/session";
 import { getServerApiBaseUrl } from "@/lib/env";
+import {
+  attachCorrelationHeaders,
+  getActiveCorrelationId,
+  resolveCorrelationId,
+  runWithCorrelationContext,
+} from "@/lib/observability";
 
 export interface BffHandlerDeps {
   apiBaseUrl?: string;
@@ -26,6 +32,8 @@ export interface BffHandlerDeps {
   trustProxyHeaders?: boolean;
   trustedProxyHosts?: string;
   allowedRoles?: ReadonlySet<UserRole>;
+  request?: Request;
+  correlationId?: string;
 }
 
 function jsonError(status: number, code: string, message: string, headers?: HeadersInit): Response {
@@ -734,6 +742,30 @@ function withCookieAndNoStore(response: Response, cookieHeader: string): Respons
 }
 
 export async function withAdminSession(
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps,
+  action: (params: {
+    client: ApiClient;
+    accessToken: string;
+    apiBaseUrl: string;
+    fetchImpl: typeof globalThis.fetch;
+  }) => Promise<Response>,
+): Promise<Response> {
+  const correlationId = resolveCorrelationId(
+    deps.correlationId ?? deps.request ?? getActiveCorrelationId(),
+  );
+  const response = await runWithCorrelationContext(correlationId, async () =>
+    _withAdminSessionInner(cookieValue, deps, action),
+  );
+  const headers = attachCorrelationHeaders(response.headers, correlationId);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function _withAdminSessionInner(
   cookieValue: string | undefined,
   deps: BffHandlerDeps,
   action: (params: {

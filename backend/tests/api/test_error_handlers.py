@@ -33,6 +33,7 @@ async def test_domain_exception_maps_to_standard_error_envelope(test_settings: S
 
     assert resp_stock.status_code == 409
     assert resp_stock.headers["X-Request-ID"] == "req-abc_123.45"
+    assert resp_stock.headers["X-Correlation-ID"] == "req-abc_123.45"
     assert resp_stock.json() == {
         "error": {
             "code": "INSUFFICIENT_STOCK",
@@ -47,6 +48,7 @@ async def test_domain_exception_maps_to_standard_error_envelope(test_settings: S
     assert body_tax["error"]["code"] == "TAX_CONFIGURATION_UNCONFIRMED"
     UUID(body_tax["error"]["request_id"])
     assert resp_tax.headers["X-Request-ID"] == body_tax["error"]["request_id"]
+    assert resp_tax.headers["X-Correlation-ID"] == body_tax["error"]["request_id"]
 
 
 @pytest.mark.api

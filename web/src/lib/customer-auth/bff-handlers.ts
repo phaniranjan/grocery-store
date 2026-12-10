@@ -19,6 +19,12 @@ import {
 import type { CustomerProfileResponse, SubstitutionPreference } from "@/lib/cart/types";
 import { normalizeAndValidatePhone } from "@/lib/customers/phone";
 import { getServerApiBaseUrl } from "@/lib/env";
+import {
+  attachCorrelationHeaders,
+  getActiveCorrelationId,
+  resolveCorrelationId,
+  runWithCorrelationContext,
+} from "@/lib/observability";
 
 function jsonError(
   status: number,
@@ -737,6 +743,30 @@ export async function handleCustomerLogoutPost(
 }
 
 export async function withCustomerSession(
+  cookieValue: string | undefined,
+  deps: BffHandlerDeps,
+  action: (params: {
+    client: ApiClient;
+    accessToken: string;
+    apiBaseUrl: string;
+    fetchImpl: typeof globalThis.fetch;
+  }) => Promise<Response>,
+): Promise<Response> {
+  const correlationId = resolveCorrelationId(
+    deps.correlationId ?? deps.request ?? getActiveCorrelationId(),
+  );
+  const response = await runWithCorrelationContext(correlationId, async () =>
+    _withCustomerSessionInner(cookieValue, deps, action),
+  );
+  const headers = attachCorrelationHeaders(response.headers, correlationId);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function _withCustomerSessionInner(
   cookieValue: string | undefined,
   deps: BffHandlerDeps,
   action: (params: {

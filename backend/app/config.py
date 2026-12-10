@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     outbox_reconcile_interval_seconds: int = 86400
     outbox_maintenance_interval_seconds: int = 3600
     worker_heartbeat_path: str = ""
+    worker_heartbeat_interval_seconds: float = 15.0
+    worker_stale_threshold_seconds: int = 90
+    worker_shutdown_grace_seconds: float = 25.0
+    worker_repeated_failure_threshold: int = 5
+    metrics_enabled: bool = True
+    metrics_auth_token: str = ""
     reconciliation_alert_email: str = ""
     ses_enabled: bool = False
     allow_disabled_email_in_production: bool = False
@@ -408,6 +414,21 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def validate_worker_reliability_settings(self) -> "Settings":
+        """Validate worker heartbeat cadence, staleness threshold, and shutdown drain bounds."""
+        if (
+            self.worker_heartbeat_interval_seconds <= 0
+            or self.worker_stale_threshold_seconds < 5
+            or self.worker_shutdown_grace_seconds <= 0
+            or self.worker_repeated_failure_threshold < 1
+        ):
+            raise ValueError(
+                "Worker heartbeat interval, stale threshold (>=5s), shutdown grace, and failure "
+                "threshold bounds must be positive."
+            )
+        return self
+
     def validate_production_integrations(self) -> None:
         """Fail fast at service startup if required deployed integrations are unconfigured."""
         if self.app_env in {"staging", "production"}:
@@ -420,6 +441,11 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Configured S3 storage must support lifecycle cleanup in staging and "
                     "production."
+                )
+            if self.metrics_enabled and len(self.metrics_auth_token.strip()) < 32:
+                raise ValueError(
+                    "METRICS_AUTH_TOKEN must be explicitly configured with at least 32 "
+                    "characters when METRICS_ENABLED=true in staging or production."
                 )
             if self.app_env == "production":
                 if self.media_s3_endpoint_url and self.media_s3_endpoint_url.strip():

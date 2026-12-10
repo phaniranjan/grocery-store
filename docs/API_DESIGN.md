@@ -36,11 +36,13 @@
 
 ## 3. Complete API Endpoint Inventory
 
-### 3.1 System & Health
+### 3.1 System, Health & Metrics
 | Method | Path | Auth | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/health/live` | Public | Liveness probe |
-| `GET` | `/health/ready` | Public | Readiness probe (verifies PostgreSQL connectivity) |
+| `GET` | `/health/live` | Public | Process liveness probe independent of DB/external dependencies |
+| `GET` | `/health/ready` | Public | Readiness probe verifying PostgreSQL connectivity (short timeout) and critical storage/config state |
+| `GET` | `/health/workers` | Public (sanitized) | Worker heartbeat freshness and stall probe (`503` when no active workers or any worker stale/failing; no raw errors/secrets) |
+| `GET` | `/metrics` | `METRICS_AUTH_TOKEN` in staging/prod | Prometheus text-format HTTP metrics + live cross-process PostgreSQL outbox/worker metrics |
 
 ### 3.2 Authentication (`auth`)
 | Method | Path | Auth | Purpose |
@@ -238,3 +240,10 @@ Customer-facing `GET /api/v1/products` and `GET /api/v1/products/{product_id}` o
 | `POST` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}/review` | `STORE_MANAGER`+ | Approve or reject selected fields transactionally with optimistic concurrency (`409 STALE_ENRICHMENT_DATA`), decoupled SSRF-checked image ingestion, and `AuditLog` capture |
 | `POST` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}/reject` | `STORE_MANAGER`+ | Reject all remaining `PENDING` fields on an enrichment without modifying internal catalogue data |
 | `POST` | `/api/v1/admin/catalogue/enrichments/{enrichment_id}/retry` | `STORE_MANAGER`+ | Re-fetch a `FAILED` external provider lookup and transition to `PENDING` on recovery |
+
+### 3.16 Operations & Observability (`ops`) — Increment 3G.12.2
+
+| Method | Path | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/ops/workers` | `STORE_MANAGER`+ | Read-only view of PostgreSQL worker heartbeats, progress timestamps, failure counts, and stale reasons (`HEARTBEAT_EXPIRED`, `PROGRESS_STALLED`, `REPEATED_FAILURES`); `PICKER_STAFF` receives `403` |
+| `GET` | `/api/v1/admin/ops/outbox` | `STORE_MANAGER`+ | Read-only view of outbox queue counts (`pending`, `processing`, `sent`, `dead_letter`, `stuck_processing`), `oldest_pending_age_seconds`, `last_success_at`, aggregate worker retry/failure counts, and sanitized recent `DEAD_LETTER` summaries |

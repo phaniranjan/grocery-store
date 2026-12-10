@@ -433,6 +433,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ops/outbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect outbox queue depth, oldest pending age, failures, and dead letters */
+        get: operations["get_admin_outbox_observability_api_v1_admin_ops_outbox_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ops/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect shared PostgreSQL worker heartbeats, progress, and stale detection */
+        get: operations["get_admin_worker_health_api_v1_admin_ops_workers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/orders": {
         parameters: {
             query?: never;
@@ -2047,9 +2081,29 @@ export interface paths {
         };
         /**
          * Readiness
-         * @description Readiness probe verifying PostgreSQL connectivity via SELECT 1.
+         * @description Readiness probe verifying PostgreSQL connectivity and required storage configuration.
          */
         get: operations["readiness_health_ready_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/health/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Worker Health
+         * @description Sanitized worker heartbeat freshness and stall probe independent of API liveness.
+         */
+        get: operations["worker_health_health_workers_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2107,6 +2161,32 @@ export interface components {
             items: components["schemas"]["ActivePromotionSummaryResponse"][];
             /** Total */
             total: number;
+        };
+        /**
+         * AdminDeadLetterJobSummary
+         * @description Safe metadata summary of a dead-lettered outbox job without raw PII payloads.
+         */
+        AdminDeadLetterJobSummary: {
+            /** Attempts */
+            attempts: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Dead Lettered At */
+            dead_lettered_at?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Job Type */
+            job_type: string;
+            /** Last Error */
+            last_error?: string | null;
+            /** Max Attempts */
+            max_attempts: number;
         };
         /**
          * AdminLoyaltyAdjustmentRequest
@@ -2406,6 +2486,36 @@ export interface components {
             to_status: components["schemas"]["OrderStatus"];
         };
         /**
+         * AdminOutboxObservabilityResponse
+         * @description Manager-facing outbox queue health, aging, and worker failure metrics.
+         */
+        AdminOutboxObservabilityResponse: {
+            /** Dead Letter */
+            dead_letter: number;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Max Worker Consecutive Failures */
+            max_worker_consecutive_failures: number;
+            /** Oldest Pending Age Seconds */
+            oldest_pending_age_seconds?: number | null;
+            /** Oldest Pending Created At */
+            oldest_pending_created_at?: string | null;
+            /** Pending */
+            pending: number;
+            /** Processing */
+            processing: number;
+            /** Recent Dead Letter Jobs */
+            recent_dead_letter_jobs?: components["schemas"]["AdminDeadLetterJobSummary"][];
+            /** Sent */
+            sent: number;
+            /** Stuck Processing */
+            stuck_processing: number;
+            /** Total Worker Failures */
+            total_worker_failures: number;
+            /** Total Worker Retries */
+            total_worker_retries: number;
+        };
+        /**
          * AdminPromotionDetailResponse
          * @description Single promotion summary including aggregate redemption metrics.
          */
@@ -2573,6 +2683,75 @@ export interface components {
             items: components["schemas"]["SlotResponse"][];
             /** Total */
             total: number;
+        };
+        /**
+         * AdminWorkerHealthItemResponse
+         * @description Manager-facing operational heartbeat and staleness state for one worker instance.
+         */
+        AdminWorkerHealthItemResponse: {
+            /** Consecutive Failures */
+            consecutive_failures: number;
+            /** Current Operation */
+            current_operation?: string | null;
+            /** Failed Count */
+            failed_count: number;
+            /** Heartbeat Age Seconds */
+            heartbeat_age_seconds: number;
+            /** Is Stale */
+            is_stale: boolean;
+            /** Last Duration Ms */
+            last_duration_ms?: number | null;
+            /** Last Error */
+            last_error?: string | null;
+            /**
+             * Last Heartbeat At
+             * Format: date-time
+             */
+            last_heartbeat_at: string;
+            /** Last Operation */
+            last_operation?: string | null;
+            /** Last Progress At */
+            last_progress_at?: string | null;
+            /**
+             * Last Started At
+             * Format: date-time
+             */
+            last_started_at: string;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Processed Count */
+            processed_count: number;
+            /** Retry Count */
+            retry_count: number;
+            /** Stale Reasons */
+            stale_reasons?: string[];
+            /** Status */
+            status: string;
+            /** Worker Id */
+            worker_id: string;
+            /** Worker Type */
+            worker_type: string;
+        };
+        /**
+         * AdminWorkerHealthListResponse
+         * @description Aggregated operational health view across background worker replicas.
+         */
+        AdminWorkerHealthListResponse: {
+            /** Active Worker Count */
+            active_worker_count: number;
+            /** Repeated Failure Threshold */
+            repeated_failure_threshold: number;
+            /** Stale Threshold Seconds */
+            stale_threshold_seconds: number;
+            /** Stale Worker Count */
+            stale_worker_count: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "healthy" | "degraded" | "unhealthy";
+            /** Workers */
+            workers: components["schemas"]["AdminWorkerHealthItemResponse"][];
         };
         /**
          * AuthTokenResponse
@@ -8071,6 +8250,46 @@ export interface operations {
             };
         };
     };
+    get_admin_outbox_observability_api_v1_admin_ops_outbox_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminOutboxObservabilityResponse"];
+                };
+            };
+        };
+    };
+    get_admin_worker_health_api_v1_admin_ops_workers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWorkerHealthListResponse"];
+                };
+            };
+        };
+    };
     list_admin_orders_api_v1_admin_orders_get: {
         parameters: {
             query?: {
@@ -11714,6 +11933,26 @@ export interface operations {
         };
     };
     readiness_health_ready_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    worker_health_health_workers_get: {
         parameters: {
             query?: never;
             header?: never;

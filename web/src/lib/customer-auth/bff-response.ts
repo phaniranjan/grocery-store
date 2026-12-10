@@ -1,30 +1,45 @@
 import { ApiClientError } from "@/lib/api/errors";
+import { attachCorrelationHeaders, getActiveCorrelationId, logBffEvent } from "@/lib/observability";
 
 export function jsonBffError(
   status: number,
   code: string,
   message: string,
   details?: unknown,
+  requestId?: string | null,
 ): Response {
+  const correlationId = requestId ?? getActiveCorrelationId();
+  const headers = attachCorrelationHeaders({ "Cache-Control": "no-store" }, correlationId);
   return Response.json(
     {
       error: {
         code,
         message,
+        ...(correlationId ? { request_id: correlationId } : {}),
         ...(details !== undefined ? { details } : {}),
       },
     },
-    { status, headers: { "Cache-Control": "no-store" } },
+    { status, headers },
   );
 }
 
 export function mapBffApiError(error: ApiClientError, fallbackMessage: string): Response {
   const status = error.status === 0 ? 503 : error.status;
+  if (status >= 500) {
+    logBffEvent("ERROR", "bff.upstream_api_error", {
+      correlation_id: error.requestId ?? getActiveCorrelationId(),
+      outcome: "error",
+      status_code: status,
+      error_code: error.code,
+      error_type: error.name,
+    });
+  }
   return jsonBffError(
     status,
     error.code,
     error.status === 0 ? fallbackMessage : error.message,
     error.details ?? undefined,
+    error.requestId,
   );
 }
 

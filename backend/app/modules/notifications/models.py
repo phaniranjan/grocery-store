@@ -4,9 +4,11 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -344,5 +346,57 @@ class NotificationDeliveryAttemptModel(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class WorkerHeartbeatModel(Base):
+    """PostgreSQL-backed operational heartbeat and progress snapshot per worker instance."""
+
+    __tablename__ = "worker_heartbeats"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('STARTING', 'RUNNING', 'DRAINING', 'STOPPED', 'ERROR')",
+            name="status",
+        ),
+        CheckConstraint("consecutive_failures >= 0", name="consecutive_failures"),
+        CheckConstraint("processed_count >= 0", name="processed_count"),
+        CheckConstraint("retry_count >= 0", name="retry_count"),
+        CheckConstraint("failed_count >= 0", name="failed_count"),
+        Index(
+            "ix_worker_heartbeats_type_heartbeat",
+            "worker_type",
+            "last_heartbeat_at",
+        ),
+    )
+
+    worker_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    worker_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    current_operation: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_success_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    last_progress_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    last_operation: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    processed_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    retry_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    failed_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    last_duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
