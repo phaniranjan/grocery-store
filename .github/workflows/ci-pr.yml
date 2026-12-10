@@ -282,8 +282,14 @@ jobs:
         run: |
           if ! command -v pg_dump >/dev/null 2>&1 || ! pg_dump --version | grep -qE " 16\."; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends postgresql-client-16 || sudo apt-get install -y --no-install-recommends postgresql-client
+            sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release postgresql-common
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y --no-install-recommends postgresql-client-16
+            sudo ln -sf /usr/lib/postgresql/16/bin/pg_dump /usr/local/bin/pg_dump
+            sudo ln -sf /usr/lib/postgresql/16/bin/pg_restore /usr/local/bin/pg_restore
           fi
+          pg_dump --version
+          pg_restore --version
 
       - name: Run selected PostgreSQL integration tests
         env:

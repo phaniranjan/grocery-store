@@ -9,7 +9,7 @@ This runbook completes the infrastructure-readiness series (`3G.12.1` → `3G.12
 ### Backup & Verification Tooling (`backend/scripts/db_backup_restore.py`)
 All PostgreSQL backups pass credentials solely via `PGPASSWORD`/`PGSSLMODE` environment variables (never on CLI arguments or logs) and write an adjacent `.manifest.json` containing the SHA-256 checksum, byte size, UTC timestamp, `alembic_version`, and core table row counts.
 
-- **Create Verified Backup**:
+- **Create Verified Backup** (always use PostgreSQL 16 `pg_dump`/`pg_restore` client binaries matching the PostgreSQL 16 server major version so v17+ GUCs such as `transaction_timeout` are not emitted):
   ```powershell
   python -m scripts.db_backup_restore backup --output /backups/grocery_pre_deploy.dump
   ```
