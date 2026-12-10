@@ -1,6 +1,10 @@
 import asyncio
+import subprocess
+import sys
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -17,6 +21,29 @@ from app.modules.catalogue.storage import (
 )
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_alembic(*args: str) -> None:
+    alembic_exe = Path(sys.executable).with_name("alembic")
+    cmd = (
+        [str(alembic_exe), *args]
+        if alembic_exe.exists()
+        else [sys.executable, "-m", "alembic", *args]
+    )
+    subprocess.run(cmd, cwd=BACKEND_ROOT, check=True, capture_output=True, text=True)
+
+
+@pytest.fixture
+async def migrated_db() -> AsyncIterator[Settings]:
+    """Reset PostgreSQL schema and upgrade to head cleanly before each integration test."""
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "head")
+    try:
+        yield Settings()
+    finally:
+        _run_alembic("downgrade", "base")
 
 
 class _ConcurrentFakeS3Transport(httpx.AsyncBaseTransport):
