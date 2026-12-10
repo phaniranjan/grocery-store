@@ -199,7 +199,7 @@ def test_production_network_cors_trusted_hosts_proxy_and_db_ssl_validation() -> 
             }  # type: ignore[arg-type]
         )
     )
-    middleware_classes = {m.cls for m in valid_net_app.user_middleware}
+    middleware_classes: set[object] = {m.cls for m in valid_net_app.user_middleware}
     assert CORSMiddleware in middleware_classes
     assert TrustedHostMiddleware in middleware_classes
     assert isinstance(valid_net_app.state.media_storage, S3MediaStorageProvider)

@@ -1,5 +1,6 @@
 import logging
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -266,7 +267,9 @@ def test_s3_storage_rejects_invalid_configuration(
 
 
 @pytest.mark.asyncio
-async def test_local_storage_exposes_object_exists_and_ephemeral_capability(tmp_path) -> None:
+async def test_local_storage_exposes_object_exists_and_ephemeral_capability(
+    tmp_path: Path,
+) -> None:
     local = LocalMediaStorageProvider(tmp_path)
     assert local.is_persistent is False
     assert local.supports_lifecycle_cleanup is True

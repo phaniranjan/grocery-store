@@ -16,6 +16,7 @@ from app.modules.catalogue.storage import (
     generate_product_image_storage_key,
 )
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 
 class _ConcurrentFakeS3Transport(httpx.AsyncBaseTransport):
@@ -65,7 +66,7 @@ class _ConcurrentFakeS3Transport(httpx.AsyncBaseTransport):
 
 
 async def _seed_product_and_media_asset(
-    conn,
+    conn: AsyncConnection,
     *,
     now: datetime,
     storage_key: str,
