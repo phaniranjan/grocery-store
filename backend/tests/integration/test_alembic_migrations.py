@@ -120,7 +120,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0015_worker_heartbeats_and_observability"
+            assert revision == "0015_worker_heartbeats"
 
             engagement_triggers = set(
                 (
@@ -475,7 +475,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0015_worker_heartbeats_and_observability"
+            assert revision_reup == "0015_worker_heartbeats"
 
         # Verify single-step downgrade from 0015 returns cleanly to 0014_media_cleanup_checkpoints
         _run_alembic("downgrade", "-1")

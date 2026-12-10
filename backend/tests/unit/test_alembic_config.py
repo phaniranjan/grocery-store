@@ -40,7 +40,9 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0015_worker_heartbeats_and_observability"]
+    assert heads == ["0015_worker_heartbeats"]
+    for rev in script.walk_revisions():
+        assert len(rev.revision) <= 32, f"Alembic revision '{rev.revision}' exceeds 32 chars"
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer

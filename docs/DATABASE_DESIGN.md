@@ -718,7 +718,7 @@ CREATE TABLE return_items (
 --     `scope_key`, `cursor_after_key`, `cursor_created_at`, `cursor_asset_id`, `updated_at`)
 --   - `ix_catalogue_media_assets_created_id` on `catalogue_media_assets (created_at, id)`
 --
--- Increment 3G.12.2 (Migration `0015_worker_heartbeats_and_observability` revising `0014_media_cleanup_checkpoints`):
+-- Increment 3G.12.2 (Migration `0015_worker_heartbeats` revising `0014_media_cleanup_checkpoints`):
 -- Adds cross-instance PostgreSQL worker heartbeat snapshot & pending-age index:
 --   - `worker_heartbeats` (`worker_id` PK, `worker_type`, `status` IN `('STARTING', 'RUNNING', 'DRAINING', 'STOPPED', 'ERROR')`,
 --     `current_operation`, `last_heartbeat_at`, `last_started_at`, `last_success_at`, `last_progress_at`,

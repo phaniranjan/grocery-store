@@ -1,6 +1,6 @@
 """Add worker_heartbeats table and pending outbox age index for observability.
 
-Revision ID: 0015_worker_heartbeats_and_observability
+Revision ID: 0015_worker_heartbeats
 Revises: 0014_media_cleanup_checkpoints
 Create Date: 2026-12-10 14:00:00+00:00
 """
@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0015_worker_heartbeats_and_observability"
+revision: str = "0015_worker_heartbeats"
 down_revision: str | None = "0014_media_cleanup_checkpoints"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
