@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import httpx
 import pytest
 from app.config import Settings
 from scripts.verify_deployment import (
+    CheckResult,
     CheckStatus,
+    evaluate_exit_code,
+    main,
     verify_s3_storage,
     verify_ses_integration,
     verify_smoke_endpoints,
@@ -157,6 +161,114 @@ async def test_verify_ses_integration_checks_sigv4_account_and_sanitizes_secrets
     assert res.status == CheckStatus.PASS
     assert res.details["production_access_enabled"] is True
     assert "ses-super-secret-do-not-print" not in res.detail
+
+
+@pytest.mark.asyncio
+async def test_verify_ses_production_and_staging_gate_and_exit_code_semantics() -> None:
+    prod_base = {
+        "app_env": "production",
+        "app_debug": False,
+        "database_url": "postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        "jwt_secret_key": "prod-only-cryptographically-random-secret-key-64bytes",
+        "outbox_encryption_key": "prod-only-outbox-encryption-secret-key-64bytes",
+        "ses_region": "eu-west-1",
+        "ses_from_email": "noreply@grocerystore.ie",
+        "ses_access_key_id": "AKIA_SES_KEY",
+        "ses_secret_access_key": "ses-super-secret-do-not-print",
+        "reconciliation_alert_email": "finance@grocerystore.ie",
+        "metrics_auth_token": "prod-only-metrics-auth-token-at-least-32bytes",
+    }
+
+    # 1. Production SES enabled + ProductionAccessEnabled=false (sandbox) -> FAIL
+    async def sandbox_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"ProductionAccessEnabled": False, "SendingEnabled": True},
+        )
+
+    prod_settings = Settings(**{**prod_base, "ses_enabled": True})  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sandbox_handler)) as client:
+        prod_sandbox = await verify_ses_integration(prod_settings, http_client=client)
+    assert prod_sandbox.status == CheckStatus.FAIL
+    assert prod_sandbox.mandatory is True
+    assert "sandbox" in prod_sandbox.detail.lower()
+    assert "ses-super-secret-do-not-print" not in prod_sandbox.detail
+
+    # 2. Production SES disabled -> FAIL (even if allow_disabled_email_in_production=True)
+    prod_disabled = Settings(
+        **{
+            **prod_base,
+            "ses_enabled": False,
+            "allow_disabled_email_in_production": True,
+        }  # type: ignore[arg-type]
+    )
+    prod_disabled_res = await verify_ses_integration(prod_disabled)
+    assert prod_disabled_res.status == CheckStatus.FAIL
+    assert prod_disabled_res.mandatory is True
+
+    # 3. Staging SES sandbox -> PASS with explicit sandbox status
+    staging_settings = Settings(
+        app_env="staging",
+        ses_enabled=True,
+        ses_region="eu-west-1",
+        ses_from_email="staging-noreply@grocerystore.ie",
+        ses_access_key_id="AKIA_STAGE",
+        ses_secret_access_key="stage-ses-secret",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sandbox_handler)) as client:
+        staging_sandbox = await verify_ses_integration(staging_settings, http_client=client)
+    assert staging_sandbox.status == CheckStatus.PASS
+    assert staging_sandbox.details["ses_mode"] == "sandbox"
+    assert "sandbox" in staging_sandbox.detail.lower()
+
+    # 4. Non-production optional SES disabled -> SKIP (and exit code 0 when optional)
+    local_disabled = Settings(app_env="local", ses_enabled=False)
+    local_res = await verify_ses_integration(local_disabled)
+    assert local_res.status == CheckStatus.SKIP
+    assert local_res.mandatory is False
+    assert evaluate_exit_code([local_res], local_disabled) == 0
+
+    # 5. Mandatory skipped check in production MUST fail CLI exit code (non-zero)
+    forced_skip_in_prod = CheckResult(
+        name="ses",
+        status=CheckStatus.SKIP,
+        detail="unexpected skip",
+        duration_ms=1.0,
+        mandatory=True,
+    )
+    assert evaluate_exit_code([forced_skip_in_prod], prod_settings) == 1
+
+
+def test_verify_deployment_cli_exits_nonzero_when_mandatory_check_skips() -> None:
+    prod_settings = Settings(
+        app_env="production",
+        app_debug=False,
+        database_url="postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        jwt_secret_key="prod-only-cryptographically-random-secret-key-64bytes",
+        outbox_encryption_key="prod-only-outbox-encryption-secret-key-64bytes",
+        ses_enabled=True,
+        ses_region="eu-west-1",
+        ses_from_email="noreply@grocerystore.ie",
+        ses_access_key_id="AKIA_SES_KEY",
+        ses_secret_access_key="ses-super-secret-do-not-print",
+        reconciliation_alert_email="finance@grocerystore.ie",
+        metrics_auth_token="prod-only-metrics-auth-token-at-least-32bytes",
+    )
+
+    async def _return_skip(*_args: object, **_kwargs: object) -> CheckResult:
+        return CheckResult(
+            name="ses",
+            status=CheckStatus.SKIP,
+            detail="simulated skip",
+            duration_ms=1.0,
+            mandatory=False,
+        )
+
+    with (
+        patch("scripts.verify_deployment.get_settings", return_value=prod_settings),
+        patch("scripts.verify_deployment.verify_ses_integration", side_effect=_return_skip),
+    ):
+        assert main(["--check", "ses"]) == 1
 
 
 @pytest.mark.asyncio

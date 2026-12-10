@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -18,13 +19,15 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
 from app.config import get_settings
 from app.core.logging import redact_sensitive_text
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 _CORE_INVARIANT_TABLES = (
     "users",
@@ -64,6 +67,13 @@ class ParsedPgConnection:
         return repr(self)
 
 
+class SnapshotConsistency(StrEnum):
+    """Describes whether manifest row counts share the exact MVCC snapshot with pg_dump."""
+
+    EXPORTED_REPEATABLE_READ = "exported_repeatable_read"
+    OBSERVATIONAL_POST_DUMP = "observational_post_dump"
+
+
 @dataclass(frozen=True, slots=True)
 class BackupManifest:
     """Checksum and schema metadata paired with a custom-format pg_dump file."""
@@ -74,6 +84,8 @@ class BackupManifest:
     size_bytes: int
     created_at_utc: str
     row_counts: dict[str, int]
+    snapshot_consistency: SnapshotConsistency = SnapshotConsistency.EXPORTED_REPEATABLE_READ
+    authoritative_row_counts: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,16 +154,61 @@ def manifest_path_for_dump(dump_path: Path) -> Path:
     return Path(f"{dump_path}.manifest.json")
 
 
+def _ensure_restrictive_directory(target_dir: Path) -> None:
+    """Create only missing directory components with POSIX mode 0700 without altering existing."""
+    missing: list[Path] = []
+    curr = target_dir
+    while not curr.exists():
+        missing.append(curr)
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
+
+
+def _allocate_secure_temp_path(target_path: Path) -> Path:
+    """Pre-create a unique staging file with POSIX mode 0600 before writing backup data."""
+    tmp_path = target_path.with_name(f".{target_path.name}.{uuid4().hex}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    if os.name != "nt":
+        os.chmod(tmp_path, 0o600)
+    return tmp_path
+
+
+def _write_private_text_atomically(path: Path, content: str) -> None:
+    """Write text atomically to path using a pre-restricted 0600 temporary file."""
+    temp_path = _allocate_secure_temp_path(path)
+    try:
+        fd = os.open(temp_path, os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        if os.name != "nt":
+            os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp_path.unlink(missing_ok=True)
+        raise
+
+
 def write_backup_manifest(
     *,
     dump_path: Path,
     alembic_revision: str,
     database_name: str,
     row_counts: dict[str, int],
+    snapshot_consistency: SnapshotConsistency | str = SnapshotConsistency.EXPORTED_REPEATABLE_READ,
 ) -> Path:
-    """Compute SHA-256 of dump_path and write adjacent JSON manifest."""
+    """Compute SHA-256 of dump_path and write adjacent JSON manifest with 0600 permissions."""
     if not dump_path.is_file():
         raise BackupRestoreError(f"Backup dump file does not exist: {dump_path}")
+    consistency = SnapshotConsistency(str(snapshot_consistency))
     manifest = BackupManifest(
         sha256=_compute_file_sha256(dump_path),
         alembic_revision=alembic_revision,
@@ -159,9 +216,14 @@ def write_backup_manifest(
         size_bytes=dump_path.stat().st_size,
         created_at_utc=datetime.now(UTC).isoformat(),
         row_counts=dict(row_counts),
+        snapshot_consistency=consistency,
+        authoritative_row_counts=consistency == SnapshotConsistency.EXPORTED_REPEATABLE_READ,
     )
     out_path = manifest_path_for_dump(dump_path)
-    out_path.write_text(json.dumps(asdict(manifest), indent=2, sort_keys=True), encoding="utf-8")
+    _write_private_text_atomically(
+        out_path,
+        json.dumps(asdict(manifest), indent=2, sort_keys=True),
+    )
     return out_path
 
 
@@ -203,6 +265,23 @@ def verify_backup_manifest(
         raise BackupRestoreError("Backup manifest field 'row_counts' must be a mapping.")
     row_counts = {str(k): int(v) for k, v in raw_counts.items()}
 
+    raw_consistency = raw.get("snapshot_consistency")
+    try:
+        consistency = (
+            SnapshotConsistency(str(raw_consistency))
+            if raw_consistency is not None
+            else SnapshotConsistency.OBSERVATIONAL_POST_DUMP
+        )
+    except ValueError as exc:
+        raise BackupRestoreError(
+            f"Invalid backup manifest snapshot_consistency: {raw_consistency!r}."
+        ) from exc
+
+    authoritative = (
+        bool(raw.get("authoritative_row_counts", True))
+        and consistency == SnapshotConsistency.EXPORTED_REPEATABLE_READ
+    )
+
     return BackupManifest(
         sha256=str(raw["sha256"]),
         alembic_revision=str(raw["alembic_revision"]),
@@ -210,24 +289,32 @@ def verify_backup_manifest(
         size_bytes=actual_size,
         created_at_utc=str(raw["created_at_utc"]),
         row_counts=row_counts,
+        snapshot_consistency=consistency,
+        authoritative_row_counts=authoritative,
     )
+
+
+async def _collect_db_snapshot_stats_on_conn(
+    conn: AsyncConnection,
+) -> tuple[str, dict[str, int]]:
+    rev = await conn.scalar(text("SELECT version_num FROM alembic_version LIMIT 1"))
+    counts: dict[str, int] = {}
+    for table in _CORE_INVARIANT_TABLES:
+        exists = await conn.scalar(
+            text("SELECT to_regclass(:tname) IS NOT NULL"),
+            {"tname": f"public.{table}"},
+        )
+        if exists:
+            cnt = await conn.scalar(text(f'SELECT COUNT(*) FROM "{table}"'))
+            counts[table] = int(cnt or 0)
+    return str(rev or ""), counts
 
 
 async def _collect_db_snapshot_stats(database_url: str) -> tuple[str, dict[str, int]]:
     engine = create_async_engine(database_url)
     try:
         async with engine.connect() as conn:
-            rev = await conn.scalar(text("SELECT version_num FROM alembic_version LIMIT 1"))
-            counts: dict[str, int] = {}
-            for table in _CORE_INVARIANT_TABLES:
-                exists = await conn.scalar(
-                    text("SELECT to_regclass(:tname) IS NOT NULL"),
-                    {"tname": f"public.{table}"},
-                )
-                if exists:
-                    cnt = await conn.scalar(text(f'SELECT COUNT(*) FROM "{table}"'))
-                    counts[table] = int(cnt or 0)
-        return str(rev or ""), counts
+            return await _collect_db_snapshot_stats_on_conn(conn)
     finally:
         await engine.dispose()
 
@@ -246,36 +333,120 @@ def _run_subprocess(cmd: list[str], *, env: dict[str, str], label: str) -> None:
         raise BackupRestoreError(f"{label} failed (exit {proc.returncode}): {err}")
 
 
-async def run_pg_backup(*, database_url: str, output_path: Path) -> BackupManifest:
-    """Create a custom-format PostgreSQL backup and adjacent SHA-256 manifest."""
+def _cleanup_failed_backup_files(
+    *,
+    temp_dump: Path,
+    output_path: Path,
+    manifest_path: Path,
+    dump_promoted: bool,
+) -> None:
+    with contextlib.suppress(OSError):
+        temp_dump.unlink(missing_ok=True)
+    if dump_promoted:
+        with contextlib.suppress(OSError):
+            output_path.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        manifest_path.unlink(missing_ok=True)
+
+
+async def run_pg_backup(
+    *,
+    database_url: str,
+    output_path: Path,
+    use_exported_snapshot: bool = True,
+) -> BackupManifest:
+    """Create a custom-format PostgreSQL backup and restricted SHA-256 manifest atomically.
+
+    When `use_exported_snapshot=True`, an open REPEATABLE READ READ ONLY transaction exports a
+    PostgreSQL snapshot (`pg_export_snapshot()`) shared across metadata queries and
+    `pg_dump --snapshot=<id>`, guaranteeing single-snapshot consistency under concurrent writes.
+    When `use_exported_snapshot=False`, manifest row counts are recorded as observational
+    post-dump metadata (`authoritative_row_counts=False`) and are not enforced on restore.
+    """
     pg_dump_bin = _require_pg_binary("pg_dump")
-    conn = parse_asyncpg_url(database_url)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        pg_dump_bin,
-        "--format=custom",
-        "--no-owner",
-        "--no-acl",
-        f"--host={conn.host}",
-        f"--port={conn.port}",
-        f"--username={conn.user}",
-        f"--file={output_path}",
-        conn.database,
-    ]
-    await asyncio.to_thread(
-        _run_subprocess,
-        cmd,
-        env=build_pg_subprocess_env(conn),
-        label="pg_dump",
-    )
-    revision, counts = await _collect_db_snapshot_stats(database_url)
-    write_backup_manifest(
-        dump_path=output_path,
-        alembic_revision=revision,
-        database_name=conn.database,
-        row_counts=counts,
-    )
-    return verify_backup_manifest(dump_path=output_path)
+    conn_params = parse_asyncpg_url(database_url)
+    _ensure_restrictive_directory(output_path.parent)
+    temp_dump = _allocate_secure_temp_path(output_path)
+    manifest_path = manifest_path_for_dump(output_path)
+    dump_promoted = False
+
+    def _build_dump_cmd(snapshot_id: str | None) -> list[str]:
+        cmd = [
+            pg_dump_bin,
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+            f"--host={conn_params.host}",
+            f"--port={conn_params.port}",
+            f"--username={conn_params.user}",
+            f"--file={temp_dump}",
+        ]
+        if snapshot_id is not None:
+            cmd.append(f"--snapshot={snapshot_id}")
+        cmd.append(conn_params.database)
+        return cmd
+
+    try:
+        if use_exported_snapshot:
+            engine = create_async_engine(database_url)
+            try:
+                async with engine.connect() as db_conn:
+                    await db_conn.execute(
+                        text("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    )
+                    try:
+                        raw_snap = await db_conn.scalar(text("SELECT pg_export_snapshot()"))
+                        snapshot_id = str(raw_snap or "").strip()
+                        if not snapshot_id:
+                            raise BackupRestoreError(
+                                "PostgreSQL did not return an exported snapshot identifier."
+                            )
+                        revision, counts = await _collect_db_snapshot_stats_on_conn(db_conn)
+                        await asyncio.to_thread(
+                            _run_subprocess,
+                            _build_dump_cmd(snapshot_id),
+                            env=build_pg_subprocess_env(conn_params),
+                            label="pg_dump",
+                        )
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await db_conn.execute(text("ROLLBACK"))
+            finally:
+                await engine.dispose()
+            consistency = SnapshotConsistency.EXPORTED_REPEATABLE_READ
+        else:
+            await asyncio.to_thread(
+                _run_subprocess,
+                _build_dump_cmd(None),
+                env=build_pg_subprocess_env(conn_params),
+                label="pg_dump",
+            )
+            revision, counts = await _collect_db_snapshot_stats(database_url)
+            consistency = SnapshotConsistency.OBSERVATIONAL_POST_DUMP
+
+        if os.name != "nt":
+            os.chmod(temp_dump, 0o600)
+        os.replace(temp_dump, output_path)
+        dump_promoted = True
+        if os.name != "nt":
+            os.chmod(output_path, 0o600)
+
+        write_backup_manifest(
+            dump_path=output_path,
+            alembic_revision=revision,
+            database_name=conn_params.database,
+            row_counts=counts,
+            snapshot_consistency=consistency,
+        )
+        return verify_backup_manifest(dump_path=output_path, manifest_path=manifest_path)
+    except BaseException:
+        _cleanup_failed_backup_files(
+            temp_dump=temp_dump,
+            output_path=output_path,
+            manifest_path=manifest_path,
+            dump_promoted=dump_promoted,
+        )
+        raise
 
 
 async def run_pg_restore(
@@ -321,6 +492,7 @@ async def verify_restored_database_invariants(
     database_url: str,
     expected_alembic_revision: str,
     expected_row_counts: dict[str, int] | None = None,
+    authoritative_row_counts: bool = True,
 ) -> RestoreVerificationReport:
     """Validate Alembic version, public table count, row counts, and ledger invariants."""
     engine = create_async_engine(database_url)
@@ -372,7 +544,7 @@ async def verify_restored_database_invariants(
         raise BackupRestoreError(
             f"Restored DB has {negative_balances} negative loyalty account balances."
         )
-    if expected_row_counts is not None:
+    if expected_row_counts is not None and authoritative_row_counts:
         for table, expected in expected_row_counts.items():
             if row_counts.get(table) != expected:
                 raise BackupRestoreError(
@@ -396,6 +568,11 @@ def main(argv: list[str] | None = None) -> int:
 
     backup_cmd = sub.add_parser("backup", help="Create pg_dump backup with SHA-256 manifest.")
     backup_cmd.add_argument("--output", required=True, type=Path)
+    backup_cmd.add_argument(
+        "--no-exported-snapshot",
+        action="store_true",
+        help="Collect post-dump observational counts instead of sharing pg_export_snapshot().",
+    )
 
     restore_cmd = sub.add_parser("restore", help="Verify manifest and restore pg_dump.")
     restore_cmd.add_argument("--dump", required=True, type=Path)
@@ -412,7 +589,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "backup":
         manifest = asyncio.run(
-            run_pg_backup(database_url=settings.database_url, output_path=args.output)
+            run_pg_backup(
+                database_url=settings.database_url,
+                output_path=args.output,
+                use_exported_snapshot=not args.no_exported_snapshot,
+            )
         )
         print(json.dumps({"status": "ok", "action": "backup", **asdict(manifest)}))
         return 0
@@ -431,20 +612,28 @@ def main(argv: list[str] | None = None) -> int:
                 database_url=target_url,
                 expected_alembic_revision=manifest.alembic_revision,
                 expected_row_counts=manifest.row_counts,
+                authoritative_row_counts=manifest.authoritative_row_counts,
             )
         )
         print(json.dumps({"status": "ok", "action": "restore", **asdict(report)}))
         return 0
 
     expected_counts = None
+    authoritative_counts = False
     if args.manifest is not None:
         raw = json.loads(args.manifest.read_text(encoding="utf-8"))
         expected_counts = {str(k): int(v) for k, v in (raw.get("row_counts") or {}).items()}
+        authoritative_counts = (
+            bool(raw.get("authoritative_row_counts", False))
+            and str(raw.get("snapshot_consistency", ""))
+            == SnapshotConsistency.EXPORTED_REPEATABLE_READ.value
+        )
     report = asyncio.run(
         verify_restored_database_invariants(
             database_url=args.target_url.strip() or settings.database_url,
             expected_alembic_revision=args.expected_revision,
             expected_row_counts=expected_counts,
+            authoritative_row_counts=authoritative_counts,
         )
     )
     print(json.dumps({"status": "ok", "action": "verify-integrity", **asdict(report)}))

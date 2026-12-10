@@ -8,8 +8,8 @@ import contextlib
 import hashlib
 import json
 import time
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -52,6 +52,32 @@ class CheckResult:
     detail: str
     duration_ms: float
     details: dict[str, Any] = field(default_factory=dict)
+    mandatory: bool = False
+
+
+MANDATORY_CHECKS_BY_ENV: dict[str, frozenset[str]] = {
+    "production": frozenset({"config", "s3_storage", "stripe", "ses", "smoke_endpoints"}),
+    "staging": frozenset({"config", "s3_storage", "stripe", "smoke_endpoints"}),
+    "local": frozenset(),
+    "test": frozenset(),
+}
+
+
+def is_mandatory_check(check_name: str, settings: Settings) -> bool:
+    """Return True if the named check must PASS (never SKIP or FAIL) in the current environment."""
+    return check_name in MANDATORY_CHECKS_BY_ENV.get(settings.app_env, frozenset())
+
+
+def evaluate_exit_code(results: Sequence[CheckResult], settings: Settings) -> int:
+    """Return non-zero if any check failed OR any mandatory check was skipped."""
+    for res in results:
+        if res.status == CheckStatus.FAIL:
+            return 1
+        if res.status == CheckStatus.SKIP and (
+            res.mandatory or is_mandatory_check(res.name, settings)
+        ):
+            return 1
+    return 0
 
 
 def _scrub_secret_values(text: str, *secrets: str) -> str:
@@ -231,16 +257,24 @@ async def verify_ses_integration(
     http_client: httpx.AsyncClient | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> CheckResult:
-    """Verify AWS SES v2 SigV4 credentials and account sending status without sending emails."""
+    """Verify AWS SES v2 SigV4 credentials, active sending, and production sandbox exit."""
     started = time.monotonic()
+    mandatory = is_mandatory_check("ses", settings)
     if not settings.ses_enabled:
+        if settings.app_env == "production":
+            return CheckResult(
+                name="ses",
+                status=CheckStatus.FAIL,
+                detail="SES_ENABLED must be true in production (disabled SES cannot pass go-live).",
+                duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                mandatory=True,
+            )
         return CheckResult(
             name="ses",
-            status=CheckStatus.SKIP
-            if settings.allow_disabled_email_in_production or settings.app_env != "production"
-            else CheckStatus.FAIL,
-            detail="SES_ENABLED is false.",
+            status=CheckStatus.SKIP,
+            detail="SES_ENABLED is false; SES check skipped in non-production environment.",
             duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            mandatory=mandatory,
         )
     if (
         not settings.ses_from_email.strip()
@@ -252,6 +286,7 @@ async def verify_ses_integration(
             status=CheckStatus.FAIL,
             detail="SES_FROM_EMAIL, SES_ACCESS_KEY_ID, or SES_SECRET_ACCESS_KEY is missing.",
             duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            mandatory=mandatory,
         )
 
     endpoint = (
@@ -289,6 +324,7 @@ async def verify_ses_integration(
                     settings.ses_secret_access_key,
                 ),
                 duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                mandatory=mandatory,
             )
         payload = resp.json()
         sending_enabled = bool(payload.get("SendingEnabled", True))
@@ -299,17 +335,59 @@ async def verify_ses_integration(
                 status=CheckStatus.FAIL,
                 detail="SES account SendingEnabled is false.",
                 duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                details={
+                    "production_access_enabled": prod_access,
+                    "sending_enabled": sending_enabled,
+                    "region": settings.ses_region,
+                },
+                mandatory=mandatory,
+            )
+        if not prod_access:
+            if settings.app_env == "production":
+                return CheckResult(
+                    name="ses",
+                    status=CheckStatus.FAIL,
+                    detail=(
+                        "SES account is still in sandbox mode (ProductionAccessEnabled=false); "
+                        "production go-live requires production SES access."
+                    ),
+                    duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                    details={
+                        "production_access_enabled": False,
+                        "sending_enabled": True,
+                        "ses_mode": "sandbox",
+                        "region": settings.ses_region,
+                    },
+                    mandatory=True,
+                )
+            return CheckResult(
+                name="ses",
+                status=CheckStatus.PASS,
+                detail=(
+                    "Verified SES SigV4 credentials in SANDBOX mode "
+                    "(ProductionAccessEnabled=false; verified recipients only)."
+                ),
+                duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+                details={
+                    "production_access_enabled": False,
+                    "sending_enabled": True,
+                    "ses_mode": "sandbox",
+                    "region": settings.ses_region,
+                },
+                mandatory=mandatory,
             )
         return CheckResult(
             name="ses",
             status=CheckStatus.PASS,
-            detail="Verified SES SigV4 account credentials and active sending status.",
+            detail="Verified SES SigV4 account credentials and production sending access.",
             duration_ms=round((time.monotonic() - started) * 1000.0, 2),
             details={
-                "production_access_enabled": prod_access,
+                "production_access_enabled": True,
                 "sending_enabled": sending_enabled,
+                "ses_mode": "production",
                 "region": settings.ses_region,
             },
+            mandatory=mandatory,
         )
     except Exception as exc:
         return CheckResult(
@@ -321,6 +399,7 @@ async def verify_ses_integration(
                 settings.ses_secret_access_key,
             ),
             duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            mandatory=mandatory,
         )
 
 
@@ -402,8 +481,12 @@ async def verify_smoke_endpoints(
             await client.aclose()
 
 
-async def _run_selected_checks(args: argparse.Namespace) -> list[CheckResult]:
-    settings = get_settings()
+async def _run_selected_checks(
+    args: argparse.Namespace,
+    *,
+    settings: Settings | None = None,
+) -> list[CheckResult]:
+    resolved = settings or get_settings()
     selected = set(args.checks)
     if "all" in selected:
         selected = {"config", "s3", "stripe", "ses", "smoke"}
@@ -412,12 +495,12 @@ async def _run_selected_checks(args: argparse.Namespace) -> list[CheckResult]:
     if "config" in selected:
         t0 = time.monotonic()
         try:
-            settings.validate_production_integrations()
+            resolved.validate_production_integrations()
             results.append(
                 CheckResult(
                     name="config",
                     status=CheckStatus.PASS,
-                    detail=f"Validated startup integrations for APP_ENV={settings.app_env}.",
+                    detail=f"Validated startup integrations for APP_ENV={resolved.app_env}.",
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
             )
@@ -431,20 +514,20 @@ async def _run_selected_checks(args: argparse.Namespace) -> list[CheckResult]:
                 )
             )
     if "s3" in selected:
-        results.append(await verify_s3_storage(settings))
+        results.append(await verify_s3_storage(resolved))
     if "stripe" in selected:
-        results.append(await verify_stripe_integration(settings))
+        results.append(await verify_stripe_integration(resolved))
     if "ses" in selected:
-        results.append(await verify_ses_integration(settings))
+        results.append(await verify_ses_integration(resolved))
     if "smoke" in selected:
         results.append(
             await verify_smoke_endpoints(
                 api_base_url=args.api_url,
                 web_base_url=args.web_url,
-                metrics_auth_token=settings.metrics_auth_token,
+                metrics_auth_token=resolved.metrics_auth_token,
             )
         )
-    return results
+    return [replace(r, mandatory=is_mandatory_check(r.name, resolved)) for r in results]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -462,10 +545,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--web-url", default="")
     args = parser.parse_args(argv)
 
-    results = asyncio.run(_run_selected_checks(args))
+    settings = get_settings()
+    results = asyncio.run(_run_selected_checks(args, settings=settings))
     print(json.dumps([asdict(r) for r in results], indent=2))
-    has_failure = any(r.status == CheckStatus.FAIL for r in results)
-    return 1 if has_failure else 0
+    return evaluate_exit_code(results, settings)
 
 
 if __name__ == "__main__":

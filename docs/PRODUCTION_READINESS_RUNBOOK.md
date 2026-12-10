@@ -13,6 +13,13 @@ All PostgreSQL backups pass credentials solely via `PGPASSWORD`/`PGSSLMODE` envi
   ```powershell
   python -m scripts.db_backup_restore backup --output /backups/grocery_pre_deploy.dump
   ```
+- **Snapshot Consistency Guarantee (`snapshot_consistency`)**:
+  - **Default (`exported_repeatable_read`, `authoritative_row_counts=true`)**: Opens a `REPEATABLE READ READ ONLY` transaction, exports a single MVCC snapshot via `pg_export_snapshot()`, reads `alembic_version` + table counts inside that transaction, and runs single-process `pg_dump --snapshot=<id>` while that transaction remains open. Concurrent live writes during backup are excluded identically from both the `.dump` archive and manifest counts. Operational prerequisite: direct PostgreSQL connection with the same role as `pg_dump` (PgBouncer transaction pooling cannot hold exported snapshots across connections).
+  - **Fallback (`--no-exported-snapshot` → `observational_post_dump`, `authoritative_row_counts=false`)**: Collects row counts separately from `pg_dump`. Manifest row counts are preserved purely as informational metadata (`snapshot_consistency: "observational_post_dump"`); restore validation **does not** enforce row-count equality on observational manifests so concurrent production writes never cause false restore failures, while SHA-256, byte size, `alembic_version`, schema presence, and financial invariants (`0` orphan payments, `0` negative loyalty balances) remain strictly enforced.
+- **Backup Filesystem Permissions & Storage Protection**:
+  - Sensitive customer and financial backups are staged via temporary files pre-created with POSIX mode `0600` (`owner read/write only`) before `pg_dump` or manifest JSON writes, then atomically promoted via `os.replace` so partial/interrupted runs leave zero partial dumps or half-written manifests behind.
+  - Newly created backup parent directories use POSIX mode `0700` (`owner access only`); permissions on pre-existing parent directories are never weakened or overwritten.
+  - On Windows (`os.name == "nt"`), POSIX mode bits do not enforce multi-user isolation—operators must rely on NTFS ACLs/encrypted volumes locally and store production backups only on encrypted volumes or KMS-encrypted private S3 buckets with short retention and strict IAM read policies.
 - **Restore With Mandatory Integrity & Target Guard**:
   ```powershell
   python -m scripts.db_backup_restore restore `
@@ -86,8 +93,12 @@ python -m scripts.verify_deployment --check stripe --check ses
   - Operators must additionally verify Stripe Dashboard webhook delivery for `payment_intent.succeeded`, `payment_intent.payment_failed`, and `charge.refunded` against `/api/v1/webhooks/stripe`.
 - **SES Check (`verify_ses_integration`)**:
   - Signs `GET /v2/email/account` with AWS SigV4 (`SES_REGION`, `SES_ACCESS_KEY_ID`, `SES_SECRET_ACCESS_KEY`).
-  - Confirms `SendingEnabled == true` and surfaces `ProductionAccessEnabled` (`true` mandatory before general customer traffic; staging may remain sandboxed to verified addresses).
+  - **Production (`APP_ENV=production`) Gate**: Mandatory (`FAIL` if `SES_ENABLED=false`, credentials invalid, `SendingEnabled=false`, or `ProductionAccessEnabled=false` sandbox mode). Sandbox exit must be approved by AWS before cutover.
+  - **Staging (`APP_ENV=staging`) Behavior**: If `SES_ENABLED=true`, checks credentials + `SendingEnabled=true` and permits sandbox accounts (`ProductionAccessEnabled=false`) with explicit `ses_mode: "sandbox"` reporting (`verified recipients only`); if `SES_ENABLED=false`, returns optional `SKIP`.
   - Operators must verify domain SPF, DKIM, and DMARC records on `SES_FROM_EMAIL` domain prior to cutover.
+- **Mandatory Go-Live Gate & CLI Exit Code Policy (`evaluate_exit_code`)**:
+  - `MANDATORY_CHECKS_BY_ENV["production"]` requires `config`, `s3_storage`, `stripe`, `ses`, and `smoke_endpoints` to return `PASS`.
+  - `verify_deployment` exits with code `1` whenever **any** check returns `FAIL` **or any mandatory check returns `SKIP`** (`SKIP` is permitted only for non-mandatory checks in non-production environments).
 
 ---
 
