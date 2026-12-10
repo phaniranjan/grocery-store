@@ -1,4 +1,4 @@
-import contextlib
+import logging
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -44,6 +44,7 @@ from app.modules.inventory.models import InventoryItemModel
 from app.modules.pricing_vat.models import TaxCategoryModel
 
 _ZERO_QTY = Decimal("0.000")
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -798,13 +799,29 @@ class CatalogueService:
                 await uow.commit()
                 response = _to_product_response(product, tax_category, inventory)
         except Exception:
-            with contextlib.suppress(Exception):
+            try:
                 await self._media_storage.delete_object(stored.storage_key)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "catalogue.media.compensation_delete_failed",
+                    extra={
+                        "storage_key": stored.storage_key,
+                        "error_type": type(cleanup_exc).__name__,
+                    },
+                )
             raise
 
         if old_storage_key is not None and old_storage_key != stored.storage_key:
-            with contextlib.suppress(Exception):
+            try:
                 await self._media_storage.delete_object(old_storage_key)
+            except Exception as retire_exc:
+                logger.warning(
+                    "catalogue.media.retirement_delete_failed",
+                    extra={
+                        "storage_key": old_storage_key,
+                        "error_type": type(retire_exc).__name__,
+                    },
+                )
 
         return response
 
@@ -869,8 +886,16 @@ class CatalogueService:
             response = _to_product_response(product, tax_category, inventory)
 
         if old_storage_key is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await self._media_storage.delete_object(old_storage_key)
+            except Exception as delete_exc:
+                logger.warning(
+                    "catalogue.media.retirement_delete_failed",
+                    extra={
+                        "storage_key": old_storage_key,
+                        "error_type": type(delete_exc).__name__,
+                    },
+                )
 
         return response
 

@@ -53,6 +53,11 @@ def test_docker_compose_defines_postgres_16_localhost_binding_and_healthcheck() 
     assert postgres["volumes"] == ["postgres_data:/var/lib/postgresql/data"]
     assert "pg_isready" in str(postgres["healthcheck"]["test"])
     assert "postgres_data" in data["volumes"]
+    assert "media_data" in data["volumes"]
+    assert "minio_data" in data["volumes"]
+    assert "media_data:/var/lib/grocery-store/media" in backend["volumes"]
+    assert "media_data:/var/lib/grocery-store/media" in worker["volumes"]
+    assert services["minio"]["profiles"] == ["s3"]
 
     # Internal container ports and Compose DNS remain invariant regardless of host port overrides
     assert backend["depends_on"] == {"postgres": {"condition": "service_healthy"}}
@@ -222,6 +227,10 @@ def test_env_example_declares_required_postgres_settings() -> None:
         "DATABASE_URL=postgresql+asyncpg://",
         "JWT_SECRET_KEY=",
         "OUTBOX_ENCRYPTION_KEY=",
+        "MEDIA_STORAGE_BACKEND=local",
+        "MEDIA_S3_BUCKET=",
+        "CORS_ALLOWED_ORIGINS=",
+        "TRUSTED_HOSTS=",
     ):
         assert key in env_example
 

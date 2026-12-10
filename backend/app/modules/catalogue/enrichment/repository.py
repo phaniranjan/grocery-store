@@ -287,3 +287,16 @@ class SqlAlchemyCatalogueEnrichmentRepository:
             )
         ).all()
         return set(rows)
+
+    async def list_media_assets_older_than(
+        self, *, created_before: datetime, limit: int = 200
+    ) -> list[CatalogueMediaAssetModel]:
+        if limit < 1:
+            return []
+        stmt = (
+            select(CatalogueMediaAssetModel)
+            .where(CatalogueMediaAssetModel.created_at <= created_before)
+            .order_by(CatalogueMediaAssetModel.created_at.asc(), CatalogueMediaAssetModel.id.asc())
+            .limit(limit)
+        )
+        return list((await self._session.scalars(stmt)).all())
