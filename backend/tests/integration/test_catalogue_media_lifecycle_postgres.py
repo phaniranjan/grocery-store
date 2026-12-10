@@ -105,10 +105,10 @@ async def _seed_product_and_media_asset(
     asset_id = uuid4()
     await conn.execute(
         text(
-            "INSERT INTO tax_categories (id, code, name, rate_percent, is_active) "
+            "INSERT INTO tax_categories (id, code, name, rate, is_active) "
             "VALUES (:id, :code, 'Zero', :rate, true)"
         ),
-        {"id": tax_id, "code": f"ZERO_{tax_id.hex[:6]}", "rate": Decimal("0.00")},
+        {"id": tax_id, "code": f"ZERO_{tax_id.hex[:6]}", "rate": Decimal("0.0000")},
     )
     await conn.execute(
         text(
@@ -121,10 +121,11 @@ async def _seed_product_and_media_asset(
         text(
             "INSERT INTO products ("
             "id, category_id, tax_category_id, sku, barcode, name, slug, "
-            "pricing_unit, unit_display_label, unit_price_incl_vat, deposit_amount_eur, is_active"
+            "pricing_unit, unit_display_label, unit_price_incl_vat, deposit_amount_eur, "
+            "allergens, dietary_tags, is_age_restricted, is_active"
             ") VALUES ("
             ":id, :cat_id, :tax_id, :sku, :barcode, 'Irish Milk', :slug, "
-            "'UNIT', '1L', :price, 0.00, true)"
+            "'UNIT', '1L', :price, 0.00, '{}'::text[], '{}'::text[], false, true)"
         ),
         {
             "id": prod_id,
