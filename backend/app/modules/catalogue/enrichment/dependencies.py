@@ -9,7 +9,10 @@ from app.modules.auth.rate_limiter import PostgresSlidingWindowRateLimiter
 from app.modules.catalogue.enrichment.media_ingestion import SafeExternalImageDownloader
 from app.modules.catalogue.enrichment.provider import OpenFoodFactsProvider
 from app.modules.catalogue.enrichment.service import CatalogueEnrichmentService
-from app.modules.catalogue.storage import LocalMediaStorageProvider
+from app.modules.catalogue.storage_factory import (
+    build_media_storage_provider,
+    validate_storage_capabilities,
+)
 
 
 def _parse_csv_set(raw: str) -> frozenset[str]:
@@ -42,7 +45,9 @@ def build_catalogue_enrichment_service(
         allowed_image_licenses=allowed_licenses,
         rate_limiter=rate_limiter,
     )
-    media_storage = LocalMediaStorageProvider(settings.media_local_root or None)
+    media_storage = build_media_storage_provider(settings)
+    if settings.catalogue_enrichment_allow_external_images:
+        validate_storage_capabilities(settings=settings, storage=media_storage)
     image_downloader = SafeExternalImageDownloader(
         allowed_hosts=allowed_hosts,
         allowed_licenses=allowed_licenses,

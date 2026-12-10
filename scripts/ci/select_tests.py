@@ -116,6 +116,7 @@ FULFILMENT_SLOTS_L3 = (
 CATALOGUE_MEDIA_L2 = (
     "tests/integration/test_catalogue_postgres.py",
     "tests/integration/test_catalogue_enrichment_postgres.py",
+    "tests/integration/test_catalogue_media_lifecycle_postgres.py",
     "tests/integration/test_pricing_vat_postgres.py",
     "tests/integration/test_inventory_postgres.py",
 )
@@ -205,7 +206,9 @@ class CiPlan:
             "run_alembic_cycle": "true" if self.run_alembic_cycle else "false",
             "run_l3_e2e": "true" if self.run_l3_e2e else "false",
             "l3_full": "true" if self.l3_full else "false",
-            "l3_e2e_specs_json": json.dumps(list(self.l3_e2e_specs), separators=(",", ":")),
+            "l3_e2e_specs_json": json.dumps(
+                list(self.l3_e2e_specs), separators=(",", ":")
+            ),
             "l3_shard_count": str(self.l3_shard_count),
             "l3_shards_json": self.l3_shards_json,
             "reason": self.reason,
@@ -233,7 +236,12 @@ def _is_valid_l3_spec(rel: str) -> bool:
 
 
 def _is_docs_only_file(path: str) -> bool:
-    if path.startswith("scripts/") or path.startswith(".github/") or "\n" in path or "\r" in path:
+    if (
+        path.startswith("scripts/")
+        or path.startswith(".github/")
+        or "\n" in path
+        or "\r" in path
+    ):
         return False
     return path.endswith(".md") or path in {"LICENSE", ".gitignore", ".editorconfig"}
 
@@ -360,7 +368,8 @@ def _match_domain(path: str) -> tuple[set[str], set[str], list[str], bool]:
     if (
         path.startswith("backend/app/modules/inventory/")
         or path.startswith("backend/app/modules/purchasing/")
-        or path in {"backend/app/api/v1/inventory.py", "backend/app/api/v1/purchasing.py"}
+        or path
+        in {"backend/app/api/v1/inventory.py", "backend/app/api/v1/purchasing.py"}
         or path.startswith("web/src/lib/inventory/")
         or path.startswith("web/src/lib/purchasing/")
         or path.startswith("web/src/app/api/admin/inventory/")
@@ -466,7 +475,9 @@ def _match_domain(path: str) -> tuple[set[str], set[str], list[str], bool]:
             l3.add("specs/admin-foundation-rbac.spec.ts")
         return l2, l3, ["ui_presentational"], True
 
-    if path in {"backend/app/api/v1/__init__.py"} or path.startswith("web/src/lib/api/generated/"):
+    if path in {"backend/app/api/v1/__init__.py"} or path.startswith(
+        "web/src/lib/api/generated/"
+    ):
         return l2, l3, ["api_surface"], True
 
     return l2, l3, [], False
@@ -524,7 +535,9 @@ def build_plan(changed_files: Iterable[str], *, force_full: bool = False) -> CiP
 
     run_l1_openapi = any(_needs_openapi_check(p) for p in normalized)
     run_alembic_cycle = any(
-        p.startswith("backend/alembic/") or p == "backend/alembic.ini" or p.endswith("/models.py")
+        p.startswith("backend/alembic/")
+        or p == "backend/alembic.ini"
+        or p.endswith("/models.py")
         for p in normalized
     )
 
@@ -627,7 +640,16 @@ def _git_changed_files(base_sha: str, head_sha: str) -> list[str] | None:
             "--name-only",
             f"{base_sha}...{head_sha}",
         ],
-        ["git", "-c", "core.quotePath=false", "diff", "-z", "--name-only", base_sha, head_sha],
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-z",
+            "--name-only",
+            base_sha,
+            head_sha,
+        ],
     ):
         proc = subprocess.run(
             args,
@@ -656,7 +678,9 @@ def main(argv: list[str] | None = None) -> int:
         plan = build_plan(args.files)
     elif args.base_sha:
         diff_files = _git_changed_files(args.base_sha, args.head_sha)
-        plan = build_plan(diff_files or [], force_full=diff_files is None or len(diff_files) == 0)
+        plan = build_plan(
+            diff_files or [], force_full=diff_files is None or len(diff_files) == 0
+        )
     else:
         plan = build_plan([], force_full=True)
 

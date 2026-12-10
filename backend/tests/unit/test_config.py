@@ -254,8 +254,14 @@ def test_production_validate_integrations_requires_stripe_ses_alert_email_and_fc
         "app_env": "production",
         "app_debug": False,
         "database_url": "postgresql+asyncpg://prod_api:StrongProdSecret99@rds.eu-west-1.internal:5432/grocery_prod",
+        "db_ssl_required": True,
         "jwt_secret_key": "prod-only-cryptographically-random-secret-key-64bytes",
         "outbox_encryption_key": "prod-only-outbox-encryption-secret-key-64bytes",
+        "media_storage_backend": "s3",
+        "media_s3_bucket": "grocery-prod-media",
+        "media_s3_region": "eu-west-1",
+        "media_s3_access_key_id": "AKIA_MEDIA",
+        "media_s3_secret_access_key": "media-secret-value-at-least-16",
     }
     incomplete = Settings(**base_kwargs)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="STRIPE_SECRET_KEY"):

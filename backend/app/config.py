@@ -1,3 +1,5 @@
+import ipaddress
+import re
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
@@ -14,6 +16,9 @@ _DEV_JWT_SECRET = "dev-insecure-jwt-secret-change-in-production-32chars"
 _MIN_PROD_JWT_SECRET_LENGTH = 32
 _DEV_OUTBOX_ENCRYPTION_KEY = "dev-insecure-outbox-key-change-in-production-32"
 _MIN_PROD_OUTBOX_KEY_LENGTH = 32
+_S3_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_S3_REGION_RE = re.compile(r"^[a-z0-9-]{2,32}$")
+_S3_KEY_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 
 
 class Settings(BaseSettings):
@@ -47,12 +52,15 @@ class Settings(BaseSettings):
     password_reset_confirm_rate_limit_requests: int = 10
     password_reset_confirm_rate_limit_window_seconds: int = 900
     trusted_proxy_ips: str = ""
+    trusted_hosts: str = ""
+    cors_allowed_origins: str = ""
     db_pool_size: int = 5
     db_max_overflow: int = 10
     db_pool_timeout_seconds: int = 30
     db_pool_recycle_seconds: int = 1800
     db_statement_timeout_ms: int = 30000
     db_ssl_required: bool = False
+    allow_unencrypted_db_in_production: bool = False
     db_expected_process_count: int = 1
     db_postgres_max_connections: int = 100
     stripe_secret_key: str = ""
@@ -83,9 +91,23 @@ class Settings(BaseSettings):
     fcm_project_id: str = ""
     fcm_access_token: str = ""
     fcm_service_account_json: str = ""
-    media_storage_backend: Literal["local"] = "local"
+    media_storage_backend: Literal["local", "s3"] = "local"
     media_local_root: str = ""
     media_max_upload_bytes: int = 5 * 1024 * 1024
+    media_s3_bucket: str = ""
+    media_s3_region: str = "eu-west-1"
+    media_s3_endpoint_url: str | None = None
+    media_s3_access_key_id: str = ""
+    media_s3_secret_access_key: str = ""
+    media_s3_key_prefix: str = ""
+    media_s3_public_base_url: str | None = None
+    media_s3_force_path_style: bool | None = None
+    media_s3_timeout_seconds: float = 10.0
+    media_s3_lifecycle_cleanup_supported: bool = True
+    media_missing_object_grace_hours: int = 1
+    media_orphan_scan_batch_size: int = 200
+    media_missing_scan_batch_size: int = 200
+    media_cleanup_advisory_lock_id: int = 391201
     openfoodfacts_base_url: str = "https://world.openfoodfacts.org"
     openfoodfacts_user_agent: str = "GroceryStorePlatform/1.0 (catalogue-enrichment)"
     openfoodfacts_timeout_seconds: float = 8.0
@@ -218,6 +240,158 @@ class Settings(BaseSettings):
             )
         return self
 
+    def parse_cors_allowed_origins(self) -> list[str]:
+        """Return validated normalized CORS origin entries."""
+        if not self.cors_allowed_origins.strip():
+            return []
+        origins: list[str] = []
+        for raw_entry in self.cors_allowed_origins.split(","):
+            entry = raw_entry.strip().rstrip("/")
+            if not entry:
+                continue
+            if entry not in origins:
+                origins.append(entry)
+        return origins
+
+    def parse_trusted_hosts(self) -> list[str]:
+        """Return validated normalized TrustedHostMiddleware hostname entries."""
+        if not self.trusted_hosts.strip():
+            return []
+        hosts: list[str] = []
+        for raw_entry in self.trusted_hosts.split(","):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            if entry not in hosts:
+                hosts.append(entry)
+        return hosts
+
+    @model_validator(mode="after")
+    def validate_network_and_proxy_settings(self) -> "Settings":
+        """Validate TRUSTED_PROXY_IPS CIDRs, CORS_ALLOWED_ORIGINS, and TRUSTED_HOSTS."""
+        if self.trusted_proxy_ips.strip():
+            for raw_entry in self.trusted_proxy_ips.split(","):
+                entry = raw_entry.strip()
+                if not entry:
+                    continue
+                try:
+                    ipaddress.ip_network(entry, strict=False)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"TRUSTED_PROXY_IPS contains invalid IP or CIDR '{entry}'."
+                    ) from exc
+
+        for origin in self.parse_cors_allowed_origins():
+            if origin == "*":
+                if self.app_env in {"staging", "production"}:
+                    raise ValueError(
+                        "CORS_ALLOWED_ORIGINS cannot contain '*' in staging or production."
+                    )
+                continue
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or parsed.username
+                or parsed.password
+            ):
+                raise ValueError(f"CORS_ALLOWED_ORIGINS contains invalid origin '{origin}'.")
+            if self.app_env in {"staging", "production"} and parsed.scheme != "https":
+                raise ValueError("CORS_ALLOWED_ORIGINS must use HTTPS in staging and production.")
+
+        for host in self.parse_trusted_hosts():
+            if "*" in host:
+                if self.app_env in {"staging", "production"}:
+                    raise ValueError(
+                        "TRUSTED_HOSTS cannot contain wildcard patterns in staging or production."
+                    )
+                if host == "*":
+                    continue
+            if any(ch.isspace() for ch in host) or "/" in host or "://" in host:
+                raise ValueError(f"TRUSTED_HOSTS contains invalid host pattern '{host}'.")
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_media_storage_settings(self) -> "Settings":
+        """Validate media upload limits, S3 configuration, and enrichment capabilities."""
+        if (
+            self.media_max_upload_bytes < 1
+            or self.media_s3_timeout_seconds <= 0
+            or self.media_missing_object_grace_hours < 1
+            or self.media_orphan_scan_batch_size < 1
+            or self.media_missing_scan_batch_size < 1
+        ):
+            raise ValueError(
+                "Media upload size, timeout, scan batch sizes, and missing-object grace bounds "
+                "must be positive."
+            )
+
+        if self.media_storage_backend == "s3":
+            clean_bucket = self.media_s3_bucket.strip()
+            if (
+                not clean_bucket
+                or not _S3_BUCKET_RE.fullmatch(clean_bucket)
+                or ".." in clean_bucket
+            ):
+                raise ValueError("MEDIA_S3_BUCKET must be a valid S3 bucket name.")
+            clean_region = self.media_s3_region.strip()
+            if not clean_region or not _S3_REGION_RE.fullmatch(clean_region):
+                raise ValueError("MEDIA_S3_REGION must be a valid AWS/S3 region identifier.")
+            if not self.media_s3_access_key_id.strip():
+                raise ValueError(
+                    "MEDIA_S3_ACCESS_KEY_ID must be configured when MEDIA_STORAGE_BACKEND='s3'."
+                )
+            if not self.media_s3_secret_access_key.strip():
+                raise ValueError(
+                    "MEDIA_S3_SECRET_ACCESS_KEY must be configured when MEDIA_STORAGE_BACKEND='s3'."
+                )
+            prefix = self.media_s3_key_prefix.strip().strip("/")
+            if prefix and (".." in prefix.split("/") or not _S3_KEY_PREFIX_RE.fullmatch(prefix)):
+                raise ValueError(
+                    "MEDIA_S3_KEY_PREFIX contains invalid path segments or characters."
+                )
+            for label, raw_url in (
+                ("MEDIA_S3_ENDPOINT_URL", self.media_s3_endpoint_url),
+                ("MEDIA_S3_PUBLIC_BASE_URL", self.media_s3_public_base_url),
+            ):
+                if raw_url and raw_url.strip():
+                    parsed = urlsplit(raw_url.strip())
+                    if (
+                        parsed.scheme not in {"http", "https"}
+                        or not parsed.netloc
+                        or parsed.username
+                        or parsed.password
+                        or parsed.query
+                        or parsed.fragment
+                    ):
+                        raise ValueError(f"{label} must be a valid HTTP/HTTPS URL.")
+                    if (
+                        label == "MEDIA_S3_ENDPOINT_URL"
+                        and self.app_env in {"staging", "production"}
+                        and parsed.scheme != "https"
+                    ):
+                        raise ValueError(
+                            "MEDIA_S3_ENDPOINT_URL must use HTTPS in staging and production."
+                        )
+
+        if self.catalogue_enrichment_allow_external_images:
+            if self.app_env in {"staging", "production"} and self.media_storage_backend != "s3":
+                raise ValueError(
+                    "Persistent media storage is required before enabling external catalogue "
+                    "image ingestion in staging or production."
+                )
+            if self.media_storage_backend == "s3" and not self.media_s3_lifecycle_cleanup_supported:
+                raise ValueError(
+                    "External catalogue image ingestion requires a storage provider with "
+                    "lifecycle cleanup capability."
+                )
+
+        return self
+
     @model_validator(mode="after")
     def validate_catalogue_enrichment_settings(self) -> "Settings":
         """Validate Open Food Facts timeout, retry, rate-limit, and retention bounds."""
@@ -235,9 +409,59 @@ class Settings(BaseSettings):
         return self
 
     def validate_production_integrations(self) -> None:
-        """Fail fast at service startup if required production integrations are unconfigured."""
+        """Fail fast at service startup if required deployed integrations are unconfigured."""
+        if self.app_env in {"staging", "production"}:
+            if self.media_storage_backend != "s3":
+                raise ValueError(
+                    "Persistent media storage (MEDIA_STORAGE_BACKEND=s3) is mandatory when "
+                    "APP_ENV is 'staging' or 'production'."
+                )
+            if not self.media_s3_lifecycle_cleanup_supported:
+                raise ValueError(
+                    "Configured S3 storage must support lifecycle cleanup in staging and "
+                    "production."
+                )
+            if self.app_env == "production":
+                if self.media_s3_endpoint_url and self.media_s3_endpoint_url.strip():
+                    ep_host = (urlsplit(self.media_s3_endpoint_url.strip()).hostname or "").lower()
+                    if ep_host in _LOCAL_HOSTS:
+                        raise ValueError(
+                            "MEDIA_S3_ENDPOINT_URL cannot target localhost/loopback in production."
+                        )
+                if self.media_s3_public_base_url and self.media_s3_public_base_url.strip():
+                    pub_parsed = urlsplit(self.media_s3_public_base_url.strip())
+                    if pub_parsed.scheme != "https":
+                        raise ValueError("MEDIA_S3_PUBLIC_BASE_URL must use HTTPS in production.")
+                    if (pub_parsed.hostname or "").lower() in _LOCAL_HOSTS:
+                        raise ValueError(
+                            "MEDIA_S3_PUBLIC_BASE_URL cannot target localhost/loopback in "
+                            "production."
+                        )
+
         if self.app_env != "production":
             return
+
+        if not self.db_ssl_required and not self.allow_unencrypted_db_in_production:
+            raise ValueError(
+                "DB_SSL_REQUIRED must be true in production unless "
+                "ALLOW_UNENCRYPTED_DB_IN_PRODUCTION=true is explicitly set."
+            )
+
+        for label, raw_url in (
+            ("STRIPE_API_BASE_URL", self.stripe_api_base_url),
+            ("OPENFOODFACTS_BASE_URL", self.openfoodfacts_base_url),
+            ("SES_ENDPOINT_URL", self.ses_endpoint_url),
+        ):
+            if raw_url and raw_url.strip():
+                parsed_url = urlsplit(raw_url.strip())
+                if (
+                    parsed_url.scheme != "https"
+                    or (parsed_url.hostname or "").lower() in _LOCAL_HOSTS
+                ):
+                    raise ValueError(
+                        f"{label} must use public HTTPS in production (received invalid/local URL)."
+                    )
+
         if not self.stripe_secret_key.strip():
             raise ValueError("STRIPE_SECRET_KEY must be configured when APP_ENV is 'production'.")
         if not self.stripe_webhook_secret.strip():

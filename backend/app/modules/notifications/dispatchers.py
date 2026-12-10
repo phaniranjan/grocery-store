@@ -1,6 +1,4 @@
 import asyncio
-import hashlib
-import hmac
 import html
 import json
 import logging
@@ -15,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 import jwt
 
+from app.core.aws_sigv4 import sign_aws_v4
 from app.core.exceptions import AuthenticationError
 from app.core.security import decrypt_outbox_secret
 from app.modules.notifications.models import NotificationCategory
@@ -472,62 +471,6 @@ class LoggingPushDispatcher:
         return []
 
 
-def _aws_hmac(key: bytes, message: str) -> bytes:
-    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
-
-
-def _sign_aws_v4(
-    *,
-    method: str,
-    host: str,
-    path: str,
-    body: bytes,
-    region: str,
-    service: str,
-    access_key_id: str,
-    secret_access_key: str,
-    now: datetime,
-) -> dict[str, str]:
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    payload_hash = hashlib.sha256(body).hexdigest()
-    canonical_headers = (
-        f"content-type:application/json\n"
-        f"host:{host}\n"
-        f"x-amz-content-sha256:{payload_hash}\n"
-        f"x-amz-date:{amz_date}\n"
-    )
-    signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date"
-    canonical_request = "\n".join(
-        [method, path, "", canonical_headers, signed_headers, payload_hash]
-    )
-    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
-    string_to_sign = "\n".join(
-        [
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            credential_scope,
-            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-        ]
-    )
-    k_date = _aws_hmac(f"AWS4{secret_access_key}".encode(), date_stamp)
-    k_region = _aws_hmac(k_date, region)
-    k_service = _aws_hmac(k_region, service)
-    k_signing = _aws_hmac(k_service, "aws4_request")
-    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
-    authorization = (
-        f"AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, "
-        f"SignedHeaders={signed_headers}, Signature={signature}"
-    )
-    return {
-        "Content-Type": "application/json",
-        "Host": host,
-        "X-Amz-Date": amz_date,
-        "X-Amz-Content-Sha256": payload_hash,
-        "Authorization": authorization,
-    }
-
-
 class SesEmailDispatcher:
     """AWS SES v2 outbound email dispatcher signed with AWS SigV4 over httpx."""
 
@@ -581,7 +524,7 @@ class SesEmailDispatcher:
             }
         ).encode("utf-8")
 
-        headers = _sign_aws_v4(
+        headers = sign_aws_v4(
             method="POST",
             host=host,
             path=path,
@@ -591,6 +534,7 @@ class SesEmailDispatcher:
             access_key_id=self._access_key_id,
             secret_access_key=self._secret_access_key,
             now=self._now_fn(),
+            extra_headers={"Content-Type": "application/json"},
         )
         try:
             response = await self._post(

@@ -40,7 +40,7 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0013_catalogue_enrichment"]
+    assert heads == ["0014_media_cleanup_checkpoints"]
 
     buffer = io.StringIO()
     cfg.output_buffer = buffer
@@ -75,3 +75,5 @@ def test_alembic_has_single_head_and_generates_offline_sql() -> None:
     assert "CREATE TABLE catalogue_enrichments" in sql_output
     assert "CREATE TABLE catalogue_enrichment_fields" in sql_output
     assert "ix_products_barcode" in sql_output
+    assert "CREATE TABLE catalogue_media_scan_checkpoints" in sql_output
+    assert "ix_catalogue_media_assets_created_id" in sql_output

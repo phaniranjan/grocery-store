@@ -5,6 +5,7 @@ import {
   getServerApiBaseUrl,
   resolveAllowedImageOrigins,
   resolveApiBaseUrl,
+  resolveCanonicalAppOrigins,
 } from "@/lib/env";
 
 describe("env configuration", () => {
@@ -127,5 +128,24 @@ describe("env configuration", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("enforces HTTPS for public API URL and APP_ORIGIN in production while allowing internal server API_BASE_URL", () => {
+    expect(() => resolveApiBaseUrl("http://api.grocerystore.ie", "production")).toThrow(
+      /must use https in production/,
+    );
+    expect(
+      resolveApiBaseUrl("http://backend:8000", "production", { allowHttpInProduction: true }),
+    ).toBe("http://backend:8000");
+
+    expect(() => resolveCanonicalAppOrigins(undefined, "production")).toThrow(
+      /APP_ORIGIN must be configured/,
+    );
+    expect(() => resolveCanonicalAppOrigins("http://shop.grocerystore.ie", "production")).toThrow(
+      /APP_ORIGIN must use https/,
+    );
+    expect(
+      resolveCanonicalAppOrigins("https://shop.grocerystore.ie/, https://admin.grocerystore.ie", "production"),
+    ).toEqual(["https://shop.grocerystore.ie", "https://admin.grocerystore.ie"]);
   });
 });

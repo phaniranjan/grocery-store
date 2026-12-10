@@ -711,6 +711,12 @@ CREATE TABLE return_items (
 --     `retry_claimed_at`)
 --   - `catalogue_enrichment_fields` (`uq_catalogue_enrichment_fields_name`, per-field
 --     `existing_value` / `proposed_value` JSONB, `validation_status`, `review_status`)
+--
+-- Increment 3G.12.1 (Migration `0014_media_cleanup_checkpoints` revising `0013_catalogue_enrichment`):
+-- Adds persistent resumable maintenance cursors and keyset pagination index:
+--   - `catalogue_media_scan_checkpoints` (`scan_name` PK IN `('orphan_media', 'missing_media')`,
+--     `scope_key`, `cursor_after_key`, `cursor_created_at`, `cursor_asset_id`, `updated_at`)
+--   - `ix_catalogue_media_assets_created_id` on `catalogue_media_assets (created_at, id)`
 ```
 
 ---

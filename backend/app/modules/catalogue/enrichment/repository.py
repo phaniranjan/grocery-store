@@ -5,14 +5,19 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, tuple_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.catalogue.enrichment.orm_models import (
     CatalogueEnrichmentFieldModel,
     CatalogueEnrichmentModel,
 )
-from app.modules.catalogue.models import CatalogueMediaAssetModel, ProductModel
+from app.modules.catalogue.models import (
+    CatalogueMediaAssetModel,
+    CatalogueMediaScanCheckpointModel,
+    ProductModel,
+)
 
 
 class CatalogueEnrichmentRepository(Protocol):
@@ -287,3 +292,69 @@ class SqlAlchemyCatalogueEnrichmentRepository:
             )
         ).all()
         return set(rows)
+
+    async def list_media_assets_older_than(
+        self,
+        *,
+        created_before: datetime,
+        limit: int = 200,
+        after_created_at: datetime | None = None,
+        after_id: UUID | None = None,
+    ) -> list[CatalogueMediaAssetModel]:
+        if limit < 1:
+            return []
+        stmt = select(CatalogueMediaAssetModel).where(
+            CatalogueMediaAssetModel.created_at <= created_before
+        )
+        if after_created_at is not None and after_id is not None:
+            stmt = stmt.where(
+                tuple_(CatalogueMediaAssetModel.created_at, CatalogueMediaAssetModel.id)
+                > (after_created_at, after_id)
+            )
+        stmt = stmt.order_by(
+            CatalogueMediaAssetModel.created_at.asc(), CatalogueMediaAssetModel.id.asc()
+        ).limit(limit)
+        return list((await self._session.scalars(stmt)).all())
+
+    async def get_media_scan_checkpoint(
+        self, scan_name: str, *, for_update: bool = False
+    ) -> CatalogueMediaScanCheckpointModel | None:
+        stmt = select(CatalogueMediaScanCheckpointModel).where(
+            CatalogueMediaScanCheckpointModel.scan_name == scan_name
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await self._session.scalars(stmt)).first()
+
+    async def upsert_media_scan_checkpoint(
+        self,
+        *,
+        scan_name: str,
+        scope_key: str,
+        cursor_after_key: str | None,
+        cursor_created_at: datetime | None,
+        cursor_asset_id: UUID | None,
+        updated_at: datetime,
+    ) -> None:
+        stmt = (
+            pg_insert(CatalogueMediaScanCheckpointModel)
+            .values(
+                scan_name=scan_name,
+                scope_key=scope_key,
+                cursor_after_key=cursor_after_key,
+                cursor_created_at=cursor_created_at,
+                cursor_asset_id=cursor_asset_id,
+                updated_at=updated_at,
+            )
+            .on_conflict_do_update(
+                index_elements=[CatalogueMediaScanCheckpointModel.scan_name],
+                set_={
+                    "scope_key": scope_key,
+                    "cursor_after_key": cursor_after_key,
+                    "cursor_created_at": cursor_created_at,
+                    "cursor_asset_id": cursor_asset_id,
+                    "updated_at": updated_at,
+                },
+            )
+        )
+        await self._session.execute(stmt)

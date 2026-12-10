@@ -67,6 +67,7 @@ EXPECTED_TABLES = {
     "notification_delivery_attempts",
     "catalogue_enrichments",
     "catalogue_enrichment_fields",
+    "catalogue_media_scan_checkpoints",
 }
 
 
@@ -118,7 +119,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             assert "alembic_version" in tables
 
             revision = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision == "0013_catalogue_enrichment"
+            assert revision == "0014_media_cleanup_checkpoints"
 
             engagement_triggers = set(
                 (
@@ -373,12 +374,12 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     {"id": uuid4(), "order_id": order_id},
                 )
 
-        # Verify stepping back one revision returns cleanly to 0012_customer_engagement
+        # Verify stepping back one revision returns cleanly to 0013_catalogue_enrichment
         _run_alembic("downgrade", "-1")
 
         async with engine.connect() as conn:
             revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_step_down == "0012_customer_engagement"
+            assert revision_step_down == "0013_catalogue_enrichment"
             tables_after_step_down = set(
                 (
                     await conn.scalars(
@@ -386,9 +387,7 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
                     )
                 ).all()
             )
-            assert {"catalogue_enrichments", "catalogue_enrichment_fields"}.isdisjoint(
-                tables_after_step_down
-            )
+            assert "catalogue_media_scan_checkpoints" not in tables_after_step_down
 
         # Verify clean downgrade removes all schema objects, indexes, trigger, and function
         _run_alembic("downgrade", "base")
@@ -475,13 +474,13 @@ async def test_alembic_upgrade_downgrade_and_schema_invariants(
             )
             assert EXPECTED_TABLES.issubset(tables_after_reup)
             revision_reup = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_reup == "0013_catalogue_enrichment"
+            assert revision_reup == "0014_media_cleanup_checkpoints"
 
-        # Verify single-step downgrade from 0013 returns cleanly to 0012_customer_engagement
+        # Verify single-step downgrade from 0014 returns cleanly to 0013_catalogue_enrichment
         _run_alembic("downgrade", "-1")
         async with engine.connect() as conn:
             revision_step_down = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert revision_step_down == "0012_customer_engagement"
+            assert revision_step_down == "0013_catalogue_enrichment"
 
         _run_alembic("upgrade", "head")
     finally:

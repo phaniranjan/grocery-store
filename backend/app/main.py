@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.error_handlers import register_exception_handlers
 from app.api.health import router as health_router
@@ -46,6 +48,10 @@ from app.api.v1.webhooks import router as webhooks_v1_router
 from app.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.core.logging import configure_logging, request_id_ctx
+from app.modules.catalogue.storage_factory import (
+    build_media_storage_provider,
+    validate_storage_capabilities,
+)
 
 _SAFE_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _ACCESS_LOGGER = logging.getLogger("app.http")
@@ -66,6 +72,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved_settings.validate_production_integrations()
+        storage_provider = build_media_storage_provider(resolved_settings)
+        validate_storage_capabilities(settings=resolved_settings, storage=storage_provider)
+        app.state.media_storage = storage_provider
         engine = create_db_engine(resolved_settings)
         app.state.db_engine = engine
         app.state.session_factory = create_session_factory(engine)
@@ -84,6 +93,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url=None if is_prod else "/openapi.json",
     )
     app.state.settings = resolved_settings
+    app.state.media_storage = build_media_storage_provider(resolved_settings)
+
+    cors_origins = resolved_settings.parse_cors_allowed_origins()
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+        )
+
+    trusted_hosts = resolved_settings.parse_trusted_hosts()
+    if trusted_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 
     @app.middleware("http")
     async def request_id_middleware(

@@ -16,6 +16,10 @@ from app.core.logging import configure_logging
 from app.core.uow import SqlAlchemyUnitOfWork
 from app.modules.auth.maintenance import purge_stale_rate_limit_events
 from app.modules.catalogue.enrichment.maintenance import run_catalogue_enrichment_maintenance
+from app.modules.catalogue.storage_factory import (
+    build_media_storage_provider,
+    validate_storage_capabilities,
+)
 from app.modules.checkout.dependencies import (
     build_payment_gateway,
     build_reconciliation_gateway,
@@ -275,6 +279,8 @@ async def run_worker_main(*, once: bool = False, settings: Settings | None = Non
     """Bootstrap database engine, processor, and run worker loop."""
     resolved = settings or get_settings()
     resolved.validate_production_integrations()
+    storage_provider = build_media_storage_provider(resolved)
+    validate_storage_capabilities(settings=resolved, storage=storage_provider)
     configure_logging(resolved.log_level)
     engine = create_db_engine(resolved)
     session_factory = create_session_factory(engine)

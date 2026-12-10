@@ -112,16 +112,19 @@ Seeded local accounts (from `backend/scripts/seed_local_dev.py`, `APP_ENV=local`
 
 Local simulated checkout & security safeguards:
 - `.env.example` enables `ENABLE_LOCAL_PAYMENT_SIMULATION=true` (strictly restricted by `backend/app/config.py` to `APP_ENV=local` with empty `STRIPE_SECRET_KEY`), allowing end-to-end local checkout without Stripe credentials.
-- In `production`, `Settings` enforces non-dev database credentials, connection pool budget limits, Stripe secret/webhook configuration, `SES_ENABLED=true` (unless `ALLOW_DISABLED_EMAIL_IN_PRODUCTION=true` is explicitly set), and Google service-account JSON (`FCM_SERVICE_ACCOUNT_JSON`) when push is enabled.
+- `MEDIA_STORAGE_BACKEND=local` (`LocalMediaStorageProvider`) is strictly for local development and tests; `staging` and `production` enforce persistent S3-compatible storage (`MEDIA_STORAGE_BACKEND=s3`, `S3MediaStorageProvider`) with lifecycle cleanup capability at API and worker startup.
+- In `production`, `Settings` enforces non-dev database credentials, `DB_SSL_REQUIRED=true` (unless explicitly overridden), connection pool budget limits, strict `CORS_ALLOWED_ORIGINS` / `TRUSTED_HOSTS` / `TRUSTED_PROXY_IPS`, Stripe secret/webhook configuration, `SES_ENABLED=true` (unless `ALLOW_DISABLED_EMAIL_IN_PRODUCTION=true` is explicitly set), and Google service-account JSON (`FCM_SERVICE_ACCOUNT_JSON`) when push is enabled. See [docs/DEPLOYMENT_AND_MEDIA_OPERATIONS.md](./docs/DEPLOYMENT_AND_MEDIA_OPERATIONS.md) and [docs/env.production.example](./docs/env.production.example).
 - Next.js BFF emits per-request nonced `Content-Security-Policy` headers via `web/src/middleware.ts` and only forwards `X-Forwarded-For` / `X-Real-IP` when `CSRF_TRUST_PROXY=true` and `CSRF_TRUSTED_HOSTS` are configured (paired with `TRUSTED_PROXY_IPS` on FastAPI).
 
 ## Alternative: Full Containerized Stack (`docker compose`)
 
-By default, `docker compose up -d` starts only `postgres` so you can develop FastAPI and Next.js natively with hot reload. To run the full local development stack inside containers (`postgres`, `backend`, `worker`, `web`):
+By default, `docker compose up -d` starts only `postgres` so you can develop FastAPI and Next.js natively with hot reload. To run the full local development stack inside containers (`postgres`, `backend`, `worker`, `web` sharing a persistent `media_data` volume):
 
 ```powershell
 docker compose --profile fullstack up -d --build
 ```
+
+To include an optional local S3-compatible `minio` container for testing `MEDIA_STORAGE_BACKEND=s3` workflows, add `--profile s3` (see [docs/DEPLOYMENT_AND_MEDIA_OPERATIONS.md](./docs/DEPLOYMENT_AND_MEDIA_OPERATIONS.md)).
 
 All services include healthchecks (`pg_isready`, `/health/ready`, `/tmp/worker.heartbeat`, `/api/health`).
 
